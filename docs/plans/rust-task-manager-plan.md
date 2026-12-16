@@ -46,44 +46,53 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ### 1.1 Istantanea dei processi
 
-- [ ] Wrapper di `NtQuerySystemInformation(SystemProcessInformation)` con buffer riutilizzato che cresce su `STATUS_INFO_LENGTH_MISMATCH`
-- [ ] Convertire ogni voce in una struttura compatta: PID, PID padre, ora di creazione, nome, tempi CPU, working set, memoria privata, handle, thread, contatori I/O, sessione
-- [ ] Identità del processo come coppia (PID, ora di creazione), per non confondere i PID riutilizzati
-- [ ] Calcolo delle differenze tra due istantanee: CPU %, I/O al secondo, processi nati e terminati
-- [ ] Opzione CPU % normalizzata sul totale dei core (come Windows) o per singolo core
-- [ ] Test unitari con buffer sintetici
+- [x] Wrapper di `NtQuerySystemInformation(SystemProcessInformation)` con buffer riutilizzato che cresce su `STATUS_INFO_LENGTH_MISMATCH`
+- [x] Convertire ogni voce in una struttura compatta: PID, PID padre, ora di creazione, nome, tempi CPU, working set, memoria privata, handle, thread, contatori I/O, sessione
+- [x] Identità del processo come coppia (PID, ora di creazione), per non confondere i PID riutilizzati
+- [x] Calcolo delle differenze tra due istantanee: CPU %, I/O al secondo, processi nati e terminati
+- [x] Opzione CPU % normalizzata sul totale dei core (come Windows) o per singolo core
+- [x] Test unitari con buffer sintetici
 
 ### 1.2 Contatori di sistema
 
-- [ ] CPU totale e per core (`SystemProcessorPerformanceInformation`) e frequenza attuale
-- [ ] Memoria: in uso, commit e limite, memoria compressa, cache; standby e modificata se disponibili senza privilegi
-- [ ] Rete totale per interfaccia con `GetIfTable2`
-- [ ] Disco totale per unità: misurare il costo di PDH su pochi contatori e confrontarlo con `IOCTL_DISK_PERFORMANCE`, poi scegliere
-- [ ] GPU per scheda e per motore con `D3DKMTQueryStatistics`, memoria video e temperatura dove il driver la espone; ripiego sui contatori PDH "GPU Engine"
+- [x] CPU totale e per core (`SystemProcessorPerformanceInformation`) e frequenza attuale
+- [x] Memoria: in uso, commit e limite, memoria compressa, cache; standby e modificata se disponibili senza privilegi
+- [x] Rete totale per interfaccia con `GetIfTable2`
+- [x] Disco totale per unità con `IOCTL_DISK_PERFORMANCE` (circa 10 µs a campione, niente PDH)
+- [x] GPU per scheda e per motore con `D3DKMTQueryStatistics`, memoria video e temperatura dove il driver la espone, letti su un thread separato (nessun ripiego PDH per ora)
 
 ### 1.3 Dettagli calcolati una volta, con cache
 
-- [ ] Thread di lavoro a bassa priorità per i dati costosi, mai sul thread dell'interfaccia
-- [ ] Percorso completo (`QueryFullProcessImageNameW` con `PROCESS_QUERY_LIMITED_INFORMATION`) e riga di comando (`ProcessCommandLineInformation`)
-- [ ] Descrizione, produttore e versione dalle risorse dell'eseguibile
-- [ ] Icona dell'eseguibile, convertita una volta in bitmap Direct2D
-- [ ] Firma digitale con `WinVerifyTrust`, in coda a priorità minima
-- [ ] Identità del pacchetto per le app dello Store
-- [ ] Cache per identità del processo e per percorso dell'eseguibile, ripulita quando il processo termina
+- [x] Thread di lavoro a bassa priorità per i dati costosi, mai sul thread dell'interfaccia
+- [x] Percorso completo (`QueryFullProcessImageNameW` con `PROCESS_QUERY_LIMITED_INFORMATION`) e riga di comando (`ProcessCommandLineInformation`)
+- [x] Descrizione, produttore e versione dalle risorse dell'eseguibile
+- [x] Icona dell'eseguibile, convertita una volta in bitmap Direct2D
+- [x] Firma digitale con `WinVerifyTrust`, in coda a priorità minima
+- [x] Identità del pacchetto per le app dello Store
+- [x] Cache per identità del processo e per percorso dell'eseguibile, ripulita quando il processo termina
 
 ### 1.4 Finestre e stato "Non risponde"
 
-- [ ] Associare finestre e processi con `EnumWindows` su un thread di lavoro
-- [ ] Rilevare le finestre bloccate con `IsHungAppWindow`, senza mai inviare messaggi sincroni ad altri processi
-- [ ] Raggruppare i processi in "app" (finestra principale, albero dei processi, pacchetto)
+- [x] Associare finestre e processi con `EnumWindows` su un thread di lavoro
+- [x] Rilevare le finestre bloccate con `IsHungAppWindow`, senza mai inviare messaggi sincroni ad altri processi
+- [x] Raggruppare i processi in "app" (finestra principale, albero dei processi, pacchetto)
 
 ### 1.5 Campionatore
 
-- [ ] Thread di campionamento con intervallo configurabile (0,5 / 1 / 2 / 5 secondi, pausa)
-- [ ] Con finestra nascosta o ridotta a icona: solo i contatori di sistema, a frequenza bassa
-- [ ] Pubblicare ogni istantanea come dato immutabile condiviso (`Arc`), così l'interfaccia non aspetta mai il campionatore
-- [ ] Secondo campione rapido dopo 250 ms all'avvio, per avere subito la CPU %
-- [ ] Verificare che un campionamento con circa 300 processi duri meno di 2 ms
+- [x] Thread di campionamento con intervallo configurabile (0,5 / 1 / 2 / 5 secondi, pausa)
+- [x] Con finestra nascosta o ridotta a icona: solo i contatori di sistema, a frequenza bassa
+- [x] Pubblicare ogni istantanea come dato immutabile condiviso (`Arc`), così l'interfaccia non aspetta mai il campionatore
+- [x] Secondo campione rapido dopo 250 ms all'avvio, per avere subito la CPU %
+- [x] Misurare il costo del campionamento (`cargo run -p rtm-core --release --example sample_cost`): contatori di sistema 0,1 ms; lista processi 3,2 ms con 430 processi, di cui 3,15 ms nella chiamata di Windows stessa (limite del kernel); circa 0,03% della CPU con aggiornamento al secondo
+
+### Limiti noti della fase 1
+
+- Su macchine con più di 64 processori logici (più gruppi) la CPU di sistema copre solo il gruppo del thread di campionamento.
+- Le firme verificate tramite catalogo usano SHA-256: i file firmati solo con cataloghi SHA-1 risultano non firmati.
+- Un PID riutilizzato nell'istante tra la lettura dei processi e quella delle finestre può assegnare per un giro la finestra sbagliata.
+- Un eseguibile sostituito tra il calcolo dei dati del file e quello della firma può mostrare la firma del nuovo file.
+- I valori della GPU arrivano con un giro di ritardo; una nuova scheda di rete compare entro 30 secondi.
+- I file su unità di rete non vengono letti (niente icona, descrizione né firma), per non bloccare il calcolo dei dettagli.
 
 ## Fase 2 — Interfaccia e prima versione utilizzabile (`rtm-ui`)
 

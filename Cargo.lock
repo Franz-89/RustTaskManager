@@ -19,6 +19,9 @@ dependencies = [
 [[package]]
 name = "rtm-core"
 version = "0.0.1"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "rtm-ui"
