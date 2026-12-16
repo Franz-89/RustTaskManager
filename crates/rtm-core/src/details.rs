@@ -30,6 +30,13 @@ use windows_sys::Win32::{
 
 use crate::model::{FileInfo, ProcessDetails, ProcessKey, Signature};
 
+/// The first 32x32 icon of an executable file as premultiplied BGRA pixels, for views that
+/// list programs which are not running (for example startup entries). Synchronous file
+/// I/O: call it from a worker thread.
+pub fn file_icon(path: &str) -> Option<Arc<crate::model::Icon>> {
+    icon::extract_icon(path)
+}
+
 use self::{
     icon::extract_icon,
     process_info::{Stage1Scratch, query_cheap_facts},

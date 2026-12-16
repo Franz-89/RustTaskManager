@@ -31,8 +31,10 @@ name = "rtm"
 version = "0.0.1"
 dependencies = [
  "embed-manifest",
+ "rtm-core",
  "rtm-ui",
  "windows-core",
+ "windows-sys",
 ]
 
 [[package]]

@@ -6,8 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+rtm-core = { path = "../rtm-core" }
 rtm-ui = { path = "../rtm-ui" }
 windows-core = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [build-dependencies]
 embed-manifest = "1.5.1"

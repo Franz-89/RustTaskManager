@@ -3,7 +3,7 @@
 
 use std::{ffi::OsString, fmt::Write as _, path::PathBuf};
 
-use crate::{positive_u32, report::format_bytes};
+use crate::{positive_u32, report::format_bytes, settings::SettingsMode};
 
 pub const BASELINE_MS: u64 = 5_000;
 pub const RECOVERY_MS: u64 = 5_000;
@@ -11,7 +11,7 @@ pub const SAMPLE_INTERVAL_MS: u64 = 100;
 pub const TIMEOUT_MS: u32 = 2_000;
 
 pub const STRESS_HELP: &str = "\
-  cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--out <file>]
+  cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--tab <tab>] [--real-settings] [--out <file>]
 
 Measures the window message-loop latency of rtm.exe while the machine is under load:
 5 s baseline, S seconds of load (default 20), 5 s recovery. Without --cpu and --memory
@@ -23,6 +23,7 @@ pub struct StressOptions {
     pub cpu: bool,
     pub memory: bool,
     pub exe: Option<PathBuf>,
+    pub settings: SettingsMode,
     pub out: Option<PathBuf>,
 }
 
@@ -35,8 +36,10 @@ pub fn parse_stress_args(
         cpu: false,
         memory: false,
         exe: None,
+        settings: SettingsMode::default(),
         out: None,
     };
+    let (mut real_seen, mut tab_seen) = (false, false);
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -52,6 +55,13 @@ pub fn parse_stress_args(
             Some("--memory") => options.memory = true,
             Some("--exe") => options.exe = Some(value()?.into()),
             Some("--out") => options.out = Some(value()?.into()),
+            Some(name)
+                if options.settings.apply_flag(
+                    name,
+                    &mut value,
+                    &mut real_seen,
+                    &mut tab_seen,
+                )? => {}
             _ => {
                 return Err(format!(
                     "unknown option {}; see cargo xtask stress --help",

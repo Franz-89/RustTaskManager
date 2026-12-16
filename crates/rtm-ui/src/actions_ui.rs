@@ -626,6 +626,32 @@ impl Ui {
         false
     }
 
+    /// Tells the user that administrator rights are needed and offers to restart
+    /// elevated (the current tab is restored from the saved settings). Returns whether
+    /// the elevated copy was started.
+    pub(crate) fn offer_elevation(&self) -> bool {
+        let language = self.language;
+        if !self
+            .dialog(
+                language.get(Key::AccessDenied),
+                language.get(Key::AccessDeniedDetail),
+                Some(Key::RestartAsAdmin),
+                None,
+                true,
+            )
+            .0
+        {
+            return false;
+        }
+        match self.elevate(None) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error(None, &error, false);
+                false
+            }
+        }
+    }
+
     /// Start an elevated copy that waits for this one to exit. The UAC prompt can stay
     /// open for as long as the user likes, so it runs on its own thread; this window
     /// closes only once the elevated copy was started.
@@ -672,7 +698,7 @@ impl Ui {
         spawned.map(|_| ())
     }
 
-    fn dialog(
+    pub(crate) fn dialog(
         &self,
         heading: &str,
         body: &str,
@@ -864,7 +890,7 @@ fn hresult(result: i32) -> io::Result<()> {
     }
 }
 
-fn shell_execute(
+pub(crate) fn shell_execute(
     hwnd: HWND,
     verb: *const u16,
     path: &[u16],
@@ -885,7 +911,7 @@ fn shell_execute(
     check(unsafe { ShellExecuteExW(&mut info) })
 }
 
-fn open_location(path: &str) -> io::Result<()> {
+pub(crate) fn open_location(path: &str) -> io::Result<()> {
     let path = wide(path);
     // SAFETY: The path is terminated and the caller initialized COM on this thread.
     unsafe {
@@ -903,7 +929,7 @@ fn open_location(path: &str) -> io::Result<()> {
     }
 }
 
-fn copy_text(hwnd: HWND, text: &str) -> io::Result<()> {
+pub(crate) fn copy_text(hwnd: HWND, text: &str) -> io::Result<()> {
     let text = wide(text);
     // SAFETY: The app's HWND is the clipboard owner, and all memory handles belong
     // to this call until SetClipboardData successfully transfers ownership.

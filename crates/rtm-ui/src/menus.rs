@@ -3,9 +3,16 @@ use crate::{
     chrome::refresh_label,
     commands::{Command, Priority, Refresh},
     integration::ifeo::IfeoStatus,
+    services_model::{START_CHOICES, start_type_key},
     strings::{Key, wide},
     table::PaintContext,
+    users,
     view_model::{Column, ColumnSetting},
+    views::services::{ToolButton, can},
+};
+use rtm_core::{
+    services::{ServiceInfo, StartType},
+    sessions::SessionInfo,
 };
 
 pub(crate) struct OverflowState {
@@ -13,7 +20,10 @@ pub(crate) struct OverflowState {
     pub compact_mode: bool,
     pub minimize_to_tray: bool,
     pub record_in_background: bool,
+    pub start_with_windows: bool,
     pub ifeo: IfeoStatus,
+    /// Sessions of this machine, as last read.
+    pub sessions: Vec<SessionInfo>,
 }
 use std::ptr::null;
 use windows_sys::Win32::{
@@ -77,6 +87,15 @@ impl Menu {
             },
         );
         menu.push(
+            lang.get(Key::StartWithWindows),
+            Command::ToggleStartWithWindows,
+            if state.start_with_windows {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
+        menu.push(
             lang.get(Key::RecordInBackground),
             Command::ToggleRecordInBackground,
             if state.record_in_background {
@@ -85,6 +104,29 @@ impl Menu {
                 0
             },
         );
+        menu.push(lang.get(Key::RulesMenu), Command::ShowRules, 0);
+        let listed: Vec<&SessionInfo> = state
+            .sessions
+            .iter()
+            .filter(|session| users::listed(session))
+            .collect();
+        if !listed.is_empty() {
+            let mut sessions = Self::new()?;
+            for session in listed {
+                let label = users::session_label(session, lang);
+                sessions.push(
+                    &format!("{}: {label}", lang.get(Key::SessionDisconnect)),
+                    Command::SessionDisconnect(session.id),
+                    0,
+                );
+                sessions.push(
+                    &format!("{}: {label}", lang.get(Key::SessionLogoff)),
+                    Command::SessionLogoff(session.id),
+                    0,
+                );
+            }
+            menu.submenu(lang.get(Key::UsersMenu), sessions);
+        }
         let mut speeds = Self::new()?;
         for interval in Refresh::ALL {
             let command = if interval == Refresh::Paused {
@@ -139,6 +181,38 @@ impl Menu {
                 Command::ToggleColumn(setting.column),
                 flags,
             );
+        }
+        Some(menu)
+    }
+
+    /// The context menu of a startup entry: the primary action, then the file actions.
+    /// A shield marks the primary action when it needs administrator rights.
+    pub fn startup_actions(
+        labels: [&str; 4],
+        enabled: [bool; 4],
+        commands: [Option<Command>; 4],
+        shield: bool,
+        manage_in_services: bool,
+    ) -> Option<Self> {
+        let mut menu = Self::new()?;
+        for (index, ((label, enabled), command)) in
+            labels.into_iter().zip(enabled).zip(commands).enumerate()
+        {
+            // A disabled item still needs a command to occupy its slot.
+            let command = command.unwrap_or(if index == 0 {
+                Command::StartupToggle
+            } else {
+                Command::StartupCopyCommand
+            });
+            let text = if index == 0 && shield && !manage_in_services {
+                format!("\u{1F6E1} {label}")
+            } else {
+                label.to_owned()
+            };
+            menu.push(&text, command, if enabled { 0 } else { MF_GRAYED });
+            if index == 0 {
+                menu.separator();
+            }
         }
         Some(menu)
     }
@@ -209,6 +283,12 @@ impl Menu {
         );
         menu.separator();
         menu.push(
+            lang.get(Key::RuleRemember),
+            Command::RememberRule,
+            enabled(single.is_some()),
+        );
+        menu.separator();
+        menu.push(
             lang.get(Key::OpenFileLocation),
             Command::OpenFileLocation,
             enabled(image),
@@ -230,6 +310,84 @@ impl Menu {
         );
         menu.separator();
         menu.push(lang.get(Key::PickWindow), Command::PickWindow, 0);
+        Some(menu)
+    }
+
+    /// The startup types of a service, the current one marked.
+    pub fn start_types(
+        current: Option<(StartType, bool)>,
+        context: &PaintContext<'_>,
+    ) -> Option<Self> {
+        let mut menu = Self::new()?;
+        Self::push_start_types(&mut menu, current, context);
+        Some(menu)
+    }
+
+    fn push_start_types(
+        menu: &mut Self,
+        current: Option<(StartType, bool)>,
+        context: &PaintContext<'_>,
+    ) {
+        for choice in START_CHOICES {
+            menu.push_radio(
+                context.language.get(start_type_key(choice, false)),
+                Command::ServiceSetStart(choice),
+                current.is_some_and(|(start, _)| start == choice),
+            );
+        }
+    }
+
+    pub fn service_actions(
+        service: Option<&ServiceInfo>,
+        busy: bool,
+        context: &PaintContext<'_>,
+    ) -> Option<Self> {
+        let mut menu = Self::new()?;
+        let lang = context.language;
+        let enabled = |button| {
+            if can(button, service, busy) {
+                0
+            } else {
+                MF_GRAYED
+            }
+        };
+        menu.push(
+            lang.get(Key::SvcStart),
+            Command::ServiceStart,
+            enabled(ToolButton::Start),
+        );
+        menu.push(
+            lang.get(Key::SvcStop),
+            Command::ServiceStop,
+            enabled(ToolButton::Stop),
+        );
+        menu.push(
+            lang.get(Key::SvcRestart),
+            Command::ServiceRestart,
+            enabled(ToolButton::Restart),
+        );
+        let mut types = Self::new()?;
+        Self::push_start_types(
+            &mut types,
+            service.map(|service| (service.start_type, service.trigger_start)),
+            context,
+        );
+        menu.submenu_with_flags(
+            lang.get(Key::SvcStartupTypeMenu),
+            types,
+            enabled(ToolButton::StartType),
+        );
+        menu.separator();
+        menu.push(
+            lang.get(Key::SvcGoToProcess),
+            Command::ServiceGoToProcess,
+            enabled(ToolButton::GoToProcess),
+        );
+        menu.push(
+            lang.get(Key::SvcOpenConsole),
+            Command::ServiceOpenConsole,
+            0,
+        );
         Some(menu)
     }
 

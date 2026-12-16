@@ -178,27 +178,27 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ### 4.1 Avvio automatico completo
 
-- [ ] Leggere chiavi Run/RunOnce (utente e macchina, anche 32 bit), cartelle Esecuzione automatica e app dello Store
-- [ ] Leggere le attività pianificate all'accesso tramite il Task Scheduler (COM)
-- [ ] Leggere i servizi ad avvio automatico non Microsoft
-- [ ] Abilitare e disabilitare senza cancellare, con lo stesso meccanismo `StartupApproved` del task manager di sistema
-- [ ] Impatto misurato: CPU e disco usati da ogni voce nei primi 60 secondi dopo l'accesso (richiede la registrazione in background)
+- [x] Leggere chiavi Run/RunOnce (utente e macchina, anche 32 bit), cartelle Esecuzione automatica e app dello Store
+- [x] Leggere le attività pianificate all'accesso e all'avvio tramite il Task Scheduler (COM)
+- [x] Leggere i servizi ad avvio automatico non Microsoft (filtro per produttore del file, non per firma)
+- [x] Abilitare e disabilitare senza cancellare, con lo stesso meccanismo `StartupApproved` del task manager di sistema (provato dal vivo su voci di prova in HKCU; app dello Store e attività pianificate non provate dal vivo)
+- [x] Impatto misurato: CPU e disco usati da ogni voce nei primi 60 secondi dopo l'accesso, con "Avvia con Windows" nell'area di notifica (provato con un accesso simulato, non con un accesso reale)
 
 ### 4.2 Servizi
 
-- [ ] Elenco con processo ospitante, stato, tipo di avvio e dipendenze
-- [ ] Avvio, arresto, riavvio e cambio del tipo di avvio
-- [ ] Filtro "solo non Microsoft"
+- [x] Elenco con processo ospitante, stato, tipo di avvio e dipendenze
+- [ ] Avvio, arresto, riavvio e cambio del tipo di avvio (implementati; provato solo il rifiuto senza privilegi, da provare dal vivo come amministratore)
+- [x] Filtro "solo non Microsoft"
 
 ### 4.3 Regole persistenti
 
-- [ ] Regole per eseguibile: priorità, affinità, modalità efficienza
-- [ ] Applicazione automatica quando il processo compare (richiede il programma attivo nell'area di notifica)
+- [x] Regole per eseguibile: priorità, affinità, modalità efficienza
+- [x] Applicazione automatica quando il processo compare (provata dal vivo su `ping`)
 
 ### 4.4 Utenti e sessioni
 
-- [ ] Colonna e filtro per utente e sessione
-- [ ] Disconnessione e uscita dell'utente tramite le API WTS
+- [x] Colonna e filtro per utente e sessione
+- [ ] Disconnessione e uscita dell'utente tramite le API WTS (implementate, non provate per non chiudere la sessione)
 
 ## Fase 5 — Strumenti avanzati
 

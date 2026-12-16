@@ -84,6 +84,7 @@ pub fn render_markdown(
     exe_bytes: u64,
     launches: &LaunchStats,
     resources: &ResourceStats,
+    settings: &str,
 ) -> String {
     let samples = f64::from(resources.samples);
     let warmup = resources
@@ -112,6 +113,7 @@ pub fn render_markdown(
 - Logical processors: {logical_processors}
 - Windows build: {windows_build}
 - Target: {target}
+- Settings: {settings}
 - Executable size: {exe_size} ({exe_bytes} bytes)
 
 | Metric | Median / avg | Min | Max / peak |
@@ -128,6 +130,7 @@ Launches are warm starts. A true cold start requires a reboot.
         logical_processors = machine.logical_processors,
         windows_build = machine.windows_build,
         target = inline_code(target),
+        settings = settings,
         exe_size = format_bytes(exe_bytes as f64),
         median = launches.median,
         min = launches.min,
@@ -214,7 +217,14 @@ mod tests {
         let mut resources = ResourceStats::default();
         resources.record(1024, 4096, 0.0);
         resources.record(3072, 8192, 1.5);
-        let markdown = render_markdown(&machine, "test`app.exe", 1024, &launches, &resources);
+        let markdown = render_markdown(
+            &machine,
+            "test`app.exe",
+            1024,
+            &launches,
+            &resources,
+            "fresh temporary settings (tab=processes)",
+        );
         assert_eq!(
             markdown,
             "\
@@ -224,6 +234,7 @@ mod tests {
 - Logical processors: 8
 - Windows build: 26100.123
 - Target: `` test`app.exe ``
+- Settings: fresh temporary settings (tab=processes)
 - Executable size: 1.00 KiB (1024 bytes)
 
 | Metric | Median / avg | Min | Max / peak |
@@ -253,7 +264,14 @@ Launches are warm starts. A true cold start requires a reboot.
         warmup.record(1024, 2048, 2.0);
         resources.set_warmup(warmup);
         resources.record(1024, 4096, 1.0);
-        let markdown = render_markdown(&machine, "app.exe", 1024, &launches, &resources);
+        let markdown = render_markdown(
+            &machine,
+            "app.exe",
+            1024,
+            &launches,
+            &resources,
+            "fresh temporary settings (tab=processes)",
+        );
         assert!(markdown.contains("| Warm-up private bytes (2 s) | — | — | 2.00 KiB |"));
         assert!(markdown.contains("| Warm-up working set | — | — | 4.00 KiB |"));
         assert!(markdown.contains("| Warm-up CPU (machine-normalized) | 3.000% | — | 4.000% |"));

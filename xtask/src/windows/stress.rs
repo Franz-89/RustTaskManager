@@ -32,6 +32,7 @@ use super::{
     Clock, build_release, check_bool, counter, find_window, last_error, measure_launch,
     process_cpu_time, process_exited, read_machine,
 };
+use crate::settings::IsolatedSettings;
 use crate::stress::{
     BASELINE_MS, Collector, Phase, RECOVERY_MS, SAMPLE_INTERVAL_MS, StressOptions, TIMEOUT_MS,
     phase_at,
@@ -50,6 +51,7 @@ pub fn run(options: &StressOptions) -> Result<String, Box<dyn std::error::Error>
     if !exe.is_file() {
         return Err(format!("expected an executable file: {}", exe.display()).into());
     }
+    let _isolated = IsolatedSettings::create(options.settings)?;
     let machine = read_machine()?;
     let clock = Clock::new()?;
     let job = KillOnCloseJob::new()?;
@@ -93,8 +95,9 @@ pub fn run(options: &StressOptions) -> Result<String, Box<dyn std::error::Error>
     );
     let mut text = collector.render(&title);
     text.push_str(&format!(
-        "\nExecutable: `{}`. Latency is the round trip of `SendMessageTimeoutW(WM_NULL)` every {SAMPLE_INTERVAL_MS} ms.\n",
-        exe.display()
+        "\nExecutable: `{}`. Settings: {}. Latency is the round trip of `SendMessageTimeoutW(WM_NULL)` every {SAMPLE_INTERVAL_MS} ms.\n",
+        exe.display(),
+        options.settings.describe()
     ));
     Ok(text)
 }

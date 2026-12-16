@@ -1,6 +1,7 @@
 use crate::{
     metrics,
     strings::{Key, Language},
+    users::UserMap,
 };
 use rtm_core::model::{FileInfo, ProcessKey, ProcessStats, SamplingMode, Signature, Snapshot};
 use std::sync::Arc;
@@ -70,7 +71,7 @@ columns! {
     Handles => ("handles", 76, false, true), WorkingSet => ("working_set", 120, false, true),
     PeakWorkingSet => ("peak_working_set", 132, false, true), IoRead => ("io_read", 112, false, true),
     IoWrite => ("io_write", 112, false, true), CpuTime => ("cpu_time", 100, false, true),
-    WindowTitle => ("window_title", 220, false, false),
+    WindowTitle => ("window_title", 220, false, false), User => ("user", 150, false, false),
 }
 
 impl Column {
@@ -153,6 +154,8 @@ pub struct ViewState {
     pub language: Language,
     /// Case-folded, without a trailing separator.
     pub windows_directory: String,
+    /// Owner of each process, when it is known (see `users`).
+    pub users: Arc<UserMap>,
 }
 
 impl Default for ViewState {
@@ -166,6 +169,7 @@ impl Default for ViewState {
             columns: default_columns(),
             language: Language::default(),
             windows_directory: DEFAULT_WINDOWS_DIRECTORY.into(),
+            users: Arc::default(),
         }
     }
 }
@@ -329,7 +333,7 @@ pub fn build_rows(snapshot: &Snapshot, state: &ViewState) -> Rows {
     let matches: Vec<_> = snapshot
         .processes
         .iter()
-        .map(|process| matches_filter(process, &query))
+        .map(|process| matches_filter(process, &query, &state.users))
         .collect();
     let matched_processes = matches.iter().filter(|&&matched| matched).count();
     let items = match state.mode {
@@ -489,8 +493,14 @@ fn tree_rows(
     rows
 }
 
-fn matches_filter(process: &ProcessStats, query: &str) -> bool {
+fn matches_filter(process: &ProcessStats, query: &str, users: &UserMap) -> bool {
     if query.is_empty() {
+        return true;
+    }
+    if users
+        .get(&process.key)
+        .is_some_and(|user| user.to_lowercase().contains(query))
+    {
         return true;
     }
     (query.bytes().all(|b| b.is_ascii_digit()) && process.key.pid.to_string().starts_with(query))
@@ -618,6 +628,7 @@ fn sort_rows<T>(rows: &mut [T], snapshot: &Snapshot, state: &ViewState, row: imp
                     Column::Status if row.values.hung => state.language.get(Key::NotResponding),
                     Column::Status if process.suspended => state.language.get(Key::Suspended),
                     Column::Signature => signature_text(process, state.language).0,
+                    Column::User => state.users.get(&process.key).map_or("", |user| user),
                     column => column.text_value(process),
                 })
                 .to_lowercase();
@@ -932,7 +943,7 @@ pub(crate) mod tests {
             };
             assert_eq!(pids(&build_rows(&snap, &state)), [2, 10], "{column:?}");
             state.sort.descending = true;
-            let expected = if column == Column::Status {
+            let expected = if matches!(column, Column::Status | Column::User) {
                 [2, 10]
             } else {
                 [10, 2]

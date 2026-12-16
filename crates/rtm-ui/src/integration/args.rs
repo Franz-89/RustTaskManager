@@ -12,7 +12,7 @@ use std::ffi::OsString;
 pub enum RequestedTab {
     Processes,
     Performance,
-    /// Reserved for the Startup (Avvio) tab in a later phase; falls back to Processes for now.
+    /// The Startup tab.
     Startup,
 }
 
@@ -20,7 +20,8 @@ impl RequestedTab {
     /// Maps the requested tab to an implemented UI [`Tab`].
     pub const fn into_tab(self) -> Tab {
         match self {
-            Self::Processes | Self::Startup => Tab::Processes,
+            Self::Processes => Tab::Processes,
+            Self::Startup => Tab::Startup,
             Self::Performance => Tab::Performance,
         }
     }
@@ -66,6 +67,8 @@ pub struct LaunchArgs {
     /// Started by Windows in place of `taskmgr.exe` (the Image File Execution
     /// Options debugger), so the helper switches below were not typed by the user.
     pub via_ifeo: bool,
+    /// `--tray`: start hidden in the notification area (what "Start with Windows" runs).
+    pub tray: bool,
 }
 
 /// Formats a process identity the way `--select` and `--restart-from` expect it.
@@ -123,6 +126,7 @@ where
             }
             "--dry-run" => parsed.dry_run = true,
             "--force" => parsed.force = true,
+            "--tray" => parsed.tray = true,
             "--select" => {
                 if let Some(value) = iter.peek()
                     && let Some(key) = parse_key(&value.to_string_lossy())
@@ -217,7 +221,7 @@ mod tests {
     fn ignores_leading_taskmgr_path_and_parses_startup_switches() {
         let args = parse_args(os(&[r"C:\Windows\system32\taskmgr.exe", "/7", "/startup"]));
         assert_eq!(args.requested_tab, Some(RequestedTab::Startup));
-        assert_eq!(args.requested_tab.unwrap().into_tab(), Tab::Processes);
+        assert_eq!(args.requested_tab.unwrap().into_tab(), Tab::Startup);
         assert_eq!(args.select, None);
         assert_eq!(args.ifeo, None);
         assert!(args.via_ifeo);
@@ -333,6 +337,12 @@ mod tests {
             })
         );
         assert!(!args.via_ifeo);
+    }
+
+    #[test]
+    fn parses_tray_switch() {
+        assert!(parse_args(["--tray"]).tray);
+        assert!(!parse_args(["--select", "4:5"]).tray);
     }
 
     #[test]

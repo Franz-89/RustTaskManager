@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+use settings::SettingsMode;
 use std::{
     ffi::OsString,
     fs::OpenOptions,
@@ -9,15 +11,17 @@ use std::{
 #[cfg(any(windows, test))]
 mod report;
 #[cfg(any(windows, test))]
+mod settings;
+#[cfg(any(windows, test))]
 mod stress;
 #[cfg(windows)]
 mod windows;
 
 const HELP: &str = "\
 Usage:
-  cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--out <file>]
+  cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--tab <tab>] [--real-settings] [--out <file>]
   cargo xtask bench --taskmgr [--runs N] [--secs S] [--warmup W] [--out <file>]
-  cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--out <file>]
+  cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--tab <tab>] [--real-settings] [--out <file>]
 
 Builds and measures release rtm.exe by default.
   --exe <path>  Measure an existing executable.
@@ -25,6 +29,9 @@ Builds and measures release rtm.exe by default.
   --runs N      Number of warm launches (default 5).
   --secs S      Seconds of resource sampling on the last launch (default 60).
   --warmup W    Seconds of warm-up sampled separately before the steady state (default 0).
+  --tab <tab>   Start on processes, performance or diagnosis (writes tab=<name> into the
+                temporary settings).
+  --real-settings  Use the real %APPDATA% instead of a fresh temporary one (not reproducible).
   --out <file>  Append the Markdown report to a file.
   -h, --help    Show this help.
 
@@ -44,6 +51,7 @@ struct Options {
     runs: u32,
     secs: u32,
     warmup: u32,
+    settings: SettingsMode,
     out: Option<PathBuf>,
 }
 
@@ -154,8 +162,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
         runs: 5,
         secs: 60,
         warmup: 0,
+        settings: SettingsMode::default(),
         out: None,
     };
+    let (mut real_seen, mut tab_seen) = (false, false);
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -176,6 +186,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
             Some("--secs") => options.secs = positive_u32(value()?, "--secs")?,
             Some("--warmup") => options.warmup = non_negative_u32(value()?, "--warmup")?,
             Some("--out") => options.out = Some(value()?.into()),
+            Some(name)
+                if options.settings.apply_flag(
+                    name,
+                    &mut value,
+                    &mut real_seen,
+                    &mut tab_seen,
+                )? => {}
             _ => {
                 return Err(format!(
                     "unknown option {}; see cargo xtask bench --help",
@@ -211,4 +228,54 @@ fn append_report(path: &Path, markdown: &str) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     file.write_all(format!("{prefix}{markdown}").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use settings::Tab;
+
+    fn parse(args: &[&str]) -> Result<Option<Options>, String> {
+        parse_args(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn defaults_to_isolated_settings() {
+        let options = parse(&["bench"]).unwrap().unwrap();
+        assert_eq!(options.settings, SettingsMode::Isolated(None));
+    }
+
+    #[test]
+    fn parses_tab_and_real_settings() {
+        let options = parse(&["bench", "--tab", "performance", "--runs", "3"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            options.settings,
+            SettingsMode::Isolated(Some(Tab::Performance))
+        );
+        assert_eq!(options.runs, 3);
+        let options = parse(&["bench", "--real-settings"]).unwrap().unwrap();
+        assert_eq!(options.settings, SettingsMode::Real);
+    }
+
+    #[test]
+    fn rejects_bad_settings_arguments() {
+        assert!(parse(&["bench", "--tab", "network"]).is_err());
+        assert!(parse(&["bench", "--tab"]).is_err());
+        assert!(parse(&["bench", "--tab", "processes", "--real-settings"]).is_err());
+        assert!(parse(&["bench", "--real-settings", "--tab", "processes"]).is_err());
+    }
+
+    #[test]
+    fn stress_accepts_settings_flags() {
+        let options =
+            stress::parse_stress_args(["--tab", "diagnosis", "--cpu"].iter().map(OsString::from))
+                .unwrap();
+        assert_eq!(
+            options.settings,
+            SettingsMode::Isolated(Some(Tab::Diagnosis))
+        );
+        assert!(options.cpu && !options.memory);
+    }
 }

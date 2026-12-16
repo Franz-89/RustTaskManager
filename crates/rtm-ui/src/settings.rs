@@ -30,6 +30,8 @@ pub struct Settings {
     pub minimize_to_tray: bool,
     /// Keep sampling (every 5 s) while the window is hidden, so the history has no hole.
     pub record_in_background: bool,
+    /// Services tab: hide the services of Windows.
+    pub services_non_microsoft: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             compact_mode: false,
             minimize_to_tray: false,
             record_in_background: false,
+            services_non_microsoft: false,
         }
     }
 }
@@ -100,6 +103,8 @@ impl Settings {
                     "processes" => settings.tab = Tab::Processes,
                     "performance" => settings.tab = Tab::Performance,
                     "diagnosis" => settings.tab = Tab::Diagnosis,
+                    "startup" => settings.tab = Tab::Startup,
+                    "services" => settings.tab = Tab::Services,
                     _ => {}
                 },
                 ("view", "mode") => {
@@ -128,6 +133,9 @@ impl Settings {
                 }
                 ("history", "record_in_background") => {
                     set_bool(&mut settings.record_in_background, value);
+                }
+                ("services", "non_microsoft") => {
+                    set_bool(&mut settings.services_non_microsoft, value);
                 }
                 ("columns", id) => {
                     if let Some(column) = parse_column(id, value) {
@@ -181,10 +189,12 @@ impl Settings {
             Tab::Processes => "processes",
             Tab::Performance => "performance",
             Tab::Diagnosis => "diagnosis",
+            Tab::Startup => "startup",
+            Tab::Services => "services",
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
@@ -194,6 +204,7 @@ impl Settings {
             u8::from(self.compact_mode),
             u8::from(self.minimize_to_tray),
             u8::from(self.record_in_background),
+            u8::from(self.services_non_microsoft),
         );
         for ColumnSetting {
             column,
@@ -282,6 +293,7 @@ mod tests {
             compact_mode: true,
             minimize_to_tray: true,
             record_in_background: true,
+            services_non_microsoft: true,
             ..Settings::default()
         };
         settings.columns.swap(0, 3);

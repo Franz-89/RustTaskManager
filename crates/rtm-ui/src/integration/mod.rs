@@ -3,6 +3,7 @@
 
 pub mod about;
 pub mod args;
+pub mod autostart;
 pub mod compact;
 pub mod explorer;
 pub mod ifeo;

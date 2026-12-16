@@ -244,8 +244,9 @@ fn forward_to_existing(class_name: PCWSTR, args: &LaunchArgs) -> bool {
         send_copy_data(target, sender.0, COPYDATA_REQUESTED_TAB, &payload);
     }
 
+    // A start in the notification area ("Start with Windows") must not pop the window up.
     let activate = activate_message();
-    if activate != 0 {
+    if activate != 0 && !args.tray {
         // SAFETY: Posting a registered message with integer parameters is safe for any HWND.
         unsafe { PostMessageW(target, activate, 0, 0) };
     }

@@ -8,10 +8,12 @@ use crate::{
 use rtm_core::model::Snapshot;
 use windows_core::Result;
 
-const TABS: [(Tab, Key); 3] = [
+const TABS: [(Tab, Key); Tab::COUNT] = [
     (Tab::Processes, Key::Processes),
     (Tab::Performance, Key::Performance),
     (Tab::Diagnosis, Key::Diagnosis),
+    (Tab::Startup, Key::Startup),
+    (Tab::Services, Key::Services),
 ];
 
 /// Room reserved after the Diagnosis label for the count of active problems.
@@ -21,8 +23,8 @@ const BADGE_HEIGHT: f32 = 16.0;
 pub struct Chrome {
     width: f32,
     height: f32,
-    tabs: [(Tab, Rect); 3],
-    tab_widths: [f32; 3],
+    tabs: [(Tab, Rect); Tab::COUNT],
+    tab_widths: [f32; Tab::COUNT],
     pub search: Rect,
     pub overflow: Rect,
     pub view: Rect,
@@ -35,7 +37,7 @@ impl Default for Chrome {
             width: 0.0,
             height: 0.0,
             tabs: TABS.map(|(tab, _)| (tab, Rect::default())),
-            tab_widths: [100.0; 3],
+            tab_widths: [100.0; Tab::COUNT],
             search: Rect::default(),
             overflow: Rect::default(),
             view: Rect::default(),
@@ -86,7 +88,7 @@ impl Chrome {
             .find_map(|&(tab, rect)| rect.contains(point).then_some(tab))
     }
 
-    pub(crate) fn tab_rects(&self) -> [(Tab, Rect); 3] {
+    pub(crate) fn tab_rects(&self) -> [(Tab, Rect); Tab::COUNT] {
         self.tabs
     }
 
@@ -208,9 +210,16 @@ pub struct Status<'a> {
     pub hover_overflow: bool,
     /// Active findings of warning or high severity.
     pub diagnosis_badge: usize,
+    /// The status text of the Startup tab, when it is shown.
+    pub startup_text: Option<&'a str>,
+    /// A short message after the status text (a rule that could not be applied).
+    pub note: Option<&'a str>,
 }
 
 pub(crate) fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> String {
+    if let Some(text) = status.startup_text {
+        return text.to_owned();
+    }
     let Some(snapshot) = status.snapshot else {
         return String::new();
     };
@@ -252,6 +261,10 @@ pub(crate) fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> St
             lang.get(Key::Gpu),
             format.total_percent(gpu)
         );
+    }
+    if let Some(note) = status.note {
+        text.push_str(" · ");
+        text.push_str(note);
     }
     text
 }

@@ -2,21 +2,28 @@
 
 mod actions_ui;
 mod app;
+mod background;
 mod chrome;
 pub mod commands;
 mod diagnosis_text;
 pub mod format;
 pub mod gfx;
+mod grid;
 pub mod history;
 pub(crate) mod integration;
 mod menus;
 pub mod metrics;
 mod palette;
+mod requests;
+mod rules_ui;
+mod services_model;
 pub mod settings;
+mod startup_impact;
 pub mod strings;
 pub mod table;
 pub mod theme;
 pub(crate) mod uia;
+mod users;
 pub mod view_model;
 pub mod views;
 mod who;

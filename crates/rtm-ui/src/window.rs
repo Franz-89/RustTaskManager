@@ -1,6 +1,7 @@
 use crate::{
     actions_ui,
     app::{App, PendingDialog},
+    background,
     commands::{Command, Navigation, Tab},
     integration::{
         self, about, args,
@@ -151,7 +152,8 @@ pub fn run() -> Result<()> {
     let theme = Theme::current();
     set_theme(theme);
     let language = Language::current();
-    let window = show_window(language)?;
+    let tray_start = launch_args.tray;
+    let window = show_window(language, tray_start)?;
     single_instance::allow_forwarded_messages(window.hwnd);
     theme.apply_title_bar(window.hwnd);
 
@@ -159,7 +161,7 @@ pub fn run() -> Result<()> {
     if !settings.compact_mode
         && let Some(placement) = settings.placement
     {
-        restore_placement(window.hwnd, placement);
+        restore_placement(window.hwnd, placement, tray_start);
     }
     let app = RefCell::new(App::new(
         window.hwnd,
@@ -191,7 +193,7 @@ pub fn run() -> Result<()> {
     result
 }
 
-fn show_window(language: Language) -> Result<MainWindow> {
+fn show_window(language: Language, hidden: bool) -> Result<MainWindow> {
     let title = wide(language.get(Key::Title));
     // SAFETY: RegisterClassExW copies an initialized class with a static name and cursor.
     // CreateWindowExW gets the registered name and a valid terminated title.
@@ -238,8 +240,11 @@ fn show_window(language: Language) -> Result<MainWindow> {
         if window.hwnd.is_null() {
             return Err(Error::from_thread());
         }
-        ShowWindow(window.hwnd, SW_SHOWNORMAL);
-        UpdateWindow(window.hwnd);
+        // A start in the notification area never shows the window.
+        if !hidden {
+            ShowWindow(window.hwnd, SW_SHOWNORMAL);
+            UpdateWindow(window.hwnd);
+        }
         Ok(window)
     }
 }
@@ -276,6 +281,10 @@ fn message_loop(hwnd: HWND, app: &RefCell<App>) -> Result<()> {
                     TrayAction::Exit => app.borrow_mut().execute(Command::CloseWindow),
                 }
             }
+            continue;
+        }
+        if message.hwnd == hwnd && message.message == background::REQUEST {
+            run_requests(hwnd, app);
             continue;
         }
         if message.hwnd == hwnd && message.message == RUN_DIALOG {
@@ -357,9 +366,10 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
             app.switch_tab();
             return true;
         }
-        VK_1 | VK_2 | VK_3 if ctrl && !shift => {
-            let tab = Tab::ALL[usize::from(key - VK_1)];
-            app.execute(Command::SwitchTab(tab));
+        VK_1..=VK_5 if ctrl && !shift => {
+            if let Some(&tab) = Tab::ALL.get(usize::from(key - VK_1)) {
+                app.execute(Command::SwitchTab(tab));
+            }
             return true;
         }
         VK_RETURN if !searching && app.on_diagnosis_tab() => Command::Navigate(Navigation::Toggle),
@@ -555,6 +565,16 @@ extern "system" fn window_proc(
             with_app(hwnd, |app| app.context_menu(packed_point(lparam)));
             return 0;
         }
+        WM_TIMER if wparam == background::TICK_TIMER => {
+            with_app(hwnd, App::on_tick);
+            return 0;
+        }
+        background::BACKGROUND => {
+            if with_app(hwnd, App::on_background).is_none() {
+                post(hwnd, background::BACKGROUND);
+            }
+            return 0;
+        }
         WM_TIMER if wparam == SAVE_TIMER => {
             // SAFETY: Killing a timer with this ID on its owning window is valid.
             unsafe { KillTimer(hwnd, SAVE_TIMER) };
@@ -622,6 +642,15 @@ extern "system" fn window_proc(
         }
         WHO_RESULT => {
             with_app(hwnd, App::on_who_result);
+            return 0;
+        }
+        crate::app::STARTUP_RESULT => {
+            // The dialogs run after the app was released: they pump messages.
+            if let Some(prompts) = with_app(hwnd, App::on_startup_result) {
+                for prompt in prompts {
+                    prompt.show();
+                }
+            }
             return 0;
         }
         WM_DROPFILES => {
@@ -773,7 +802,7 @@ pub fn enter_compact_size(hwnd: HWND) {
 
 pub fn exit_compact_size(hwnd: HWND, placement: Option<Placement>) {
     if let Some(placement) = placement {
-        restore_placement(hwnd, placement);
+        restore_placement(hwnd, placement, false);
         return;
     }
     // SAFETY: Restores default window dimensions when no prior placement was recorded.
@@ -806,6 +835,19 @@ pub fn restore_and_activate(hwnd: HWND) {
         }
         SetForegroundWindow(hwnd);
     }
+}
+
+/// Runs the queued phase 4 dialogs with no borrow of the application held.
+fn run_requests(hwnd: HWND, app: &RefCell<App>) {
+    loop {
+        let pending = app.borrow_mut().take_request();
+        let Some((ui, request)) = pending else {
+            break;
+        };
+        let followup = crate::requests::run(&ui, request);
+        app.borrow_mut().apply_followup(followup);
+    }
+    let _ = hwnd;
 }
 
 fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
@@ -1066,7 +1108,7 @@ pub fn placement(hwnd: HWND, previous: Option<Placement>) -> Option<Placement> {
     })
 }
 
-fn restore_placement(hwnd: HWND, placement: Placement) {
+fn restore_placement(hwnd: HWND, placement: Placement, hidden: bool) {
     let rect = RECT {
         left: placement.x,
         top: placement.y,
@@ -1081,7 +1123,9 @@ fn restore_placement(hwnd: HWND, placement: Placement) {
         }
         let position = WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
-            showCmd: if placement.maximized {
+            showCmd: if hidden {
+                SW_HIDE
+            } else if placement.maximized {
                 SW_SHOWMAXIMIZED
             } else {
                 SW_SHOWNORMAL

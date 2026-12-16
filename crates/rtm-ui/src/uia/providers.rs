@@ -369,6 +369,7 @@ impl NodeProvider_Impl {
                     | NodeId::ResourceList
                     | NodeId::CpuGraphMode
                     | NodeId::DiagFindings
+                    | NodeId::ListView
             ),
             UIA_SelectionItemPatternId => matches!(
                 self.id,
@@ -378,6 +379,7 @@ impl NodeProvider_Impl {
                     | NodeId::ResourceItem(_)
                     | NodeId::CpuGraphModeItem(_)
                     | NodeId::DiagFinding(_)
+                    | NodeId::ListRow(_)
             ),
             UIA_GridPatternId | UIA_TablePatternId | UIA_ItemContainerPatternId => {
                 matches!(self.id, NodeId::ProcessTable)
@@ -401,6 +403,7 @@ impl NodeProvider_Impl {
                     | NodeId::DiagResultButton(..)
                     | NodeId::DiagBrowse
                     | NodeId::DiagFind
+                    | NodeId::ListButton(_)
             ),
             UIA_ValuePatternId => {
                 matches!(self.id, NodeId::StatusBar | NodeId::ProcessCell(_, _))
@@ -445,7 +448,7 @@ impl IRawElementProviderSimple_Impl for NodeProvider_Impl {
                 self.id,
                 NodeId::TableHeader | NodeId::HeaderItem(_)
             )),
-            UIA_IsEnabledPropertyId => variant_bool(true),
+            UIA_IsEnabledPropertyId => variant_bool(tree.is_enabled(self.id)),
             UIA_IsOffscreenPropertyId => variant_bool(tree.is_offscreen(self.id)),
             UIA_IsKeyboardFocusablePropertyId => variant_bool(tree.is_keyboard_focusable(self.id)),
             UIA_HasKeyboardFocusPropertyId => {
@@ -550,6 +553,7 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
                 self.bridge.dispatch_action(UiaAction::SetPerCore(per_core))
             }
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
+            NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),
         }
         Ok(())
@@ -594,6 +598,13 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
                 .map(NodeId::DiagFinding)
                 .into_iter()
                 .collect(),
+            NodeId::ListView => tree
+                .list_rows
+                .iter()
+                .position(|row| row.selected)
+                .map(NodeId::ListRow)
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         drop(tree);
@@ -634,6 +645,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
                 self.bridge.dispatch_action(UiaAction::SetPerCore(per_core))
             }
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
+            NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             _ => return Err(err_invalid_op()),
         }
         Ok(())
@@ -652,6 +664,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             | NodeId::ModeItem(_)
             | NodeId::ResourceItem(_)
             | NodeId::DiagFinding(_)
+            | NodeId::ListRow(_)
             | NodeId::CpuGraphModeItem(_) => self.Select(),
             _ => Err(err_invalid_op()),
         }
@@ -689,6 +702,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::ResourceItem(_) => NodeId::ResourceList,
             NodeId::CpuGraphModeItem(_) => NodeId::CpuGraphMode,
             NodeId::DiagFinding(_) => NodeId::DiagFindings,
+            NodeId::ListRow(_) => NodeId::ListView,
             _ => return ok_null(),
         };
         Ok(make_node_simple(Arc::clone(&self.bridge), container))
@@ -955,6 +969,9 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
                 .dispatch_action(UiaAction::InvokeResultButton(idx, kind)),
             NodeId::DiagBrowse => self.bridge.dispatch_action(UiaAction::InvokeBrowse),
             NodeId::DiagFind => self.bridge.dispatch_action(UiaAction::InvokeFindPort),
+            NodeId::ListButton(idx) => self
+                .bridge
+                .dispatch_action(UiaAction::InvokeListButton(idx)),
             _ => return Err(err_invalid_op()),
         }
         Ok(())

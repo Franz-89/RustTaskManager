@@ -5,10 +5,11 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     strings::{Key, Language},
     theme::Theme,
+    users::UserMap,
     view_model::{self, AUTO_NAME_WIDTH, Column, Row, RowKind, Rows, Section, ViewState},
 };
 use rtm_core::model::{ProcessKey, ProcessStats, Snapshot, SystemStats};
-use std::{borrow::Cow, collections::HashSet, ops::Range};
+use std::{borrow::Cow, collections::HashSet, ops::Range, sync::Arc};
 use windows_core::Result;
 
 const WHEEL_DELTA: f32 = 120.0;
@@ -216,9 +217,15 @@ pub struct Table {
     pointer: Option<Point>,
     drag: Option<(Axis, f32)>,
     header_drag: Option<HeaderDrag>,
+    users: Arc<UserMap>,
 }
 
 impl Table {
+    /// The owners shown in the User column.
+    pub fn set_users(&mut self, users: Arc<UserMap>) {
+        self.users = users;
+    }
+
     pub fn layout(&mut self, bounds: Rect, state: &ViewState, gpu: bool) {
         self.bounds = bounds;
         let visible = || {
@@ -1083,7 +1090,12 @@ impl Table {
                 if heat > 0.0 {
                     gfx.tint(rect, theme.heat, heat * theme.heat_alpha)?;
                 }
-                let (text, warning) = cell_text(cell.column, row, process, context);
+                let (text, warning) = if cell.column == Column::User {
+                    let user = self.users.get(&process.key);
+                    (Cow::Borrowed(user.map_or("", |user| &**user)), false)
+                } else {
+                    cell_text(cell.column, row, process, context)
+                };
                 let style = if cell.column.numeric() {
                     TextStyle::Numeric
                 } else {

@@ -8,17 +8,28 @@ pub enum Tab {
     Processes,
     Performance,
     Diagnosis,
+    Startup,
+    Services,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Processes, Self::Performance, Self::Diagnosis];
+    pub const ALL: [Self; 5] = [
+        Self::Processes,
+        Self::Performance,
+        Self::Diagnosis,
+        Self::Startup,
+        Self::Services,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
 
     /// The tab after this one, wrapping around.
     pub const fn next(self) -> Self {
         match self {
             Self::Processes => Self::Performance,
             Self::Performance => Self::Diagnosis,
-            Self::Diagnosis => Self::Processes,
+            Self::Diagnosis => Self::Startup,
+            Self::Startup => Self::Services,
+            Self::Services => Self::Processes,
         }
     }
 }
@@ -139,6 +150,27 @@ pub enum Command {
     QueryPort,
     /// Close the "who uses" results.
     CloseWhoResults,
+    /// Enable or disable the selected startup entry.
+    StartupToggle,
+    /// Jump from a startup entry that is a service to the Services tab.
+    StartupManageInServices,
+    /// Copy the command of the selected startup entry.
+    StartupCopyCommand,
+    /// Turn "Start with Windows (in the notification area)" on or off.
+    ToggleStartWithWindows,
+    // Services tab, sessions and persistent rules.
+    ServiceStart,
+    ServiceStop,
+    ServiceRestart,
+    ServiceSetStart(rtm_core::services::StartType),
+    ServiceStartTypeMenu,
+    ServiceGoToProcess,
+    ServiceOpenConsole,
+    ToggleNonMicrosoftServices,
+    SessionDisconnect(u32),
+    SessionLogoff(u32),
+    RememberRule,
+    ShowRules,
 }
 
 impl Command {

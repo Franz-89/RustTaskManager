@@ -55,6 +55,7 @@ use windows_sys::{
 use crate::{
     Options, Target,
     report::{LaunchStats, Machine, ResourceStats, WarmupStats, cpu_percent, render_markdown},
+    settings::{IsolatedSettings, SettingsMode},
 };
 
 const WINDOW_TIMEOUT_SECONDS: f64 = 10.0;
@@ -87,6 +88,14 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
         return Err(format!("expected an executable file: {}", exe.display()).into());
     }
 
+    let settings_mode = match options.target {
+        Target::TaskManager => None,
+        _ => Some(options.settings),
+    };
+    let _isolated = settings_mode
+        .map(IsolatedSettings::create)
+        .transpose()?
+        .flatten();
     let machine = read_machine()?;
     let _com = ComApartment::initialize()?;
     let clock = Clock::new()?;
@@ -118,6 +127,10 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
         metadata.len(),
         &launches,
         &resources,
+        &settings_mode.map_or_else(
+            || "not applicable (Task Manager)".into(),
+            SettingsMode::describe,
+        ),
     ))
 }
 

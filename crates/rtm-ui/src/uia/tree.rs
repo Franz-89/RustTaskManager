@@ -70,6 +70,10 @@ pub(crate) enum NodeId {
     DiagResultButton(usize, ButtonKind),
     DiagBrowse,
     DiagFind,
+    /// The list of a list tab (Startup, Services), its rows and its toolbar buttons.
+    ListView,
+    ListRow(usize),
+    ListButton(usize),
 }
 
 /// Result of hit-testing a client DIP point against [`UiaTree`].
@@ -140,6 +144,24 @@ pub(crate) struct UiaCpuToggleItem {
     pub(crate) selected: bool,
 }
 
+/// One row of a list tab.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaListRow {
+    pub(crate) name: String,
+    pub(crate) help: String,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+    pub(crate) offscreen: bool,
+}
+
+/// One toolbar button of a list tab.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaListButton {
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) enabled: bool,
+}
+
 /// Immutable snapshot of the window's accessible UI tree. Built only when UIA is active.
 #[derive(Clone, Debug)]
 pub(crate) struct UiaTree {
@@ -147,7 +169,7 @@ pub(crate) struct UiaTree {
     pub(crate) dpi: Dpi,
     pub(crate) compact_mode: bool,
     pub(crate) tab: Tab,
-    pub(crate) tabs: [(Tab, Rect); 3],
+    pub(crate) tabs: [(Tab, Rect); Tab::COUNT],
     pub(crate) search_rect: Rect,
     pub(crate) overflow_rect: Rect,
     pub(crate) status_rect: Rect,
@@ -185,6 +207,11 @@ pub(crate) struct UiaTree {
     pub(crate) diag_results: Vec<UiaDiagItem>,
     pub(crate) diag_browse_rect: Rect,
     pub(crate) diag_find_rect: Rect,
+    // List tabs (Startup, Services)
+    pub(crate) list_title: String,
+    pub(crate) list_rect: Rect,
+    pub(crate) list_rows: Vec<UiaListRow>,
+    pub(crate) list_buttons: Vec<UiaListButton>,
 }
 
 impl Default for UiaTree {
@@ -194,11 +221,7 @@ impl Default for UiaTree {
             dpi: Dpi::new(crate::metrics::DEFAULT_DPI),
             compact_mode: false,
             tab: Tab::Processes,
-            tabs: [
-                (Tab::Processes, Rect::default()),
-                (Tab::Performance, Rect::default()),
-                (Tab::Diagnosis, Rect::default()),
-            ],
+            tabs: Tab::ALL.map(|tab| (tab, Rect::default())),
             search_rect: Rect::default(),
             overflow_rect: Rect::default(),
             status_rect: Rect::default(),
@@ -236,6 +259,10 @@ impl Default for UiaTree {
             diag_results: Vec::new(),
             diag_browse_rect: Rect::default(),
             diag_find_rect: Rect::default(),
+            list_title: String::new(),
+            list_rect: Rect::default(),
+            list_rows: Vec::new(),
+            list_buttons: Vec::new(),
         }
     }
 }
@@ -320,16 +347,18 @@ impl UiaTree {
                 children.extend([NodeId::DiagBrowse, NodeId::DiagFind, NodeId::StatusBar]);
                 children
             }
+            Tab::Startup | Tab::Services => {
+                let mut children = vec![NodeId::TabList, NodeId::SearchBox, NodeId::OverflowButton];
+                children.extend((0..self.list_buttons.len()).map(NodeId::ListButton));
+                children.extend([NodeId::ListView, NodeId::StatusBar]);
+                children
+            }
         }
     }
 
     pub(crate) fn children(&self, node: NodeId) -> Vec<NodeId> {
         match node {
-            NodeId::TabList => vec![
-                NodeId::TabItem(Tab::Processes),
-                NodeId::TabItem(Tab::Performance),
-                NodeId::TabItem(Tab::Diagnosis),
-            ],
+            NodeId::TabList => Tab::ALL.into_iter().map(NodeId::TabItem).collect(),
             NodeId::ModeSwitch => vec![
                 NodeId::ModeItem(Mode::App),
                 NodeId::ModeItem(Mode::Tree),
@@ -389,6 +418,7 @@ impl UiaTree {
                 .get(index)
                 .map(|item| diag_buttons(item, |kind| NodeId::DiagFindingButton(index, kind)))
                 .unwrap_or_default(),
+            NodeId::ListView => (0..self.list_rows.len()).map(NodeId::ListRow).collect(),
             NodeId::DiagResults => (0..self.diag_results.len())
                 .map(NodeId::DiagResult)
                 .collect(),
@@ -419,7 +449,10 @@ impl UiaTree {
             | NodeId::DiagDetails
             | NodeId::DiagResults
             | NodeId::DiagBrowse
-            | NodeId::DiagFind => None,
+            | NodeId::DiagFind
+            | NodeId::ListView
+            | NodeId::ListButton(_) => None,
+            NodeId::ListRow(_) => Some(NodeId::ListView),
             NodeId::TabItem(_) => Some(NodeId::TabList),
             NodeId::ModeItem(_) => Some(NodeId::ModeSwitch),
             NodeId::TableHeader | NodeId::ProcessRow(_) => Some(NodeId::ProcessTable),
@@ -510,6 +543,12 @@ impl UiaTree {
                     .iter()
                     .position(|item| item.selected)
                     .map_or(NodeId::DiagTimeline, NodeId::DiagFinding),
+            ),
+            Tab::Startup | Tab::Services => Some(
+                self.list_rows
+                    .iter()
+                    .position(|row| row.selected)
+                    .map_or(NodeId::ListView, NodeId::ListRow),
             ),
         }
     }
@@ -655,6 +694,21 @@ impl UiaTree {
                     });
                 }
             }
+            Tab::Startup | Tab::Services => {
+                for (index, button) in self.list_buttons.iter().enumerate() {
+                    if button.rect.contains(point) {
+                        return HitResult::Node(NodeId::ListButton(index));
+                    }
+                }
+                if self.list_rect.contains(point) {
+                    for (index, row) in self.list_rows.iter().enumerate() {
+                        if !row.offscreen && row.rect.contains(point) {
+                            return HitResult::Node(NodeId::ListRow(index));
+                        }
+                    }
+                    return HitResult::Node(NodeId::ListView);
+                }
+            }
         }
         HitResult::Root
     }
@@ -666,10 +720,13 @@ impl UiaTree {
                 UIA_TabItemControlTypeId
             }
             NodeId::DiagTimeline | NodeId::DiagDetails => UIA_TextControlTypeId,
-            NodeId::DiagFindings | NodeId::DiagResults => UIA_ListControlTypeId,
-            NodeId::DiagFinding(_) | NodeId::DiagResult(_) => UIA_ListItemControlTypeId,
+            NodeId::DiagFindings | NodeId::DiagResults | NodeId::ListView => UIA_ListControlTypeId,
+            NodeId::DiagFinding(_) | NodeId::DiagResult(_) | NodeId::ListRow(_) => {
+                UIA_ListItemControlTypeId
+            }
             NodeId::DiagFindingButton(..)
             | NodeId::DiagResultButton(..)
+            | NodeId::ListButton(_)
             | NodeId::DiagBrowse
             | NodeId::DiagFind => UIA_ButtonControlTypeId,
             NodeId::SearchBox => windows::Win32::UI::Accessibility::UIA_EditControlTypeId,
@@ -699,6 +756,19 @@ impl UiaTree {
                 format!("{} ({})", lang.get(Key::Diagnosis), self.diagnosis_badge)
             }
             NodeId::TabItem(Tab::Diagnosis) => lang.get(Key::Diagnosis).to_owned(),
+            NodeId::TabItem(Tab::Startup) => lang.get(Key::Startup).to_owned(),
+            NodeId::TabItem(Tab::Services) => lang.get(Key::Services).to_owned(),
+            NodeId::ListView => self.list_title.clone(),
+            NodeId::ListRow(index) => self
+                .list_rows
+                .get(index)
+                .map(|row| row.name.clone())
+                .unwrap_or_default(),
+            NodeId::ListButton(index) => self
+                .list_buttons
+                .get(index)
+                .map(|button| button.name.clone())
+                .unwrap_or_default(),
             NodeId::SearchBox => lang.get(Key::Search).to_owned(),
             NodeId::OverflowButton => lang.get(Key::UiaMoreOptions).to_owned(),
             NodeId::ModeSwitch => lang.get(Key::UiaViewMode).to_owned(),
@@ -791,6 +861,7 @@ impl UiaTree {
         match node {
             NodeId::DiagFinding(index) => self.diag_findings.get(index).map(|i| i.help.clone()),
             NodeId::DiagResult(index) => self.diag_results.get(index).map(|i| i.help.clone()),
+            NodeId::ListRow(index) => self.list_rows.get(index).map(|row| row.help.clone()),
             _ => None,
         }
     }
@@ -801,6 +872,11 @@ impl UiaTree {
             NodeId::TabItem(Tab::Processes) => "TabProcesses".to_owned(),
             NodeId::TabItem(Tab::Performance) => "TabPerformance".to_owned(),
             NodeId::TabItem(Tab::Diagnosis) => "TabDiagnosis".to_owned(),
+            NodeId::TabItem(Tab::Startup) => "TabStartup".to_owned(),
+            NodeId::TabItem(Tab::Services) => "TabServices".to_owned(),
+            NodeId::ListView => "ListView".to_owned(),
+            NodeId::ListRow(index) => format!("ListRow_{index}"),
+            NodeId::ListButton(index) => format!("ListButton_{index}"),
             NodeId::SearchBox => "SearchBox".to_owned(),
             NodeId::OverflowButton => "OverflowButton".to_owned(),
             NodeId::ModeSwitch => "ModeSwitch".to_owned(),
@@ -840,9 +916,21 @@ impl UiaTree {
 
     pub(crate) fn dip_rect(&self, node: NodeId) -> Rect {
         match node {
-            NodeId::TabList => {
-                union_rect(union_rect(self.tabs[0].1, self.tabs[1].1), self.tabs[2].1)
-            }
+            NodeId::TabList => self
+                .tabs
+                .iter()
+                .map(|&(_, rect)| rect)
+                .reduce(union_rect)
+                .unwrap_or_default(),
+            NodeId::ListView => self.list_rect,
+            NodeId::ListRow(index) => self
+                .list_rows
+                .get(index)
+                .map_or(Rect::default(), |row| clip_rect(row.rect, self.list_rect)),
+            NodeId::ListButton(index) => self
+                .list_buttons
+                .get(index)
+                .map_or(Rect::default(), |button| button.rect),
             NodeId::TabItem(tab) => self
                 .tabs
                 .iter()
@@ -933,10 +1021,22 @@ impl UiaTree {
             NodeId::ResourceItem(idx) => self.resources.get(idx).is_none_or(|r| r.offscreen),
             NodeId::DiagFinding(idx) => self.diag_findings.get(idx).is_none_or(|i| i.offscreen),
             NodeId::DiagResult(idx) => self.diag_results.get(idx).is_none_or(|i| i.offscreen),
+            NodeId::ListRow(index) => self.list_rows.get(index).is_none_or(|row| row.offscreen),
             _ => {
                 let rect = self.dip_rect(node);
                 rect.width() <= 0.0 || rect.height() <= 0.0
             }
+        }
+    }
+
+    /// Whether the control accepts input (a list tab's buttons can be unavailable).
+    pub(crate) fn is_enabled(&self, node: NodeId) -> bool {
+        match node {
+            NodeId::ListButton(index) => self
+                .list_buttons
+                .get(index)
+                .is_none_or(|button| button.enabled),
+            _ => true,
         }
     }
 
@@ -957,6 +1057,9 @@ impl UiaTree {
                 | NodeId::DiagResultButton(..)
                 | NodeId::DiagBrowse
                 | NodeId::DiagFind
+                | NodeId::ListView
+                | NodeId::ListRow(_)
+                | NodeId::ListButton(_)
         )
     }
 
@@ -971,6 +1074,7 @@ impl UiaTree {
                 .unwrap_or(false),
             NodeId::ResourceItem(idx) => self.resources.get(idx).is_some_and(|r| r.selected),
             NodeId::DiagFinding(idx) => self.diag_findings.get(idx).is_some_and(|i| i.selected),
+            NodeId::ListRow(index) => self.list_rows.get(index).is_some_and(|row| row.selected),
             NodeId::CpuGraphModeItem(per_core) => self
                 .cpu_toggle
                 .as_ref()
@@ -1077,6 +1181,11 @@ pub(crate) fn runtime_id(node: NodeId) -> Vec<i32> {
         NodeId::TabItem(Tab::Processes) => vec![prefix, 2, 0],
         NodeId::TabItem(Tab::Performance) => vec![prefix, 2, 1],
         NodeId::TabItem(Tab::Diagnosis) => vec![prefix, 2, 2],
+        NodeId::TabItem(Tab::Startup) => vec![prefix, 2, 3],
+        NodeId::TabItem(Tab::Services) => vec![prefix, 2, 4],
+        NodeId::ListView => vec![prefix, 34],
+        NodeId::ListRow(idx) => vec![prefix, 35, idx as i32],
+        NodeId::ListButton(idx) => vec![prefix, 36, idx as i32],
         NodeId::SearchBox => vec![prefix, 23],
         NodeId::OverflowButton => vec![prefix, 3],
         NodeId::ModeSwitch => vec![prefix, 4],
@@ -1289,6 +1398,13 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
         diff.diagnosis_structure_changed = true;
     }
 
+    if !new.compact_mode
+        && matches!(new.tab, Tab::Startup | Tab::Services)
+        && (old.tab != new.tab || old.list_rows.len() != new.list_rows.len())
+    {
+        diff.diagnosis_structure_changed = true;
+    }
+
     if main_window_focused {
         let old_focus = old.focused_node();
         let new_focus = new.focused_node();
@@ -1325,6 +1441,8 @@ mod tests {
                 (Tab::Processes, Rect::new(12.0, 0.0, 100.0, 44.0)),
                 (Tab::Performance, Rect::new(100.0, 0.0, 210.0, 44.0)),
                 (Tab::Diagnosis, Rect::new(210.0, 0.0, 320.0, 44.0)),
+                (Tab::Startup, Rect::new(320.0, 0.0, 400.0, 44.0)),
+                (Tab::Services, Rect::new(400.0, 0.0, 480.0, 44.0)),
             ],
             search_rect: Rect::new(760.0, 8.0, 1040.0, 36.0),
             overflow_rect: Rect::new(1052.0, 8.0, 1080.0, 36.0),

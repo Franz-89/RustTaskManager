@@ -1,6 +1,8 @@
 pub mod diagnosis;
 pub mod performance;
 pub mod processes;
+pub mod services;
+pub mod startup;
 
 use crate::{
     commands::Navigation,

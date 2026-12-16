@@ -1,3 +1,5 @@
+mod startup;
+
 use crate::{
     actions_ui::{self, Effect, Invocation, Selection},
     chrome::{Chrome, Status},
@@ -8,6 +10,7 @@ use crate::{
     history::from_centi_percent,
     integration::{
         args::{LaunchArgs, RequestedTab},
+        autostart,
         compact::CompactView,
         explorer, ifeo,
         tray::{TRAY_SAMPLES, TrayIcon},
@@ -16,7 +19,7 @@ use crate::{
     metrics::{Point, Rect},
     palette::{Action as PaletteAction, Palette},
     settings::Settings,
-    strings::Language,
+    strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response, used_memory},
     theme::Theme,
     uia::{
@@ -33,11 +36,15 @@ use rtm_core::{
     model::{SamplingMode, Snapshot},
     sampler::{Sampler, SamplerConfig},
 };
+use startup::StartupHost;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use windows_core::Result;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 const MINIMIZED_REFRESH: Duration = Duration::from_secs(5);
+
+#[path = "app_phase4.rs"]
+mod phase4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingDialog {
@@ -56,6 +63,7 @@ pub(crate) struct App {
     processes: ProcessView,
     performance: PerformanceView,
     diagnosis: DiagnosisView,
+    startup: StartupHost,
     diagnostics: DiagnosticsEngine,
     /// Active warning or high findings, for the badge on the tab.
     badge: usize,
@@ -88,7 +96,10 @@ pub(crate) struct App {
     hidden_to_tray: bool,
     requested_tab: Option<RequestedTab>,
     uia: uia::Controller,
+    p4: phase4::State,
 }
+
+pub(crate) use startup::STARTUP_RESULT;
 
 pub(crate) struct PendingMenu {
     pub menu: Menu,
@@ -179,6 +190,7 @@ impl App {
             processes: ProcessView::new(state),
             performance,
             diagnosis,
+            startup: StartupHost::new(language),
             diagnostics: DiagnosticsEngine::new(),
             badge: 0,
             port_edit,
@@ -207,14 +219,20 @@ impl App {
             always_on_top,
             compact_mode,
             minimize_to_tray,
-            hidden_to_tray: false,
+            hidden_to_tray: args.tray,
             requested_tab: args.requested_tab,
             uia: uia::Controller::default(),
+            p4: phase4::State::new(hwnd, language, settings.services_non_microsoft),
         };
         app.performance.set_refresh(settings.refresh);
         app.measure_controls()?;
         app.layout();
         app.update_sampling();
+        app.p4_read_sessions();
+        app.begin_impact_check(args.tray);
+        if initial_tab == Tab::Startup {
+            app.refresh_startup();
+        }
         Ok(app)
     }
 
@@ -224,6 +242,10 @@ impl App {
             self.processes.measure_controls(graphics, self.language)?;
             self.performance.measure_controls(graphics, self.language)?;
             self.diagnosis.measure_controls(graphics, self.language)?;
+            self.p4.services.measure_controls(graphics, self.language)?;
+            self.startup
+                .view
+                .measure_controls(graphics, self.language)?;
             self.search
                 .update_font(self.geometry.dpi, graphics.variable_font());
             self.port_edit
@@ -246,6 +268,8 @@ impl App {
         self.processes.layout(self.chrome.view, dpi);
         self.performance.layout(self.chrome.view, dpi);
         self.diagnosis.layout(self.chrome.view, dpi);
+        self.p4.services.layout(self.chrome.view, dpi);
+        self.startup.view.layout(self.chrome.view, dpi);
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
         if !self.compact_mode {
@@ -267,6 +291,8 @@ impl App {
             Tab::Processes => &mut self.processes,
             Tab::Performance => &mut self.performance,
             Tab::Diagnosis => &mut self.diagnosis,
+            Tab::Services => &mut self.p4.services,
+            Tab::Startup => &mut self.startup.view,
         }
     }
 
@@ -324,7 +350,12 @@ impl App {
             return;
         }
         self.dirty = false;
+        let frame_log = frame_log_path();
+        let started = frame_log.map(|_| std::time::Instant::now());
         let result = self.draw();
+        if let (Some(path), Some(started)) = (frame_log, started) {
+            log_frame(path, self.tab, started.elapsed());
+        }
         if let Err(error) = result {
             self.graphics = None;
             self.presented = false;
@@ -354,6 +385,9 @@ impl App {
             numbers: &self.numbers,
             dpi: self.geometry.dpi,
         };
+        let startup_text = self
+            .startup_tab_visible()
+            .then(|| self.startup_status_text(&context));
         let status = Status {
             tab: self.tab,
             refresh: self.refresh,
@@ -363,6 +397,8 @@ impl App {
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
             diagnosis_badge: self.badge,
+            startup_text: startup_text.as_deref(),
+            note: self.p4.note(),
         };
         let compact_mode = self.compact_mode;
         let view: &dyn View = if compact_mode {
@@ -372,6 +408,8 @@ impl App {
                 Tab::Processes => &self.processes,
                 Tab::Performance => &self.performance,
                 Tab::Diagnosis => &self.diagnosis,
+                Tab::Services => &self.p4.services,
+                Tab::Startup => &self.startup.view,
             }
         };
         if let Some(graphics) = &mut self.graphics {
@@ -472,6 +510,11 @@ impl App {
         self.diagnostics.update(&snapshot);
         self.diagnosis.on_snapshot(Arc::clone(&snapshot));
         self.update_findings();
+        self.p4_on_snapshot(&snapshot);
+        self.expire_startup_busy();
+        if snapshot.mode == SamplingMode::Full {
+            self.observe_impact(&snapshot);
+        }
         // A hidden window that keeps recording only needs the history and the diagnostics:
         // the tables are rebuilt from a fresh sample when the window comes back.
         let recording_only = snapshot.mode == SamplingMode::Full && self.is_inactive();
@@ -545,7 +588,7 @@ impl App {
         );
     }
 
-    fn update_sampling(&self) {
+    fn update_sampling(&mut self) {
         let inactive = self.geometry.minimized || self.hidden_to_tray;
         let show_processes = !inactive && !self.compact_mode && self.tab == Tab::Processes;
         let show_diagnosis = !inactive && !self.compact_mode && self.tab == Tab::Diagnosis;
@@ -559,20 +602,32 @@ impl App {
         self.sampler
             .set_cpu_frequency(!inactive && !self.compact_mode && self.tab == Tab::Performance);
         // A hidden window records in Full mode only when the user asked for it.
-        self.sampler
-            .set_mode(if inactive && !self.record_in_background {
+        // The startup impact measurement needs processes even while the window is hidden.
+        let measuring = self.startup.measuring();
+        self.sampler.set_mode(
+            if inactive && !self.record_in_background && !measuring && !self.p4_keep_recording() {
                 SamplingMode::SystemOnly
             } else {
                 SamplingMode::Full
-            });
-        self.sampler
-            .set_interval(self.refresh.interval().map(|duration| {
-                if inactive {
-                    duration.max(MINIMIZED_REFRESH)
-                } else {
-                    duration
-                }
-            }));
+            },
+        );
+        let interval = self.refresh.interval().map(|duration| {
+            if inactive && !measuring {
+                duration.max(MINIMIZED_REFRESH)
+            } else {
+                duration
+            }
+        });
+        self.sampler.set_interval(if measuring {
+            Some(
+                interval.map_or(self.startup.sampling_interval(), |duration| {
+                    duration.min(self.startup.sampling_interval())
+                }),
+            )
+        } else {
+            interval
+        });
+        self.p4_update_timer();
     }
 
     fn prioritize_visible(&self) {
@@ -611,6 +666,7 @@ impl App {
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
             record_in_background: self.record_in_background,
+            services_non_microsoft: self.p4_non_microsoft(),
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -676,11 +732,19 @@ impl App {
     }
 
     pub fn on_search_change(&mut self) {
+        if self.startup_tab_visible() {
+            if self.apply_startup_filter() {
+                self.request_paint();
+                self.sync_uia(false);
+            }
+            return;
+        }
         if self.processes.set_filter(self.search.text()) {
             self.prioritize_visible();
             self.request_paint();
             self.sync_uia(false);
         }
+        self.p4_search_changed();
     }
 
     pub fn palette_is_open(&self) -> bool {
@@ -901,6 +965,9 @@ impl App {
         }
         let response = self.view_mut().mouse(event);
         self.apply_response(response);
+        if self.tab == Tab::Startup {
+            self.flush_startup_settings();
+        }
     }
 
     fn apply_response(&mut self, response: Response) {
@@ -918,6 +985,7 @@ impl App {
         if response.changed || response.visible_changed {
             self.sync_uia(false);
         }
+        self.p4_after_response();
         if let Some(command) = response.command {
             self.execute(command);
         }
@@ -929,7 +997,9 @@ impl App {
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
             record_in_background: self.record_in_background,
+            start_with_windows: autostart::is_enabled(),
             ifeo: ifeo::query_status(),
+            sessions: self.p4_sessions(),
         }
     }
 
@@ -938,6 +1008,8 @@ impl App {
             x: self.chrome.overflow.right,
             y: self.chrome.overflow.bottom,
         };
+        // The sessions in the menu come from the last read; read them again for the next time.
+        self.p4_read_sessions();
         let state = self.overflow_state();
         if let Some(menu) = Menu::overflow(self.refresh, &state, &self.paint_context()) {
             self.queue_menu(
@@ -956,6 +1028,14 @@ impl App {
             if let Some(menu) = Menu::overflow(self.refresh, &state, &self.paint_context()) {
                 self.queue_menu(menu, screen);
             }
+            return;
+        }
+        if self.tab == Tab::Startup && !self.actions.picking {
+            self.startup_context_menu(screen);
+            return;
+        }
+        if self.tab == Tab::Services && !self.actions.picking {
+            self.p4_context_menu(screen);
             return;
         }
         if self.tab != Tab::Processes || self.actions.picking {
@@ -1210,6 +1290,32 @@ impl App {
                 self.query_port_field();
                 return;
             }
+            Command::StartupToggle => {
+                self.startup_toggle();
+                return;
+            }
+            Command::StartupCopyCommand => {
+                self.startup_item_action(command);
+                return;
+            }
+            Command::OpenFileLocation | Command::FileProperties if self.tab == Tab::Startup => {
+                self.startup_item_action(command);
+                return;
+            }
+            Command::StartupManageInServices => {
+                if let Some(name) = self.startup_selected_service() {
+                    self.select_service(&name);
+                }
+                return;
+            }
+            Command::ToggleStartWithWindows => {
+                self.toggle_start_with_windows();
+                return;
+            }
+            command if phase4::handles(command) => {
+                self.p4_execute(command);
+                return;
+            }
             Command::CloseWhoResults => {
                 // An answer still on its way is dropped.
                 self.who_id += 1;
@@ -1243,11 +1349,17 @@ impl App {
                 {
                     window::release_capture(self.hwnd);
                 }
+                if self.tab == Tab::Services
+                    && self.p4.services.mouse(MouseEvent::CaptureLost).changed
+                {
+                    window::release_capture(self.hwnd);
+                }
                 self.tab = tab;
                 let response = self.processes.mouse(MouseEvent::Leave);
                 self.apply_response(response);
                 let _ = self.performance.mouse(MouseEvent::Leave);
                 let _ = self.diagnosis.mouse(MouseEvent::Leave);
+                let _ = self.p4.services.mouse(MouseEvent::Leave);
                 if tab == Tab::Diagnosis {
                     self.diagnosis.set_findings(self.diagnostics.findings());
                 }
@@ -1256,7 +1368,15 @@ impl App {
                     window::focus(self.hwnd);
                 }
                 self.port_edit.set_visible(show_port);
+                if tab == Tab::Startup {
+                    self.apply_startup_filter();
+                    self.refresh_startup();
+                } else if tab == Tab::Processes {
+                    let text = self.search.text();
+                    self.processes.set_filter(text);
+                }
                 self.update_sampling();
+                self.p4_tab_changed();
             }
             Command::ToggleRecordInBackground => {
                 self.record_in_background = !self.record_in_background;
@@ -1307,10 +1427,17 @@ impl App {
             }
             Command::SampleNow => {
                 self.sampler.sample_now();
+                if self.startup_tab_visible() {
+                    self.refresh_startup();
+                }
+                self.p4_sample_now();
                 return;
             }
             Command::FocusSearch => {
-                self.execute(Command::SwitchTab(Tab::Processes));
+                // On the tabs that filter by the search box, Ctrl+F stays where it is.
+                if !matches!(self.tab, Tab::Startup | Tab::Services) {
+                    self.execute(Command::SwitchTab(Tab::Processes));
+                }
                 self.search.focus();
                 return;
             }
@@ -1576,6 +1703,30 @@ impl App {
                         self.execute(command);
                     }
                 }
+                UiaAction::SelectListRow(row) => {
+                    let selected = match self.tab {
+                        Tab::Startup => self.startup.view.select_row(row),
+                        Tab::Services => self.p4.services.select_row_from_ui(row),
+                        _ => false,
+                    };
+                    if selected {
+                        window::focus(self.hwnd);
+                        changed = true;
+                    }
+                }
+                UiaAction::InvokeListButton(index) => {
+                    if self.tab == Tab::Startup
+                        && let Some(Some(command)) =
+                            self.startup.view.toolbar_commands().get(index).copied()
+                    {
+                        self.execute(command);
+                    } else if self.tab == Tab::Services
+                        && let Some(Some(command)) =
+                            self.p4.services.toolbar_commands().get(index).copied()
+                    {
+                        self.execute(command);
+                    }
+                }
                 UiaAction::InvokeBrowse => self.execute(Command::BrowseFile),
                 UiaAction::InvokeFindPort => self.execute(Command::QueryPort),
             }
@@ -1599,6 +1750,9 @@ impl App {
 
     fn build_uia_tree(&self) -> UiaTree {
         let context = self.paint_context();
+        let startup_text = self
+            .startup_tab_visible()
+            .then(|| self.startup_status_text(&context));
         let status = Status {
             tab: self.tab,
             refresh: self.refresh,
@@ -1608,6 +1762,8 @@ impl App {
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
             diagnosis_badge: self.badge,
+            startup_text: startup_text.as_deref(),
+            note: self.p4.note(),
         };
         let base_status = crate::chrome::status_text(&status, &context);
         let refresh = crate::chrome::refresh_label(self.refresh, &context);
@@ -1817,6 +1973,18 @@ impl App {
                 tree.perf_detail_title = title;
                 tree.perf_figures = figures;
             }
+            Tab::Startup => {
+                tree.list_title = context.language.get(Key::StartupTabList).to_owned();
+                tree.list_rect = self.startup.view.grid_rect();
+                tree.list_rows = self.startup.view.uia_rows(&context);
+                tree.list_buttons = self.startup.view.uia_buttons(context.language);
+            }
+            Tab::Services => {
+                tree.list_title = context.language.get(Key::SvcList).to_owned();
+                tree.list_rect = self.p4.services.grid_rect();
+                tree.list_rows = self.p4.services.uia_rows();
+                tree.list_buttons = self.p4.services.uia_buttons(context.language);
+            }
             Tab::Diagnosis => {
                 tree.diag_timeline_rect = self.diagnosis.timeline_rect();
                 tree.diag_cursor_text = self.diagnosis.cursor_summary(&context);
@@ -1831,5 +1999,24 @@ impl App {
         }
 
         tree
+    }
+}
+
+/// File named by the developer variable `RTM_FRAME_LOG`; each painted frame appends a line
+/// `<tab> <microseconds>`. Read once; absent in normal runs.
+fn frame_log_path() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("RTM_FRAME_LOG").map(Into::into))
+        .as_deref()
+}
+
+fn log_frame(path: &std::path::Path, tab: Tab, elapsed: std::time::Duration) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{tab:?} {}", elapsed.as_micros());
     }
 }

@@ -8,8 +8,8 @@ pub(crate) mod tree;
 mod variant;
 
 pub(crate) use tree::{
-    NodeId, RowId, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaResourceItem, UiaRow,
-    UiaRowSummary, UiaTree, clip_rect,
+    NodeId, RowId, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaListButton, UiaListRow,
+    UiaResourceItem, UiaRow, UiaRowSummary, UiaTree, clip_rect,
 };
 
 use crate::{
@@ -76,6 +76,10 @@ pub(crate) enum UiaAction {
     InvokeResultButton(usize, ButtonKind),
     InvokeBrowse,
     InvokeFindPort,
+    /// Select a row of the list tab that is shown (Startup, Services).
+    SelectListRow(usize),
+    /// Invoke a toolbar button of the list tab that is shown.
+    InvokeListButton(usize),
 }
 
 /// Thread-safe bridge shared between [`Controller`] on the UI thread and all live COM providers.
@@ -429,7 +433,7 @@ impl Controller {
         }
 
         if diff.diagnosis_structure_changed {
-            for node in [NodeId::DiagFindings, NodeId::DiagResults] {
+            for node in [NodeId::DiagFindings, NodeId::DiagResults, NodeId::ListView] {
                 let list = make_node_simple(Arc::clone(bridge), node);
                 // SAFETY: `list` is a valid provider and `null_mut()`/0 is valid for `ChildrenInvalidated`.
                 let _ = unsafe {
