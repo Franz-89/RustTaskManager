@@ -3,6 +3,7 @@
 
 use crate::{
     commands::Tab,
+    details_pane::SubTab,
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     view_model::{Column, Mode, Section},
@@ -74,6 +75,13 @@ pub(crate) enum NodeId {
     ListView,
     ListRow(usize),
     ListButton(usize),
+    /// The details pane under the process table, its sub-tabs, General fields and list rows.
+    PaneGroup,
+    PaneTabs,
+    PaneTab(usize),
+    PaneField(usize),
+    PaneList,
+    PaneRow(usize),
 }
 
 /// Result of hit-testing a client DIP point against [`UiaTree`].
@@ -162,6 +170,41 @@ pub(crate) struct UiaListButton {
     pub(crate) enabled: bool,
 }
 
+/// A sub-tab of the details pane.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaPaneTab {
+    pub(crate) tab: SubTab,
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+}
+
+/// A text line of the General tab or a row of the Network or Modules list.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaPaneItem {
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) offscreen: bool,
+    pub(crate) selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaPaneList {
+    pub(crate) name: String,
+    pub(crate) rows: Vec<UiaPaneItem>,
+}
+
+/// The open details pane.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaPane {
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) tabs: Vec<UiaPaneTab>,
+    pub(crate) fields: Vec<UiaPaneItem>,
+    pub(crate) list: Option<UiaPaneList>,
+    pub(crate) list_rect: Rect,
+}
+
 /// Immutable snapshot of the window's accessible UI tree. Built only when UIA is active.
 #[derive(Clone, Debug)]
 pub(crate) struct UiaTree {
@@ -212,6 +255,8 @@ pub(crate) struct UiaTree {
     pub(crate) list_rect: Rect,
     pub(crate) list_rows: Vec<UiaListRow>,
     pub(crate) list_buttons: Vec<UiaListButton>,
+    // Details pane (Processes tab)
+    pub(crate) pane: Option<UiaPane>,
 }
 
 impl Default for UiaTree {
@@ -263,6 +308,7 @@ impl Default for UiaTree {
             list_rect: Rect::default(),
             list_rows: Vec::new(),
             list_buttons: Vec::new(),
+            pane: None,
         }
     }
 }
@@ -303,6 +349,7 @@ pub(crate) struct TreeDiff {
     pub(crate) cpu_toggle_selected: Option<bool>,
     pub(crate) status_text_changed: Option<(String, String)>,
     pub(crate) diagnosis_structure_changed: bool,
+    pub(crate) pane_structure_changed: bool,
     pub(crate) focus_changed: Option<NodeId>,
 }
 
@@ -316,14 +363,20 @@ impl UiaTree {
             return children;
         }
         match self.tab {
-            Tab::Processes => vec![
-                NodeId::TabList,
-                NodeId::SearchBox,
-                NodeId::OverflowButton,
-                NodeId::ModeSwitch,
-                NodeId::ProcessTable,
-                NodeId::StatusBar,
-            ],
+            Tab::Processes => {
+                let mut children = vec![
+                    NodeId::TabList,
+                    NodeId::SearchBox,
+                    NodeId::OverflowButton,
+                    NodeId::ModeSwitch,
+                    NodeId::ProcessTable,
+                ];
+                if self.pane.is_some() {
+                    children.push(NodeId::PaneGroup);
+                }
+                children.push(NodeId::StatusBar);
+                children
+            }
             Tab::Performance => vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
@@ -419,6 +472,24 @@ impl UiaTree {
                 .map(|item| diag_buttons(item, |kind| NodeId::DiagFindingButton(index, kind)))
                 .unwrap_or_default(),
             NodeId::ListView => (0..self.list_rows.len()).map(NodeId::ListRow).collect(),
+            NodeId::PaneGroup => self.pane.as_ref().map_or_else(Vec::new, |pane| {
+                let mut list = vec![NodeId::PaneTabs];
+                list.extend((0..pane.fields.len()).map(NodeId::PaneField));
+                if pane.list.is_some() {
+                    list.push(NodeId::PaneList);
+                }
+                list
+            }),
+            NodeId::PaneTabs => self.pane.as_ref().map_or_else(Vec::new, |pane| {
+                (0..pane.tabs.len()).map(NodeId::PaneTab).collect()
+            }),
+            NodeId::PaneList => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.list.as_ref())
+                .map_or_else(Vec::new, |list| {
+                    (0..list.rows.len()).map(NodeId::PaneRow).collect()
+                }),
             NodeId::DiagResults => (0..self.diag_results.len())
                 .map(NodeId::DiagResult)
                 .collect(),
@@ -451,8 +522,12 @@ impl UiaTree {
             | NodeId::DiagBrowse
             | NodeId::DiagFind
             | NodeId::ListView
+            | NodeId::PaneGroup
             | NodeId::ListButton(_) => None,
             NodeId::ListRow(_) => Some(NodeId::ListView),
+            NodeId::PaneTabs | NodeId::PaneField(_) | NodeId::PaneList => Some(NodeId::PaneGroup),
+            NodeId::PaneTab(_) => Some(NodeId::PaneTabs),
+            NodeId::PaneRow(_) => Some(NodeId::PaneList),
             NodeId::TabItem(_) => Some(NodeId::TabList),
             NodeId::ModeItem(_) => Some(NodeId::ModeSwitch),
             NodeId::TableHeader | NodeId::ProcessRow(_) => Some(NodeId::ProcessTable),
@@ -467,6 +542,10 @@ impl UiaTree {
             NodeId::DiagResult(_) => Some(NodeId::DiagResults),
             NodeId::DiagResultButton(index, _) => Some(NodeId::DiagResult(index)),
         }
+    }
+
+    fn pane_row(&self, index: usize) -> Option<&UiaPaneItem> {
+        self.pane.as_ref()?.list.as_ref()?.rows.get(index)
     }
 
     pub(crate) fn first_child(&self, node: NodeId) -> Option<NodeId> {
@@ -592,6 +671,9 @@ impl UiaTree {
                     if rect.contains(point) {
                         return HitResult::Node(NodeId::ModeItem(mode));
                     }
+                }
+                if let Some(pane) = self.pane.as_ref().filter(|pane| pane.rect.contains(point)) {
+                    return HitResult::Node(pane.hit(point));
                 }
                 if self.table_header_rect.contains(point) {
                     for header in &self.headers {
@@ -720,7 +802,14 @@ impl UiaTree {
                 UIA_TabItemControlTypeId
             }
             NodeId::DiagTimeline | NodeId::DiagDetails => UIA_TextControlTypeId,
-            NodeId::DiagFindings | NodeId::DiagResults | NodeId::ListView => UIA_ListControlTypeId,
+            NodeId::DiagFindings | NodeId::DiagResults | NodeId::ListView | NodeId::PaneList => {
+                UIA_ListControlTypeId
+            }
+            NodeId::PaneGroup => UIA_GroupControlTypeId,
+            NodeId::PaneTabs => UIA_TabControlTypeId,
+            NodeId::PaneTab(_) => UIA_TabItemControlTypeId,
+            NodeId::PaneField(_) => UIA_TextControlTypeId,
+            NodeId::PaneRow(_) => UIA_ListItemControlTypeId,
             NodeId::DiagFinding(_) | NodeId::DiagResult(_) | NodeId::ListRow(_) => {
                 UIA_ListItemControlTypeId
             }
@@ -759,6 +848,34 @@ impl UiaTree {
             NodeId::TabItem(Tab::Startup) => lang.get(Key::Startup).to_owned(),
             NodeId::TabItem(Tab::Services) => lang.get(Key::Services).to_owned(),
             NodeId::ListView => self.list_title.clone(),
+            NodeId::PaneGroup => self
+                .pane
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            NodeId::PaneTabs => lang.get(Key::UiaPaneTabs).to_owned(),
+            NodeId::PaneTab(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.tabs.get(index))
+                .map(|tab| tab.name.clone())
+                .unwrap_or_default(),
+            NodeId::PaneField(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.fields.get(index))
+                .map(|item| item.name.clone())
+                .unwrap_or_default(),
+            NodeId::PaneList => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.list.as_ref())
+                .map(|list| list.name.clone())
+                .unwrap_or_default(),
+            NodeId::PaneRow(index) => self
+                .pane_row(index)
+                .map(|item| item.name.clone())
+                .unwrap_or_default(),
             NodeId::ListRow(index) => self
                 .list_rows
                 .get(index)
@@ -839,8 +956,19 @@ impl UiaTree {
                 .get(index)
                 .map(|item| item.name.clone())
                 .unwrap_or_default(),
-            NodeId::DiagFindingButton(_, kind) | NodeId::DiagResultButton(_, kind) => {
-                lang.get(diag_button_key(kind)).to_owned()
+            NodeId::DiagFindingButton(_, kind) => lang.get(diag_button_key(kind)).to_owned(),
+            NodeId::DiagResultButton(index, kind) => {
+                let closes_handle = kind == ButtonKind::End
+                    && self
+                        .diag_results
+                        .get(index)
+                        .is_some_and(|item| item.close_handle);
+                lang.get(if closes_handle {
+                    Key::HandlesCloseAction
+                } else {
+                    diag_button_key(kind)
+                })
+                .to_owned()
             }
             NodeId::DiagDetails => {
                 format!("{}: {}", lang.get(Key::DiagDetails), self.diag_details_text)
@@ -875,6 +1003,12 @@ impl UiaTree {
             NodeId::TabItem(Tab::Startup) => "TabStartup".to_owned(),
             NodeId::TabItem(Tab::Services) => "TabServices".to_owned(),
             NodeId::ListView => "ListView".to_owned(),
+            NodeId::PaneGroup => "DetailsPane".to_owned(),
+            NodeId::PaneTabs => "DetailsTabs".to_owned(),
+            NodeId::PaneTab(index) => format!("DetailsTab_{index}"),
+            NodeId::PaneField(index) => format!("DetailsField_{index}"),
+            NodeId::PaneList => "DetailsList".to_owned(),
+            NodeId::PaneRow(index) => format!("DetailsRow_{index}"),
             NodeId::ListRow(index) => format!("ListRow_{index}"),
             NodeId::ListButton(index) => format!("ListButton_{index}"),
             NodeId::SearchBox => "SearchBox".to_owned(),
@@ -923,6 +1057,31 @@ impl UiaTree {
                 .reduce(union_rect)
                 .unwrap_or_default(),
             NodeId::ListView => self.list_rect,
+            NodeId::PaneGroup => self.pane.as_ref().map_or(Rect::default(), |pane| pane.rect),
+            NodeId::PaneTabs => self.pane.as_ref().map_or(Rect::default(), |pane| {
+                pane.tabs
+                    .iter()
+                    .map(|tab| tab.rect)
+                    .reduce(union_rect)
+                    .unwrap_or_default()
+            }),
+            NodeId::PaneTab(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.tabs.get(index))
+                .map_or(Rect::default(), |tab| tab.rect),
+            NodeId::PaneField(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.fields.get(index))
+                .map_or(Rect::default(), |item| item.rect),
+            NodeId::PaneList => self
+                .pane
+                .as_ref()
+                .map_or(Rect::default(), |pane| pane.list_rect),
+            NodeId::PaneRow(index) => self
+                .pane_row(index)
+                .map_or(Rect::default(), |item| item.rect),
             NodeId::ListRow(index) => self
                 .list_rows
                 .get(index)
@@ -1022,6 +1181,12 @@ impl UiaTree {
             NodeId::DiagFinding(idx) => self.diag_findings.get(idx).is_none_or(|i| i.offscreen),
             NodeId::DiagResult(idx) => self.diag_results.get(idx).is_none_or(|i| i.offscreen),
             NodeId::ListRow(index) => self.list_rows.get(index).is_none_or(|row| row.offscreen),
+            NodeId::PaneField(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.fields.get(index))
+                .is_none_or(|item| item.offscreen),
+            NodeId::PaneRow(index) => self.pane_row(index).is_none_or(|item| item.offscreen),
             _ => {
                 let rect = self.dip_rect(node);
                 rect.width() <= 0.0 || rect.height() <= 0.0
@@ -1060,6 +1225,7 @@ impl UiaTree {
                 | NodeId::ListView
                 | NodeId::ListRow(_)
                 | NodeId::ListButton(_)
+                | NodeId::PaneTab(_)
         )
     }
 
@@ -1075,6 +1241,12 @@ impl UiaTree {
             NodeId::ResourceItem(idx) => self.resources.get(idx).is_some_and(|r| r.selected),
             NodeId::DiagFinding(idx) => self.diag_findings.get(idx).is_some_and(|i| i.selected),
             NodeId::ListRow(index) => self.list_rows.get(index).is_some_and(|row| row.selected),
+            NodeId::PaneTab(index) => self
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.tabs.get(index))
+                .is_some_and(|tab| tab.selected),
+            NodeId::PaneRow(index) => self.pane_row(index).is_some_and(|item| item.selected),
             NodeId::CpuGraphModeItem(per_core) => self
                 .cpu_toggle
                 .as_ref()
@@ -1186,6 +1358,12 @@ pub(crate) fn runtime_id(node: NodeId) -> Vec<i32> {
         NodeId::ListView => vec![prefix, 34],
         NodeId::ListRow(idx) => vec![prefix, 35, idx as i32],
         NodeId::ListButton(idx) => vec![prefix, 36, idx as i32],
+        NodeId::PaneGroup => vec![prefix, 37],
+        NodeId::PaneTabs => vec![prefix, 38],
+        NodeId::PaneTab(idx) => vec![prefix, 39, idx as i32],
+        NodeId::PaneField(idx) => vec![prefix, 40, idx as i32],
+        NodeId::PaneList => vec![prefix, 41],
+        NodeId::PaneRow(idx) => vec![prefix, 42, idx as i32],
         NodeId::SearchBox => vec![prefix, 23],
         NodeId::OverflowButton => vec![prefix, 3],
         NodeId::ModeSwitch => vec![prefix, 4],
@@ -1405,6 +1583,10 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
         diff.diagnosis_structure_changed = true;
     }
 
+    if !new.compact_mode && new.tab == Tab::Processes && pane_shape(old) != pane_shape(new) {
+        diff.pane_structure_changed = true;
+    }
+
     if main_window_focused {
         let old_focus = old.focused_node();
         let new_focus = new.focused_node();
@@ -1414,6 +1596,44 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
     }
 
     diff
+}
+
+/// What decides whether the children of the details pane changed: whether it is open, which
+/// sub-tab shows, and how many fields and rows it lists.
+fn pane_shape(tree: &UiaTree) -> Option<(usize, usize, usize)> {
+    let pane = tree.pane.as_ref()?;
+    let selected = pane.tabs.iter().position(|tab| tab.selected).unwrap_or(0);
+    Some((
+        selected,
+        pane.fields.len(),
+        pane.list.as_ref().map_or(0, |list| list.rows.len()),
+    ))
+}
+
+impl UiaPane {
+    /// The deepest node of the pane at this point.
+    fn hit(&self, point: Point) -> NodeId {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.rect.contains(point)) {
+            return NodeId::PaneTab(index);
+        }
+        if let Some(index) = self
+            .fields
+            .iter()
+            .position(|item| !item.offscreen && item.rect.contains(point))
+        {
+            return NodeId::PaneField(index);
+        }
+        if let Some(list) = &self.list
+            && self.list_rect.contains(point)
+        {
+            return list
+                .rows
+                .iter()
+                .position(|row| !row.offscreen && row.rect.contains(point))
+                .map_or(NodeId::PaneList, NodeId::PaneRow);
+        }
+        NodeId::PaneGroup
+    }
 }
 
 #[cfg(test)]
@@ -1804,5 +2024,152 @@ mod tests {
         scrolled.visible_rows.remove(0);
         let diff = diff_trees(&old, &scrolled, true);
         assert!(diff.table_structure_changed);
+    }
+
+    fn sample_pane() -> UiaPane {
+        let item = |name: &str, top: f32| UiaPaneItem {
+            name: name.to_owned(),
+            rect: Rect::new(0.0, top, 1100.0, top + 22.0),
+            offscreen: false,
+            selected: false,
+        };
+        UiaPane {
+            name: "rtm.exe (PID 1)".to_owned(),
+            rect: Rect::new(0.0, 450.0, 1100.0, 696.0),
+            tabs: [SubTab::General, SubTab::Network, SubTab::Modules]
+                .into_iter()
+                .enumerate()
+                .map(|(index, tab)| UiaPaneTab {
+                    tab,
+                    name: format!("tab{index}"),
+                    rect: Rect::new(
+                        12.0 + index as f32 * 80.0,
+                        460.0,
+                        92.0 + index as f32 * 80.0,
+                        480.0,
+                    ),
+                    selected: index == 0,
+                })
+                .collect(),
+            fields: vec![
+                item("Image path: C:\\rtm.exe", 490.0),
+                item("Working directory: C:\\", 512.0),
+            ],
+            list: None,
+            list_rect: Rect::new(0.0, 484.0, 1100.0, 696.0),
+        }
+    }
+
+    #[test]
+    fn details_pane_is_a_group_with_tabs_and_text_fields() {
+        let mut tree = sample_tree();
+        assert!(!tree.root_children().contains(&NodeId::PaneGroup));
+        tree.pane = Some(sample_pane());
+        let root = tree.root_children();
+        let group = root.iter().position(|n| *n == NodeId::PaneGroup).unwrap();
+        assert_eq!(root[group - 1], NodeId::ProcessTable);
+        assert_eq!(root[group + 1], NodeId::StatusBar);
+        assert_eq!(
+            tree.children(NodeId::PaneGroup),
+            [NodeId::PaneTabs, NodeId::PaneField(0), NodeId::PaneField(1)]
+        );
+        assert_eq!(
+            tree.children(NodeId::PaneTabs),
+            [NodeId::PaneTab(0), NodeId::PaneTab(1), NodeId::PaneTab(2)]
+        );
+        assert_eq!(
+            tree.control_type(NodeId::PaneTab(1)),
+            UIA_TabItemControlTypeId
+        );
+        assert_eq!(
+            tree.control_type(NodeId::PaneField(0)),
+            UIA_TextControlTypeId
+        );
+        assert_eq!(tree.name(NodeId::PaneField(1)), "Working directory: C:\\");
+        assert!(tree.is_selected(NodeId::PaneTab(0)));
+        assert!(!tree.is_selected(NodeId::PaneTab(2)));
+        assert_eq!(tree.parent(NodeId::PaneField(0)), Some(NodeId::PaneGroup));
+        assert_eq!(
+            tree.hit_test(Point { x: 20.0, y: 470.0 }),
+            HitResult::Node(NodeId::PaneTab(0))
+        );
+        assert_eq!(
+            tree.hit_test(Point { x: 400.0, y: 500.0 }),
+            HitResult::Node(NodeId::PaneField(0))
+        );
+    }
+
+    #[test]
+    fn details_pane_lists_rows_and_reports_structure_changes() {
+        let mut tree = sample_tree();
+        let mut pane = sample_pane();
+        pane.fields.clear();
+        pane.tabs[0].selected = false;
+        pane.tabs[2].selected = true;
+        pane.list = Some(UiaPaneList {
+            name: "Modules".to_owned(),
+            rows: vec![UiaPaneItem {
+                name: "Name: ntdll.dll; Size: 2 MB".to_owned(),
+                rect: Rect::new(0.0, 520.0, 1100.0, 542.0),
+                offscreen: false,
+                selected: true,
+            }],
+        });
+        tree.pane = Some(pane);
+        assert_eq!(
+            tree.children(NodeId::PaneGroup),
+            [NodeId::PaneTabs, NodeId::PaneList]
+        );
+        assert_eq!(tree.children(NodeId::PaneList), [NodeId::PaneRow(0)]);
+        assert_eq!(
+            tree.control_type(NodeId::PaneRow(0)),
+            UIA_ListItemControlTypeId
+        );
+        assert_eq!(tree.name(NodeId::PaneRow(0)), "Name: ntdll.dll; Size: 2 MB");
+        assert!(tree.is_selected(NodeId::PaneRow(0)));
+        assert_eq!(
+            tree.hit_test(Point { x: 300.0, y: 530.0 }),
+            HitResult::Node(NodeId::PaneRow(0))
+        );
+        let mut closed = tree.clone();
+        closed.pane = None;
+        assert!(diff_trees(&closed, &tree, true).pane_structure_changed);
+        assert!(!diff_trees(&tree, &tree.clone(), true).pane_structure_changed);
+        let ids: HashSet<Vec<i32>> = [
+            NodeId::PaneGroup,
+            NodeId::PaneTabs,
+            NodeId::PaneTab(0),
+            NodeId::PaneField(0),
+            NodeId::PaneList,
+            NodeId::PaneRow(0),
+        ]
+        .into_iter()
+        .map(runtime_id)
+        .collect();
+        assert_eq!(ids.len(), 6);
+    }
+
+    #[test]
+    fn handle_result_button_is_named_close_handle() {
+        let item = |close_handle| UiaDiagItem {
+            name: "x.exe (1)".to_owned(),
+            help: String::new(),
+            rect: Rect::new(0.0, 0.0, 100.0, 40.0),
+            selected: false,
+            offscreen: false,
+            show: Some(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            end: Some(Rect::new(10.0, 0.0, 20.0, 10.0)),
+            close_handle,
+        };
+        let mut tree = sample_tree();
+        tree.language = Language::English;
+        tree.diag_results = vec![item(false), item(true)];
+        let end = |index| NodeId::DiagResultButton(index, ButtonKind::End);
+        assert_eq!(tree.name(end(0)), "End task");
+        assert_eq!(tree.name(end(1)), "Close handle");
+        assert_eq!(
+            tree.name(NodeId::DiagResultButton(1, ButtonKind::Show)),
+            tree.name(NodeId::DiagResultButton(0, ButtonKind::Show))
+        );
     }
 }

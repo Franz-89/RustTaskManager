@@ -185,6 +185,10 @@ pub enum Command {
     OpenVirusTotalReport,
     VirusTotalSettings,
     ExportSnapshot,
+    // Opt-in update check.
+    ToggleCheckUpdates,
+    CheckUpdatesNow,
+    OpenUpdatePage,
 }
 
 impl Command {

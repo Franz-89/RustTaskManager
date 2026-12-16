@@ -128,6 +128,8 @@ impl App {
         language: Language,
         theme: Theme,
     ) -> Result<Self> {
+        let (check_updates, last_update_check) =
+            (settings.check_updates, settings.last_update_check);
         let compact_mode = settings.compact_mode;
         let always_on_top = settings.always_on_top;
         let minimize_to_tray = settings.minimize_to_tray;
@@ -250,6 +252,7 @@ impl App {
         app.update_sampling();
         app.p4_read_sessions();
         app.begin_impact_check(args.tray);
+        app.p5_init_updates(check_updates, last_update_check);
         if initial_tab == Tab::Startup {
             app.refresh_startup();
         }
@@ -431,7 +434,8 @@ impl App {
                 .p4
                 .note()
                 .or_else(|| self.etw_note())
-                .or_else(|| self.p5.note()),
+                .or_else(|| self.p5.note())
+                .or_else(|| self.p5.update_note()),
         };
         let compact_mode = self.compact_mode;
         let view: &dyn View = if compact_mode {
@@ -715,6 +719,8 @@ impl App {
             record_in_background: self.record_in_background,
             services_non_microsoft: self.p4_non_microsoft(),
             details_height: self.processes.pane.height().round() as u16,
+            check_updates: self.p5.check_updates(),
+            last_update_check: self.p5.last_update_check(),
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -1001,6 +1007,10 @@ impl App {
                 self.open_overflow();
                 return;
             }
+            if self.chrome.status_rect().contains(point) && self.p5.update_note().is_some() {
+                self.execute(Command::OpenUpdatePage);
+                return;
+            }
         }
         let hovering = match event {
             MouseEvent::Move(point) => self.chrome.overflow.contains(point),
@@ -1046,6 +1056,8 @@ impl App {
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
             record_in_background: self.record_in_background,
+            check_updates: self.p5.check_updates(),
+            update_version: self.p5.update_version(),
             start_with_windows: autostart::is_enabled(),
             ifeo: ifeo::query_status(),
             sessions: self.p4_sessions(),
@@ -1803,6 +1815,7 @@ impl App {
                         self.execute(command);
                     }
                 }
+                UiaAction::SelectPaneTab(tab) => self.execute(Command::DetailsSubTab(tab)),
                 UiaAction::InvokeBrowse => self.execute(Command::BrowseFile),
                 UiaAction::InvokeFindPort => self.execute(Command::QueryPort),
             }
@@ -1841,7 +1854,8 @@ impl App {
                 .p4
                 .note()
                 .or_else(|| self.etw_note())
-                .or_else(|| self.p5.note()),
+                .or_else(|| self.p5.note())
+                .or_else(|| self.p5.update_note()),
         };
         let base_status = crate::chrome::status_text(&status, &context);
         let refresh = crate::chrome::refresh_label(self.refresh, &context);
@@ -2013,6 +2027,7 @@ impl App {
                         }
                     })
                     .collect();
+                tree.pane = self.processes.pane.uia(&context);
             }
             Tab::Performance => {
                 tree.sidebar_rect = self.performance.sidebar_bounds();

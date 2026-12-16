@@ -354,6 +354,15 @@ strings! {
     HandlesCloseAction => ("Close handle", "Close handle"),
     HandlesCloseHeading => ("Close this handle?", "Close this handle?"),
     HandlesCloseBody => ("Closing a handle can make the program crash or lose data.", "Closing a handle can make the program crash or lose data."),
+    // update check
+    UpdateCheckMenu => ("Check for updates", "Check for updates"),
+    UpdateCheckNow => ("Check now", "Check now"),
+    UpdateOpenMenu => ("Open the release page ({version})", "Open the release page ({version})"),
+    UpdateAvailable => ("Update available: {version} (click here to open the release page)", "Update available: {version} (click here to open the release page)"),
+    UpdateNone => ("No update available", "No update available"),
+    UpdateUnavailable => ("Update information not available", "Update information not available"),
+    UiaPaneTabs => ("Details tabs", "Details tabs"),
+    UpdateFailed => ("Update check failed: {error}", "Update check failed: {error}"),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -13,6 +13,7 @@ use crate::{
     metrics::{self as m, Point, Rect},
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response},
+    uia::{UiaPane, UiaPaneItem, UiaPaneList, UiaPaneTab, clip_rect},
 };
 use rtm_core::model::ProcessKey;
 use windows_core::Result;
@@ -883,7 +884,110 @@ impl DetailsPane {
         }
     }
 
-    /// The text rows for UI Automation and for tests: label and value of each field.
+    /// What UI Automation exposes of the open pane: the sub-tabs, the General fields as
+    /// "label: value" text, and the rows that the Network or Modules grid shows.
+    pub(crate) fn uia(&self, context: &PaintContext<'_>) -> Option<UiaPane> {
+        if !self.open || self.bounds.height() <= 0.0 {
+            return None;
+        }
+        let language = context.language;
+        let tabs = self
+            .segments()
+            .map(|(tab, rect)| UiaPaneTab {
+                tab,
+                name: language.get(tab.label()).to_owned(),
+                rect,
+                selected: tab == self.tab,
+            })
+            .collect();
+        let mut fields = Vec::new();
+        let mut list = None;
+        if self.target.is_some() {
+            match self.tab {
+                SubTab::General => {
+                    for (index, field) in self.fields.iter().enumerate() {
+                        let rect = self.field_rect(index);
+                        fields.push(UiaPaneItem {
+                            name: format!("{}: {}", language.get(field.label), field.value),
+                            rect: clip_rect(rect, self.body),
+                            offscreen: !self.fits(rect),
+                            selected: false,
+                        });
+                    }
+                }
+                SubTab::Network => {
+                    let titles = NetColumn::ALL.map(|column| language.get(column.title()));
+                    let rows = self
+                        .net_grid
+                        .visible_rows()
+                        .filter_map(|index| {
+                            let row = self.net_rows.get(index)?;
+                            let cells = NetColumn::ALL
+                                .map(|column| net_cell(row, column, language, context.numbers));
+                            Some(self.uia_grid_row(&self.net_grid, index, &titles, &cells))
+                        })
+                        .collect();
+                    list = Some(UiaPaneList {
+                        name: language.get(SubTab::Network.label()).to_owned(),
+                        rows,
+                    });
+                }
+                SubTab::Modules => {
+                    let titles = ModColumn::ALL.map(|column| language.get(column.title()));
+                    let rows = self
+                        .mod_grid
+                        .visible_rows()
+                        .filter_map(|index| {
+                            let row = self.mods.get(*self.mod_visible.get(index)?)?;
+                            let cells =
+                                ModColumn::ALL.map(|column| mod_cell(row, column, context.numbers));
+                            Some(self.uia_grid_row(&self.mod_grid, index, &titles, &cells))
+                        })
+                        .collect();
+                    list = Some(UiaPaneList {
+                        name: language.get(SubTab::Modules.label()).to_owned(),
+                        rows,
+                    });
+                }
+            }
+        }
+        Some(UiaPane {
+            name: if self.title.is_empty() {
+                language.get(Key::PaneGeneral).to_owned()
+            } else {
+                self.title.clone()
+            },
+            rect: self.bounds,
+            tabs,
+            fields,
+            list,
+            list_rect: self.body,
+        })
+    }
+
+    fn uia_grid_row(
+        &self,
+        grid: &Grid,
+        index: usize,
+        titles: &[&str],
+        cells: &[String],
+    ) -> UiaPaneItem {
+        let rect = grid.row_rect(index);
+        let name = titles
+            .iter()
+            .zip(cells)
+            .map(|(title, cell)| format!("{title}: {cell}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        UiaPaneItem {
+            name,
+            rect: clip_rect(rect, self.body),
+            offscreen: !self.fits(rect),
+            selected: grid.selected() == Some(index),
+        }
+    }
+
+    /// The text rows for tests: label and value of each field.
     #[cfg(test)]
     pub fn fields(&self) -> &[Field] {
         &self.fields

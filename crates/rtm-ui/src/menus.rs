@@ -20,6 +20,9 @@ pub(crate) struct OverflowState {
     pub compact_mode: bool,
     pub minimize_to_tray: bool,
     pub record_in_background: bool,
+    pub check_updates: bool,
+    /// The version of a known newer release.
+    pub update_version: Option<String>,
     pub start_with_windows: bool,
     pub ifeo: IfeoStatus,
     /// Sessions of this machine, as last read.
@@ -111,6 +114,19 @@ impl Menu {
             0,
         );
         menu.push(lang.get(Key::ExportMenu), Command::ExportSnapshot, 0);
+        menu.push(
+            lang.get(Key::UpdateCheckMenu),
+            Command::ToggleCheckUpdates,
+            if state.check_updates { MF_CHECKED } else { 0 },
+        );
+        menu.push(lang.get(Key::UpdateCheckNow), Command::CheckUpdatesNow, 0);
+        if let Some(version) = &state.update_version {
+            menu.push(
+                &lang.get(Key::UpdateOpenMenu).replace("{version}", version),
+                Command::OpenUpdatePage,
+                0,
+            );
+        }
         let listed: Vec<&SessionInfo> = state
             .sessions
             .iter()

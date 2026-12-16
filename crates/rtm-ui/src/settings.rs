@@ -34,6 +34,10 @@ pub struct Settings {
     pub services_non_microsoft: bool,
     /// Height of the process details pane in DIPs; 0 is the default height.
     pub details_height: u16,
+    /// Opt-in: look for a newer release on GitHub at most once a day.
+    pub check_updates: bool,
+    /// Unix time of the last update check (0 = never).
+    pub last_update_check: u64,
 }
 
 impl Default for Settings {
@@ -52,6 +56,8 @@ impl Default for Settings {
             record_in_background: false,
             services_non_microsoft: false,
             details_height: 0,
+            check_updates: false,
+            last_update_check: 0,
         }
     }
 }
@@ -142,6 +148,12 @@ impl Settings {
                 ("history", "record_in_background") => {
                     set_bool(&mut settings.record_in_background, value);
                 }
+                ("updates", "check") => set_bool(&mut settings.check_updates, value),
+                ("updates", "last_check") => {
+                    if let Ok(time) = value.parse() {
+                        settings.last_update_check = time;
+                    }
+                }
                 ("services", "non_microsoft") => {
                     set_bool(&mut settings.services_non_microsoft, value);
                 }
@@ -202,7 +214,7 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
@@ -214,6 +226,8 @@ impl Settings {
             u8::from(self.minimize_to_tray),
             u8::from(self.record_in_background),
             u8::from(self.services_non_microsoft),
+            u8::from(self.check_updates),
+            self.last_update_check,
         );
         for ColumnSetting {
             column,
@@ -304,6 +318,8 @@ mod tests {
             record_in_background: true,
             services_non_microsoft: true,
             details_height: 312,
+            check_updates: true,
+            last_update_check: 1_800_000_000,
             ..Settings::default()
         };
         settings.columns.swap(0, 3);

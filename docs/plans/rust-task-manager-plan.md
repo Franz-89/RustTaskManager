@@ -229,7 +229,7 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ## Fase 6 — Distribuzione
 
-- [ ] Build ARM64 (compilazione incrociata sulla CI, da confermare al primo avvio della CI)
+- [x] Build ARM64 (compilazione incrociata sulla CI, verde; non provata su un dispositivo ARM64)
 - [ ] Firma del codice (scegliere il certificato) per evitare gli avvisi di SmartScreen
 - [x] Pacchetto portabile `.zip` (`cargo xtask package`, flusso di rilascio sui tag `v*`) e modelli di manifest per winget; l'invio a winget richiede un repository pubblico
 - [ ] Controllo degli aggiornamenti, solo se l'utente lo attiva

@@ -10,6 +10,9 @@
 //! - [`apps`]: windows of each process, "not responding" state, grouping into apps.
 //! - [`diagnostics`]: detection of slow-PC causes from the snapshot stream.
 //! - [`etw`]: per-process network and disk throughput from ETW (needs administrator rights).
+//! - [`workdir`]: the current directory of a process, read from its PEB.
+//! - [`net`]: a minimal HTTPS GET over WinHTTP (VirusTotal and the update check).
+//! - [`update`]: the opt-in check for a newer release on GitHub.
 //! - [`files`]: which processes use a file (Restart Manager).
 //! - [`sampler`]: the sampling thread that publishes snapshots.
 
@@ -23,6 +26,7 @@ pub mod files;
 pub mod handles;
 pub mod model;
 pub mod modules;
+pub mod net;
 pub mod nt;
 pub mod ports;
 pub mod process;
@@ -33,3 +37,5 @@ pub mod services;
 pub mod sessions;
 pub mod startup;
 pub mod system;
+pub mod update;
+pub mod workdir;

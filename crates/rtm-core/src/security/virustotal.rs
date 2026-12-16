@@ -11,15 +11,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    ptr::{null, null_mut},
     time::{Duration, Instant},
-};
-
-use windows_sys::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
 };
 
 use super::{hash::sha256_hex, json::Json};
@@ -179,35 +171,6 @@ pub trait Transport: Send {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WinHttp;
 
-struct Internet(*mut std::ffi::c_void);
-
-impl Drop for Internet {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from a successful WinHttp open call.
-        unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-fn open(handle: *mut std::ffi::c_void) -> io::Result<Internet> {
-    if handle.is_null() {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(Internet(handle))
-    }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
-
-fn ok(result: i32) -> io::Result<()> {
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 impl Transport for WinHttp {
     fn get(&self, host: &str, path: &str, api_key: &str) -> io::Result<(u16, Vec<u8>)> {
         if api_key.bytes().any(|b| !b.is_ascii_graphic()) {
@@ -216,88 +179,13 @@ impl Transport for WinHttp {
                 "invalid API key",
             ));
         }
-        // SAFETY: all strings are NUL-terminated wide strings that live for the call.
-        let session = open(unsafe {
-            WinHttpOpen(
-                wide("RustTaskManager").as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                null(),
-                null(),
-                0,
-            )
-        })?;
-        // SAFETY: the session handle is live.
-        ok(unsafe { WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 20_000) })?;
-        let host_w = wide(host);
-        // SAFETY: the session handle and host string are valid.
-        let connection = open(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), 443, 0) })?;
-        let path_w = wide(path);
-        // SAFETY: valid handles and NUL-terminated strings; the accept-type list is null.
-        let request = open(unsafe {
-            WinHttpOpenRequest(
-                connection.0,
-                wide("GET").as_ptr(),
-                path_w.as_ptr(),
-                null(),
-                null(),
-                null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        })?;
-        let headers = wide(&format!(
-            "x-apikey: {api_key}\r\naccept: application/json\r\n"
-        ));
-        // SAFETY: the headers are a wide string of the stated length (-1 = NUL-terminated).
-        ok(unsafe { WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) })?;
-        // SAFETY: the request was sent.
-        ok(unsafe { WinHttpReceiveResponse(request.0, null_mut()) })?;
-
-        let mut status = 0_u32;
-        let mut size = size_of::<u32>() as u32;
-        // SAFETY: the output is a writable u32 and `size` states its length.
-        ok(unsafe {
-            WinHttpQueryHeaders(
-                request.0,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&mut status as *mut u32).cast(),
-                &mut size,
-                null_mut(),
-            )
-        })?;
-
-        let mut body = Vec::new();
-        loop {
-            let mut available = 0_u32;
-            // SAFETY: the output is a writable u32.
-            ok(unsafe { WinHttpQueryDataAvailable(request.0, &mut available) })?;
-            if available == 0 {
-                break;
-            }
-            if body.len() + available as usize > MAX_BODY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "answer too large",
-                ));
-            }
-            let start = body.len();
-            body.resize(start + available as usize, 0);
-            let mut read = 0_u32;
-            // SAFETY: the buffer holds `available` writable bytes past `start`.
-            ok(unsafe {
-                WinHttpReadData(
-                    request.0,
-                    body[start..].as_mut_ptr().cast(),
-                    available,
-                    &mut read,
-                )
-            })?;
-            body.truncate(start + read as usize);
-            if read == 0 {
-                break;
-            }
-        }
-        Ok((status as u16, body))
+        crate::net::http_get(
+            host,
+            path,
+            "RustTaskManager",
+            &[("x-apikey", api_key), ("accept", "application/json")],
+            MAX_BODY,
+        )
     }
 }
 

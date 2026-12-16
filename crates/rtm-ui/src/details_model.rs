@@ -142,6 +142,15 @@ pub(crate) enum HashView<'a> {
     Unavailable,
 }
 
+/// The working directory row of the General tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkDirView<'a> {
+    Reading,
+    Done(&'a str),
+    /// Not readable (protected process, other user, or already gone).
+    Unavailable,
+}
+
 /// The VirusTotal row of the General tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VtView<'a> {
@@ -159,6 +168,7 @@ pub(crate) struct GeneralInput<'a> {
     /// Every stage of the details worker has run: a missing value is final.
     pub complete: bool,
     pub command_line: Option<&'a str>,
+    pub work_dir: WorkDirView<'a>,
     pub company: Option<&'a str>,
     pub version: Option<&'a str>,
     pub signature: Option<&'a Signature>,
@@ -190,6 +200,17 @@ pub(crate) fn general_fields(input: &GeneralInput<'_>, language: Language) -> Ve
     };
     push(Key::FieldImage, text_or(input.image));
     push(Key::FieldCommandLine, text_or(input.command_line));
+    push(
+        Key::FieldWorkingDirectory,
+        match input.work_dir {
+            WorkDirView::Reading => (language.get(Key::PaneComputing).to_owned(), FieldStyle::Dim),
+            WorkDirView::Done(path) => (path.to_owned(), FieldStyle::Normal),
+            WorkDirView::Unavailable => (
+                language.get(Key::PaneNotAvailable).to_owned(),
+                FieldStyle::Dim,
+            ),
+        },
+    );
     push(Key::FieldPublisher, text_or(input.company));
     push(Key::FieldVersion, text_or(input.version));
     push(
@@ -820,6 +841,7 @@ mod tests {
             image: Some(r"C:\Users\Ann\Downloads\tool.exe"),
             complete: true,
             command_line: None,
+            work_dir: WorkDirView::Done(r"C:\Users\Ann\Downloads"),
             company: Some("Contoso"),
             version: Some("1.2.3"),
             signature: Some(&Signature::Unsigned),

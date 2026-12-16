@@ -8,8 +8,9 @@ pub(crate) mod tree;
 mod variant;
 
 pub(crate) use tree::{
-    NodeId, RowId, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaListButton, UiaListRow,
-    UiaResourceItem, UiaRow, UiaRowSummary, UiaTree, clip_rect,
+    NodeId, RowId, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaListButton, UiaListRow, UiaPane,
+    UiaPaneItem, UiaPaneList, UiaPaneTab, UiaResourceItem, UiaRow, UiaRowSummary, UiaTree,
+    clip_rect,
 };
 
 use crate::{
@@ -80,6 +81,8 @@ pub(crate) enum UiaAction {
     SelectListRow(usize),
     /// Invoke a toolbar button of the list tab that is shown.
     InvokeListButton(usize),
+    /// Select a sub-tab of the details pane.
+    SelectPaneTab(crate::details_pane::SubTab),
 }
 
 /// Thread-safe bridge shared between [`Controller`] on the UI thread and all live COM providers.
@@ -439,6 +442,22 @@ impl Controller {
                 let _ = unsafe {
                     UiaRaiseStructureChangedEvent(
                         &list,
+                        StructureChangeType_ChildrenInvalidated,
+                        null_mut(),
+                        0,
+                    )
+                };
+            }
+        }
+
+        if diff.pane_structure_changed {
+            for node in [NodeId::PaneGroup, NodeId::PaneTabs, NodeId::PaneList] {
+                let element = make_node_simple(Arc::clone(bridge), node);
+                // SAFETY: `element` is a valid provider and `null_mut()`/0 is valid for
+                // `ChildrenInvalidated`.
+                let _ = unsafe {
+                    UiaRaiseStructureChangedEvent(
+                        &element,
                         StructureChangeType_ChildrenInvalidated,
                         null_mut(),
                         0,

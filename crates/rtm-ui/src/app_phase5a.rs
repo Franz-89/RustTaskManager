@@ -11,8 +11,8 @@
 use super::*;
 use crate::{
     details_model::{
-        self, GeneralInput, HashView, ModRow, VtView, general_fields, net_rows, vt_error_text,
-        vt_summary,
+        self, GeneralInput, HashView, ModRow, VtView, WorkDirView, general_fields, net_rows,
+        vt_error_text, vt_summary,
     },
     details_pane::{ModState, NetState, SubTab},
     etw_host::Demand,
@@ -32,6 +32,7 @@ use rtm_core::{
         save_api_key, sha256_file, sha256_hex,
     },
 };
+use rtm_core::{update, workdir};
 use std::result::Result;
 use std::{
     collections::HashMap,
@@ -81,6 +82,15 @@ enum Vt {
 }
 
 #[derive(Clone, Debug, Default)]
+enum WorkDir {
+    #[default]
+    Idle,
+    Busy,
+    Done(String),
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default)]
 enum Mods {
     #[default]
     Idle,
@@ -98,6 +108,7 @@ struct Entry {
     /// The lookup was handed to a worker.
     vt_started: bool,
     mods: Mods,
+    work_dir: WorkDir,
 }
 
 enum Event {
@@ -114,11 +125,30 @@ enum Event {
         key: ProcessKey,
         result: Result<Vec<ModRow>, ModulesError>,
     },
+    WorkDir {
+        key: ProcessKey,
+        result: Option<String>,
+    },
     Connections {
         pid: u32,
         result: Result<Vec<Connection>, String>,
     },
     Exported(Result<PathBuf, String>),
+    Update {
+        manual: bool,
+        result: Result<update::Outcome, update::UpdateError>,
+    },
+}
+
+/// The opt-in update check: the setting, the time of the last check and a known newer release.
+#[derive(Default)]
+struct UpdateState {
+    enabled: bool,
+    /// Unix time of the last check (0 = never).
+    last_check: u64,
+    busy: bool,
+    /// A newer release: the status text, the page that shows it and its version.
+    available: Option<(String, String, String)>,
 }
 
 enum ModulesError {
@@ -149,6 +179,31 @@ impl Mailbox {
     }
 }
 
+/// Opens a web page in the default browser (on a worker: the shell may be slow to answer).
+fn open_url(url: String) {
+    let _ = spawn("rtm-open-url", move || {
+        let _com = crate::integration::ComGuard::init();
+        let target: Vec<u16> = crate::strings::wide(&url);
+        // SAFETY: Both strings are terminated; no window owns the browser.
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                windows_sys::w!("open"),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            );
+        }
+    });
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
     thread::Builder::new().name(name.into()).spawn(work).is_ok()
 }
@@ -173,10 +228,12 @@ pub(super) struct State {
     entries: Vec<(ProcessKey, Entry)>,
     hash_busy: bool,
     modules_busy: bool,
+    work_dir_busy: bool,
     net: NetFeed,
     vt_client: Arc<Mutex<Option<VtClient>>>,
     note: Option<(String, Instant)>,
     exporting: bool,
+    update: UpdateState,
 }
 
 impl State {
@@ -194,15 +251,48 @@ impl State {
             entries: Vec::new(),
             hash_busy: false,
             modules_busy: false,
+            work_dir_busy: false,
             net: NetFeed::default(),
             vt_client: Arc::default(),
             note: None,
             exporting: false,
+            update: UpdateState::default(),
         }
     }
 
     pub fn note(&self) -> Option<&str> {
         self.note.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The status text for a known newer release (stays until the program ends).
+    pub fn update_note(&self) -> Option<&str> {
+        self.update
+            .available
+            .as_ref()
+            .map(|(text, _, _)| text.as_str())
+    }
+
+    /// The version of a known newer release, for the menu.
+    pub fn update_version(&self) -> Option<String> {
+        self.update
+            .available
+            .as_ref()
+            .map(|(_, _, version)| version.clone())
+    }
+
+    pub fn update_url(&self) -> Option<&str> {
+        self.update
+            .available
+            .as_ref()
+            .map(|(_, url, _)| url.as_str())
+    }
+
+    pub fn check_updates(&self) -> bool {
+        self.update.enabled
+    }
+
+    pub fn last_update_check(&self) -> u64 {
+        self.update.last_check
     }
 
     fn entry(&mut self, key: ProcessKey) -> &mut Entry {
@@ -255,6 +345,9 @@ pub(super) fn handles(command: Command) -> bool {
             | Command::OpenVirusTotalReport
             | Command::VirusTotalSettings
             | Command::ExportSnapshot
+            | Command::ToggleCheckUpdates
+            | Command::CheckUpdatesNow
+            | Command::OpenUpdatePage
     )
 }
 
@@ -345,6 +438,74 @@ impl App {
         self.p5_place_filter();
     }
 
+    /// Restores the update setting read from the settings file.
+    pub(super) fn p5_init_updates(&mut self, enabled: bool, last_check: u64) {
+        self.p5.update.enabled = enabled;
+        self.p5.update.last_check = last_check;
+        self.p5_update_tick();
+    }
+
+    /// Starts the daily check when the setting is on and a day passed since the last one.
+    pub(super) fn p5_update_tick(&mut self) {
+        if self.p5.update.enabled
+            && !self.p5.update.busy
+            && update::is_due(self.p5.update.last_check, unix_now())
+        {
+            self.p5_start_update_check(false);
+        }
+    }
+
+    /// One request on a worker. `manual` is "Check now": its outcome is always reported.
+    fn p5_start_update_check(&mut self, manual: bool) {
+        if self.p5.update.busy {
+            return;
+        }
+        self.p5.update.busy = true;
+        self.p5.update.last_check = unix_now();
+        self.schedule_save();
+        let mailbox = self.p5.mailbox.clone();
+        if !spawn("rtm-update-check", move || {
+            let result = update::check(env!("CARGO_PKG_VERSION"));
+            mailbox.post(Event::Update { manual, result });
+        }) {
+            self.p5.update.busy = false;
+        }
+    }
+
+    fn p5_update_result(
+        &mut self,
+        manual: bool,
+        result: Result<update::Outcome, update::UpdateError>,
+    ) {
+        self.p5.update.busy = false;
+        let text = match result {
+            Ok(update::Outcome::Newer(release)) => {
+                let note = self
+                    .language
+                    .get(Key::UpdateAvailable)
+                    .replace("{version}", &release.version);
+                self.p5.update.available = Some((note, release.url, release.version));
+                None
+            }
+            Ok(update::Outcome::UpToDate) => {
+                self.p5.update.available = None;
+                manual.then(|| self.language.get(Key::UpdateNone).to_owned())
+            }
+            Err(update::UpdateError::NotAvailable) => {
+                manual.then(|| self.language.get(Key::UpdateUnavailable).to_owned())
+            }
+            Err(error) => manual.then(|| {
+                self.language
+                    .get(Key::UpdateFailed)
+                    .replace("{error}", &error.to_string())
+            }),
+        };
+        match text {
+            Some(text) => self.p5_note_set(text),
+            None => self.request_paint(),
+        }
+    }
+
     fn p5_note_set(&mut self, text: String) {
         self.p5.note = Some((text, Instant::now()));
         self.request_paint();
@@ -371,6 +532,19 @@ impl App {
             Command::OpenVirusTotalReport => self.p5_open_report(),
             Command::VirusTotalSettings => self.queue_dialog(PendingDialog::VirusTotal),
             Command::ExportSnapshot => self.queue_dialog(PendingDialog::Export),
+            Command::ToggleCheckUpdates => {
+                self.p5.update.enabled = !self.p5.update.enabled;
+                self.schedule_save();
+                if self.p5.update.enabled {
+                    self.p5_start_update_check(false);
+                }
+            }
+            Command::CheckUpdatesNow => self.p5_start_update_check(true),
+            Command::OpenUpdatePage => {
+                if let Some(url) = self.p5.update_url() {
+                    open_url(url.to_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -471,6 +645,7 @@ impl App {
         {
             self.p5.note = None;
         }
+        self.p5_update_tick();
         if snapshot.mode != SamplingMode::Full {
             return;
         }
@@ -585,7 +760,7 @@ impl App {
         }
         self.p5_pump_hash(key, path.as_deref());
         match self.processes.pane.tab() {
-            SubTab::General => {}
+            SubTab::General => self.p5_pump_work_dir(key),
             SubTab::Modules => self.p5_pump_modules(key),
             SubTab::Network => self.p5_refresh_network(key),
         }
@@ -643,6 +818,26 @@ impl App {
                 entry.vt = Vt::Failed(language.get(Key::VtHashFailed).replace("{error}", &error));
             }
             Hash::Idle | Hash::Busy => {}
+        }
+    }
+
+    fn p5_pump_work_dir(&mut self, key: ProcessKey) {
+        if self.p5.work_dir_busy {
+            return;
+        }
+        let entry = self.p5.entry(key);
+        if !matches!(entry.work_dir, WorkDir::Idle) {
+            return;
+        }
+        entry.work_dir = WorkDir::Busy;
+        let mailbox = self.p5.mailbox.clone();
+        self.p5.work_dir_busy = true;
+        if !spawn("rtm-workdir", move || {
+            let result = workdir::current_directory(key).ok();
+            mailbox.post(Event::WorkDir { key, result });
+        }) {
+            self.p5.work_dir_busy = false;
+            self.p5.entry(key).work_dir = WorkDir::Unavailable;
         }
     }
 
@@ -773,6 +968,11 @@ impl App {
             }
             _ => HashView::Computing,
         };
+        let work_dir = match entry.map(|entry| &entry.work_dir) {
+            Some(WorkDir::Done(path)) => WorkDirView::Done(path),
+            Some(WorkDir::Unavailable) => WorkDirView::Unavailable,
+            _ => WorkDirView::Reading,
+        };
         let vt_text;
         let vt = match entry.map(|entry| &entry.vt) {
             None | Some(Vt::None) => VtView::Idle,
@@ -791,6 +991,7 @@ impl App {
             image,
             complete: details.is_some_and(|details| details.complete),
             command_line: details.and_then(|details| details.command_line.as_deref()),
+            work_dir,
             company: info.and_then(|info| info.company.as_deref()),
             version: info.and_then(|info| info.version.as_deref()),
             signature,
@@ -841,22 +1042,7 @@ impl App {
             Some(Hash::Done(_, hex)) => hex.clone(),
             _ => return,
         };
-        let url = report_url(&hex);
-        let _ = spawn("rtm-open-report", move || {
-            let _com = crate::integration::ComGuard::init();
-            let target: Vec<u16> = crate::strings::wide(&url);
-            // SAFETY: Both strings are terminated; no window owns the browser.
-            unsafe {
-                windows_sys::Win32::UI::Shell::ShellExecuteW(
-                    std::ptr::null_mut(),
-                    windows_sys::w!("open"),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-                );
-            }
-        });
+        open_url(report_url(&hex));
     }
 
     /// The VirusTotal dialog (run with no borrow of the application held).
@@ -989,6 +1175,11 @@ impl App {
                 }
                 self.p5_refresh();
             }
+            Event::WorkDir { key, result } => {
+                self.p5.work_dir_busy = false;
+                self.p5.entry(key).work_dir = result.map_or(WorkDir::Unavailable, WorkDir::Done);
+                self.p5_refresh();
+            }
             Event::Connections { pid, result } => {
                 if self.p5.net.pid == pid {
                     self.p5.net.busy = false;
@@ -998,6 +1189,7 @@ impl App {
                     self.p5.net.busy = false;
                 }
             }
+            Event::Update { manual, result } => self.p5_update_result(manual, result),
             Event::Exported(result) => {
                 self.p5.exporting = false;
                 let text = match result {

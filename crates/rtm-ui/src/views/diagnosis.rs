@@ -383,6 +383,8 @@ pub(crate) struct UiaDiagItem {
     pub offscreen: bool,
     pub show: Option<Rect>,
     pub end: Option<Rect>,
+    /// The end button closes a handle (handle search) instead of ending a task.
+    pub close_handle: bool,
 }
 
 pub struct DiagnosisView {
@@ -891,6 +893,7 @@ impl DiagnosisView {
                     end: self
                         .card_button(index, ButtonKind::End)
                         .map(|r| crate::uia::clip_rect(r, body)),
+                    close_handle: false,
                 }
             })
             .collect()
@@ -915,6 +918,7 @@ impl DiagnosisView {
                     end: self
                         .result_button(index, ButtonKind::End)
                         .map(|r| crate::uia::clip_rect(r, body)),
+                    close_handle: row.handle.is_some(),
                 }
             })
             .collect()

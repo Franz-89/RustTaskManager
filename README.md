@@ -8,9 +8,16 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 
 **Processi**
 - Vista ad `Albero` o ad `Elenco`, con i processi raggruppati in `App`, `Processi in background` e `Processi di Windows`.
-- Colonne configurabili (ordinabili, ridimensionabili, spostabili): `Nome`, `Stato`, `CPU`, `Memoria`, `I/O`, `GPU`, `PID`, `Processo padre`, `Sessione`, `Descrizione`, `Autore`, `Versione`, `Firma`, `Percorso`, `Riga di comando`, `Thread`, `Handle`, `Set di lavoro`, `Picco set di lavoro`, `Letture I/O`, `Scritture I/O`, `Tempo CPU`, `Titolo finestra`.
+- Colonne configurabili (ordinabili, ridimensionabili, spostabili): `Nome`, `Stato`, `CPU`, `Memoria`, `I/O`, `GPU`, `PID`, `Processo padre`, `Sessione`, `Descrizione`, `Autore`, `Versione`, `Firma`, `Percorso`, `Riga di comando`, `Thread`, `Handle`, `Set di lavoro`, `Picco set di lavoro`, `Letture I/O`, `Scritture I/O`, `Tempo CPU`, `Titolo finestra`, `Utente`, `Sicurezza`, `Rete` e `Disco`.
+- `Rete` e `Disco` mostrano il traffico di rete e le richieste di I/O sui file di ogni processo, ricavati da Event Tracing for Windows (ETW). Servono privilegi di amministratore (senza, la barra di stato lo segnala) e la raccolta parte solo mentre la colonna è visibile. `Disco` conta le richieste al file system (cache inclusa), come la colonna `Disco` di Gestione attività, non i trasferimenti fisici.
+- `Sicurezza` segnala i programmi eseguiti da un percorso scrivibile da qualunque programma dell'utente: cartella temporanea, `AppData`, `Download`, Desktop, Cestino, unità rimovibile o percorso di rete. È un controllo locale sul percorso del file, non un'analisi antivirus.
 - Azioni: `Termina attività`, `Termina albero dei processi`, termina tutte le istanze, `Sospendi` / `Riprendi`, `Riavvia`, `Priorità`, `Affinità…`, `Modalità efficienza`, `Apri percorso file`, `Proprietà`, `Copia riga di comando`, `Crea file di dump`, `Seleziona finestra`. I processi protetti da Windows e RustTaskManager stesso sono esclusi.
 - Ricerca (`Ctrl+F`) e `Velocità aggiornamento` regolabile (0,5 s, 1 s, 2 s, 5 s, `In pausa`).
+- Pannello dei dettagli: `Invio`, doppio clic o `Dettagli` nel menu contestuale lo aprono in basso per il processo selezionato (si ridimensiona trascinando il bordo superiore; `Esc` o la `✕` lo chiudono). Ha tre schede:
+  - `Generale`: percorso dell'immagine, riga di comando, cartella di lavoro, autore, versione, firma, impronta SHA-256, un avviso se il programma parte da un percorso insolito, ora di avvio, processo padre, utente e, se richiesto, il risultato di VirusTotal.
+  - `Rete`: le connessioni TCP e UDP del processo (indirizzi, porte, stato); con i privilegi di amministratore anche i byte inviati e ricevuti al secondo per connessione (ETW).
+  - `Moduli`: le DLL e il file eseguibile caricati (nome, percorso, indirizzo base, dimensione), con filtro e ordinamento per colonna. Per i processi che Windows non lascia leggere, il pannello propone `Riavvia come amministratore`.
+- `Controlla su VirusTotal` (menu contestuale): vedi la sezione Privacy. È disponibile solo dopo aver salvato la propria chiave da `VirusTotal…` nel menu ⋯.
 - Menu `Utenti` con le sessioni di Windows (`Disconnetti`, `Disconnetti utente`).
 - `Ricorda per questo programma…`: salva priorità, affinità e modalità efficienza come regola, applicata ogni volta che il programma si avvia mentre RustTaskManager è in esecuzione. Le regole si gestiscono da `Regole…`.
 
@@ -21,6 +28,7 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 - Cronologia degli ultimi 60 minuti, con cursore e dettagli per processo.
 - `Problemi rilevati`: processi che usano un core intero da tempo, memoria o handle in crescita costante, finestre che non rispondono, memoria impegnata o libera ai limiti, paginazione intensa, disco o GPU saturi, ciascuno con un suggerimento.
 - `Chi usa…`: trascina un file per vedere quali programmi lo tengono aperto, oppure cerca il proprietario di una porta.
+- Ricerca degli handle: scrivi un testo nel campo accanto a `Sfoglia…` e premi `Trova handle` per elencare i processi che hanno aperto file, chiavi di registro, mutex o altri oggetti il cui nome contiene quel testo. Ogni risultato ha `Mostra` e `Chiudi handle` (chiede conferma: chiudere un handle può far terminare male il programma). Senza privilegi di amministratore i processi che Windows non lascia ispezionare vengono saltati e contati; le named pipe non si possono cercare.
 - `Registra cronologia in background`: continua a campionare (ogni 5 s) anche con la finestra nascosta.
 
 **Avvio**
@@ -39,6 +47,8 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 - Icona nell'area di notifica con un grafico della CPU in tempo reale (`Mostra`, `Esci`); `Riduci a icona nell'area di notifica`.
 - `Avvia con Windows (nell'area di notifica)`.
 - `Sempre in primo piano`, `Riavvia Esplora risorse`, `Riavvia come amministratore`, `Esegui nuova attività…`.
+- `Esporta istantanea…` (`Ctrl+S`): salva processi e sistema in un file JSON o di testo, come `rtm export`.
+- `Verifica aggiornamenti` e `Verifica ora`: controllo facoltativo delle nuove versioni (vedi Privacy).
 - `Sostituisci Gestione attività di Windows`: registra `rtm.exe` come debugger di `taskmgr.exe` tramite Image File Execution Options (`HKLM`), così `Ctrl+Maiusc+Esc` e il menu della barra delle applicazioni aprono RustTaskManager. Si annulla dallo stesso menu. Richiede privilegi di amministratore e un `rtm.exe` in una cartella protetta su un disco locale, ad esempio `C:\Program Files\RustTaskManager\`.
 
 ### Scorciatoie da tastiera
@@ -46,8 +56,10 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 | Tasti | Azione |
 | --- | --- |
 | `Ctrl+K` | Palette comandi |
+| `Ctrl+S` | Esporta istantanea |
+| `Invio` | Dettagli del processo selezionato |
 | `Ctrl+F` oppure `/` | Cerca |
-| `Esc` | Cancella la ricerca (in modalità compatta torna alla vista normale) |
+| `Esc` | Cancella la ricerca, poi chiude il pannello dei dettagli (in modalità compatta torna alla vista normale) |
 | `Tab` | Passa tra ricerca e tabella |
 | `Ctrl+1` ... `Ctrl+5` | Scheda Processi, Prestazioni, Diagnosi, Avvio, Servizi |
 | `Ctrl+Tab` | Scheda successiva |
@@ -81,15 +93,17 @@ rtm help
 
 ## Misure
 
-Misurate con `cargo xtask bench` il 16/12/2026 su Ryzen 5 3600 (12 processori logici), Windows 10 build 19045, avvii a caldo, confrontate con Gestione attività di Windows (`Taskmgr.exe`) misurata con lo stesso strumento. Le cifre di `rtm.exe` sono quelle della finestra a riposo della fase 0 (non ancora le cinque schede complete): vanno rifatte sulla versione finale (`docs/bench.md`).
+Misurate con `cargo xtask bench` il 16/12/2026 su Ryzen 5 3600 (12 processori logici, 32 GB), Windows 10 build 19045, avvii a caldo, scheda `Processi`, a riposo. `Taskmgr.exe` è misurato con lo stesso strumento. Metodo, altre schede e test di carico in [`docs/bench.md`](docs/bench.md).
 
 | Misura | RustTaskManager | Gestione attività |
 | --- | ---: | ---: |
-| Dimensione dell'eseguibile | 1,72 MiB (211 KiB nella misura della fase 0) | 1,29 MiB |
-| Tempo fino alla finestra visibile (mediana) | 15,6 ms | 42,2 ms |
-| Memoria privata | 1,58 MiB | 39,8 MiB |
-| Set di lavoro | 8,57 MiB | 64,1 MiB |
-| CPU media (normalizzata sulla macchina) | 0,013% | 0,566% |
+| Tempo fino alla finestra visibile (mediana) | 30,1 ms | 42,6 ms |
+| Memoria privata | 15,9 MiB | 40,5 MiB |
+| Set di lavoro | 29,6 MiB | 66,0 MiB |
+| CPU media (normalizzata sulla macchina) | 0,148% | 0,269% |
+| Dimensione dell'eseguibile | 2,00 MiB | 1,29 MiB |
+
+Sotto un carico di CPU e memoria generato da `cargo xtask stress` l'interfaccia ha risposto in meno di 4 ms al massimo e senza timeout.
 
 ## Requisiti
 
@@ -144,10 +158,10 @@ Lo zip contiene `rtm.exe`, `README.md`, `LICENSE-MIT` e `LICENSE-APACHE` ed è c
 ## Privacy
 
 - Nessuna telemetria: il programma non invia statistiche d'uso, rapporti di errore né identificatori.
-- Oggi RustTaskManager non apre nessuna connessione di rete. Il codice per due funzioni facoltative è previsto, con queste regole:
-  - il controllo di un file su VirusTotal (modulo presente in `rtm-core`, non ancora collegato all'interfaccia) invierebbe solo l'impronta SHA-256 del file, mai il file, con la chiave API personale dell'utente, conservata cifrata con DPAPI (utilizzabile solo dallo stesso utente Windows sullo stesso computer); resterebbe disattivato di serie;
-  - il controllo degli aggiornamenti non esiste ancora; se verrà aggiunto sarà attivabile solo dall'utente e consisterà in una richiesta alle API delle release di GitHub.
-- Impostazioni e regole sono salvate in `%APPDATA%\RustTaskManager` (`settings.ini`, `rules.ini`, `startup-impact.ini`). I file di dump creati con `Crea file di dump` vanno in `%LOCALAPPDATA%\RustTaskManager\Dumps`.
+- Di serie RustTaskManager non apre nessuna connessione di rete. Due funzioni facoltative, disattivate finché non le attivi tu, usano la rete (tramite WinHTTP, con le impostazioni proxy di Windows):
+  - `Controlla su VirusTotal` invia a `www.virustotal.com` solo l'impronta SHA-256 del file (`GET /api/v3/files/<impronta>`), mai il file, con la tua chiave API personale. Serve salvare prima la chiave da `VirusTotal…` nel menu ⋯: viene conservata cifrata con DPAPI in `%APPDATA%\RustTaskManager\vt.key` (utilizzabile solo dallo stesso utente Windows sullo stesso computer) e si rimuove dalla stessa finestra. Le richieste sono al massimo 4 al minuto (limite della versione gratuita) e le risposte restano in memoria per 24 ore. `Apri il rapporto` apre la pagina di VirusTotal nel browser.
+  - `Verifica aggiornamenti` (menu ⋯, spenta di serie): all'avvio e poi al massimo una volta al giorno (l'ora dell'ultimo controllo è in `settings.ini`) invia una sola richiesta `GET` a `api.github.com` (`/repos/Franz-89/RustTaskManager/releases/latest`) con l'intestazione `User-Agent: RustTaskManager/<versione>` e nessun altro dato: nessun identificatore, nessun cookie. Come in ogni richiesta, GitHub vede l'indirizzo IP. Non scarica né installa nulla: se esiste una versione più recente, la barra di stato mostra un avviso e un clic apre la pagina della release nel browser. `Verifica ora` esegue lo stesso controllo una volta e ne mostra sempre l'esito; se le informazioni sulle release non sono pubbliche (risposta 404) dice `Informazioni sugli aggiornamenti non disponibili`, mentre il controllo giornaliero tace.
+- Impostazioni e regole sono salvate in `%APPDATA%\RustTaskManager` (`settings.ini`, `rules.ini`, `startup-impact.ini`, e `vt.key` se hai salvato una chiave). I file di dump creati con `Crea file di dump` vanno in `%LOCALAPPDATA%\RustTaskManager\Dumps`.
 
 ## Licenza
 

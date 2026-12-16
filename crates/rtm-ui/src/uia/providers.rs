@@ -359,6 +359,19 @@ pub(crate) struct NodeProvider {
 }
 
 impl NodeProvider_Impl {
+    fn select_pane_tab(&self, index: usize) {
+        let tab = self
+            .bridge
+            .lock_tree()
+            .pane
+            .as_ref()
+            .and_then(|pane| pane.tabs.get(index))
+            .map(|tab| tab.tab);
+        if let Some(tab) = tab {
+            self.bridge.dispatch_action(UiaAction::SelectPaneTab(tab));
+        }
+    }
+
     fn supports_pattern(&self, patternid: UIA_PATTERN_ID) -> bool {
         match patternid {
             UIA_SelectionPatternId => matches!(
@@ -370,6 +383,7 @@ impl NodeProvider_Impl {
                     | NodeId::CpuGraphMode
                     | NodeId::DiagFindings
                     | NodeId::ListView
+                    | NodeId::PaneTabs
             ),
             UIA_SelectionItemPatternId => matches!(
                 self.id,
@@ -380,6 +394,7 @@ impl NodeProvider_Impl {
                     | NodeId::CpuGraphModeItem(_)
                     | NodeId::DiagFinding(_)
                     | NodeId::ListRow(_)
+                    | NodeId::PaneTab(_)
             ),
             UIA_GridPatternId | UIA_TablePatternId | UIA_ItemContainerPatternId => {
                 matches!(self.id, NodeId::ProcessTable)
@@ -554,6 +569,7 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
             }
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
+            NodeId::PaneTab(idx) => self.select_pane_tab(idx),
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),
         }
         Ok(())
@@ -605,6 +621,13 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
                 .map(NodeId::ListRow)
                 .into_iter()
                 .collect(),
+            NodeId::PaneTabs => tree
+                .pane
+                .as_ref()
+                .and_then(|pane| pane.tabs.iter().position(|tab| tab.selected))
+                .map(NodeId::PaneTab)
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         drop(tree);
@@ -622,7 +645,11 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
     fn IsSelectionRequired(&self) -> Result<BOOL> {
         Ok(BOOL::from(matches!(
             self.id,
-            NodeId::TabList | NodeId::ModeSwitch | NodeId::ResourceList | NodeId::CpuGraphMode
+            NodeId::TabList
+                | NodeId::ModeSwitch
+                | NodeId::ResourceList
+                | NodeId::CpuGraphMode
+                | NodeId::PaneTabs
         )))
     }
 }
@@ -646,6 +673,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             }
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
+            NodeId::PaneTab(idx) => self.select_pane_tab(idx),
             _ => return Err(err_invalid_op()),
         }
         Ok(())
@@ -665,6 +693,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             | NodeId::ResourceItem(_)
             | NodeId::DiagFinding(_)
             | NodeId::ListRow(_)
+            | NodeId::PaneTab(_)
             | NodeId::CpuGraphModeItem(_) => self.Select(),
             _ => Err(err_invalid_op()),
         }
@@ -703,6 +732,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::CpuGraphModeItem(_) => NodeId::CpuGraphMode,
             NodeId::DiagFinding(_) => NodeId::DiagFindings,
             NodeId::ListRow(_) => NodeId::ListView,
+            NodeId::PaneTab(_) => NodeId::PaneTabs,
             _ => return ok_null(),
         };
         Ok(make_node_simple(Arc::clone(&self.bridge), container))
