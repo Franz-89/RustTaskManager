@@ -22,9 +22,14 @@ pub(crate) enum Request {
         action: ServiceAction,
         name: Arc<str>,
         display: Arc<str>,
+        /// Display names of the dependents that will stop, for the dialog.
         dependents: Vec<Arc<str>>,
+        /// Their service names: the set the user confirms.
+        confirmed: Vec<String>,
     },
     ServiceFailed(ServiceError),
+    /// A restart brought the service back but not these dependents (display names).
+    ServicePartial(Vec<String>),
     ConfirmSession {
         id: u32,
         user: String,
@@ -44,7 +49,7 @@ pub(crate) enum Request {
 
 pub(crate) enum Followup {
     None,
-    Service(Arc<str>, ServiceAction),
+    Service(Arc<str>, ServiceAction, Vec<String>),
     Session { id: u32, logoff: bool },
     AddRule(Rule),
     SetRules(RuleSet),
@@ -77,6 +82,7 @@ pub(crate) fn run(ui: &Ui, request: Request) -> Followup {
             name,
             display,
             dependents,
+            confirmed,
         } => {
             let (heading, body) = match action {
                 ServiceAction::SetStart(StartType::Disabled) => (
@@ -109,10 +115,20 @@ pub(crate) fn run(ui: &Ui, request: Request) -> Followup {
                     ServiceAction::Stop => ServiceAction::StopWithDependents,
                     other => other,
                 };
-                Followup::Service(name, action)
+                Followup::Service(name, action, confirmed)
             } else {
                 Followup::None
             }
+        }
+        Request::ServicePartial(names) => {
+            let names: Vec<Arc<str>> = names.into_iter().map(Arc::from).collect();
+            let body = format!(
+                "{}\n{}",
+                language.get(Key::SvcNotRestarted),
+                name_list(ui, &names)
+            );
+            ui.dialog(language.get(Key::SvcActionFailed), &body, None, None, true);
+            Followup::None
         }
         Request::ServiceFailed(error) => {
             if error.is_access_denied() {

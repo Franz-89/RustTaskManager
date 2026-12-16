@@ -15,9 +15,9 @@ use windows::{
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             TaskScheduler::{
-                IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TASK_ACTION_EXEC,
-                TASK_ACTION_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE, TASK_TRIGGER_BOOT,
-                TASK_TRIGGER_LOGON, TASK_TRIGGER_TYPE2, TaskScheduler,
+                IExecAction, IRegisteredTask, ITaskDefinition, ITaskFolder, ITaskService,
+                TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE,
+                TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_TYPE2, TaskScheduler,
             },
             Variant::VARIANT,
         },
@@ -155,26 +155,7 @@ unsafe fn read_task(
             return None;
         }
 
-        let actions = def.Actions().ok()?;
-        let mut command = None;
-        let mut action_count = 0;
-        actions.Count(&mut action_count).ok()?;
-        for i in 1..=action_count {
-            let Ok(action) = actions.get_Item(i) else {
-                continue;
-            };
-            let mut kind = TASK_ACTION_TYPE::default();
-            if action.Type(&mut kind).is_ok()
-                && kind == TASK_ACTION_EXEC
-                && let Ok(exec) = action.cast::<IExecAction>()
-            {
-                let program = out_bstr(|p| exec.Path(p))?;
-                let args = out_bstr(|p| exec.Arguments(p)).unwrap_or_default();
-                command = Some(join_command(&program, &args));
-                break;
-            }
-        }
-        let command = command?;
+        let command = exec_command(&def)?;
 
         let needs_admin = def.Principal().ok().is_some_and(|p| {
             let mut level = TASK_RUNLEVEL_TYPE::default();
@@ -213,6 +194,34 @@ unsafe fn read_task(
     }
 }
 
+/// The command line of the first executable action of a task definition.
+///
+/// # Safety
+/// COM must be initialised on the calling thread.
+unsafe fn exec_command(def: &ITaskDefinition) -> Option<String> {
+    // SAFETY: the caller guarantees COM is initialised; all pointers come from the wrappers.
+    unsafe {
+        let actions = def.Actions().ok()?;
+        let mut action_count = 0;
+        actions.Count(&mut action_count).ok()?;
+        for i in 1..=action_count {
+            let Ok(action) = actions.get_Item(i) else {
+                continue;
+            };
+            let mut kind = TASK_ACTION_TYPE::default();
+            if action.Type(&mut kind).is_ok()
+                && kind == TASK_ACTION_EXEC
+                && let Ok(exec) = action.cast::<IExecAction>()
+            {
+                let program = out_bstr(|p| exec.Path(p))?;
+                let args = out_bstr(|p| exec.Arguments(p)).unwrap_or_default();
+                return Some(join_command(&program, &args));
+            }
+        }
+        None
+    }
+}
+
 /// Builds a command line from an action's program and arguments, quoting the program when
 /// it contains spaces.
 pub(super) fn join_command(program: &str, args: &str) -> String {
@@ -238,8 +247,13 @@ pub(super) fn runs_as_other_user(owner: &str, user: &str) -> bool {
     !account.eq_ignore_ascii_case(user)
 }
 
-/// Enables or disables the task at `path`.
-pub(super) fn set_enabled(path: &str, enabled: bool) -> Result<(), StartupError> {
+/// Enables or disables the task at `path`, provided its action is still `expected_command`
+/// (what the user saw in the list).
+pub(super) fn set_enabled(
+    path: &str,
+    enabled: bool,
+    expected_command: &str,
+) -> Result<(), StartupError> {
     let _com = ComGuard::new();
     let map = |e: Error| {
         let code = e.code().0 as u32;
@@ -259,6 +273,10 @@ pub(super) fn set_enabled(path: &str, enabled: bool) -> Result<(), StartupError>
     unsafe {
         let root = svc.GetFolder(&BSTR::from("\\")).map_err(map)?;
         let task = root.GetTask(&BSTR::from(path)).map_err(map)?;
+        let current = task.Definition().ok().and_then(|def| exec_command(&def));
+        if current.as_deref() != Some(expected_command) {
+            return Err(StartupError::Changed);
+        }
         task.SetEnabled(if enabled { VARIANT_TRUE } else { VARIANT_FALSE })
             .map_err(map)
     }

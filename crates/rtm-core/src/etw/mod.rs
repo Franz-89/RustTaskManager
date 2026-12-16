@@ -29,13 +29,22 @@ use std::{
     fmt, io,
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use windows_sys::{
-    Win32::System::Diagnostics::Etw::{EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD},
+    Win32::{
+        Foundation::ERROR_WMI_INSTANCE_NOT_FOUND,
+        System::Diagnostics::Etw::{
+            EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_RECORD, PROCESSTRACE_HANDLE,
+        },
+    },
     core::GUID,
 };
 
@@ -139,20 +148,65 @@ impl Shared {
 pub struct EtwMonitor {
     shared: Arc<Shared>,
     session: Session,
+    consumer: Arc<Consumer>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// The consumer side of a session: the trace handle opened by the consumer thread, closed
+/// exactly once by whichever side gets there first (the thread after `ProcessTrace`
+/// returns, or the monitor when the thread does not stop in time).
+struct Consumer {
+    /// The `OpenTrace` handle value (0 until the thread has opened the trace).
+    handle: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl Consumer {
+    fn close(&self) {
+        let value = self.handle.load(Ordering::Acquire);
+        if value != 0 && !self.closed.swap(true, Ordering::AcqRel) {
+            session::close_trace(PROCESSTRACE_HANDLE { Value: value });
+        }
+    }
+}
+
+/// A read-only view of a monitor's counters. It keeps no session alive: use it to read the
+/// rates from another thread while the monitor itself is owned (and stopped) elsewhere.
+#[derive(Clone)]
+pub struct EtwReader {
+    shared: Arc<Shared>,
+}
+
+impl EtwReader {
+    /// See [`EtwMonitor::rates`].
+    pub fn rates(&self) -> HashMap<u32, EtwRates> {
+        self.shared.lock().rates(Instant::now())
+    }
+
+    /// See [`EtwMonitor::connections_traffic`].
+    pub fn connections_traffic(&self) -> Vec<ConnTraffic> {
+        self.shared.lock().connections(Instant::now())
+    }
+
+    /// See [`EtwMonitor::forget_pid`].
+    pub fn forget_pid(&self, pid: u32) {
+        self.shared.lock().forget_pid(pid);
+    }
 }
 
 /// Length of the rate window.
 const WINDOW: Duration = Duration::from_secs(1);
-/// How long `Drop` waits for the consumer thread.
+/// How long `Drop` waits for the consumer thread, first after stopping the session and
+/// then after closing the trace.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl EtwMonitor {
     /// Starts a private real-time session for the requested sources.
     ///
     /// Fails with [`EtwError::RequiresAdmin`] when the token is not elevated, without touching
-    /// the system. Stale `RustTaskManager-<pid>` sessions of dead processes (and a leftover
-    /// with this process's own name) are stopped first.
+    /// the system. Stale `RustTaskManager-<pid>` sessions (their process is gone, or the pid
+    /// now belongs to another program) and a leftover with this process's own name are
+    /// stopped first.
     pub fn start(kinds: EtwKinds) -> Result<Self, EtwError> {
         if !kinds.network && !kinds.disk {
             return Err(EtwError::NothingRequested);
@@ -180,74 +234,123 @@ impl EtwMonitor {
         let shared = Arc::new(Shared {
             aggregator: Mutex::new(Aggregator::new(WINDOW, Instant::now())),
         });
-        let context = Arc::into_raw(Arc::clone(&shared))
-            .cast_mut()
-            .cast::<c_void>();
-        let context_addr = context as usize;
-        let handle = match session::open_trace(&name, on_record, context) {
-            Ok(handle) => handle,
-            Err(error) => {
-                // SAFETY: `context` came from Arc::into_raw above and was never handed out.
-                drop(unsafe { Arc::from_raw(context.cast::<Shared>().cast_const()) });
-                session.stop();
-                return Err(error);
-            }
-        };
+        let consumer = Arc::new(Consumer {
+            handle: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        });
+        // The consumer thread opens the trace itself and owns the callback context, so
+        // nothing needs undoing here when the thread cannot be created: the closure (and
+        // the reference it carries) is simply dropped.
+        let (opened_tx, opened_rx) = mpsc::channel::<Result<(), EtwError>>();
+        let thread_shared = Arc::clone(&shared);
+        let thread_consumer = Arc::clone(&consumer);
+        let thread_name = name.clone();
         let spawned = thread::Builder::new()
             .name("rtm-etw".to_owned())
             .spawn(move || {
-                session::process_and_close(handle);
+                let context = Arc::into_raw(thread_shared).cast_mut().cast::<c_void>();
+                let handle = match session::open_trace(&thread_name, on_record, context) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        // SAFETY: `context` came from Arc::into_raw above and was never
+                        // handed to the system.
+                        drop(unsafe { Arc::from_raw(context.cast::<Shared>().cast_const()) });
+                        let _ = opened_tx.send(Err(error));
+                        return;
+                    }
+                };
+                thread_consumer
+                    .handle
+                    .store(handle.Value, Ordering::Release);
+                let _ = opened_tx.send(Ok(()));
+                session::process(handle);
+                thread_consumer.close();
                 // SAFETY: reclaims the reference given to the callback; ProcessTrace has
                 // returned and the handle is closed, so no callback can run any more.
-                drop(unsafe { Arc::from_raw(context_addr as *const Shared) });
+                drop(unsafe { Arc::from_raw(context.cast::<Shared>().cast_const()) });
             });
-        match spawned {
-            Ok(worker) => Ok(Self {
-                shared,
-                session,
-                worker: Some(worker),
-            }),
+        let worker = match spawned {
+            Ok(worker) => worker,
             Err(error) => {
-                // The trace is still open: stopping the session and leaking the one context
-                // reference is safer than closing a handle that may still be in use.
                 session.stop();
-                Err(EtwError::Thread(error))
+                return Err(EtwError::Thread(error));
             }
+        };
+        let monitor = Self {
+            shared,
+            session,
+            consumer,
+            worker: Some(worker),
+        };
+        match opened_rx.recv() {
+            Ok(Ok(())) => Ok(monitor),
+            Ok(Err(error)) => Err(error), // dropping `monitor` stops the session
+            Err(_) => Err(EtwError::Os {
+                context: "OpenTrace",
+                code: 0,
+            }),
+        }
+    }
+
+    /// A handle for reading the counters from another thread.
+    pub fn reader(&self) -> EtwReader {
+        EtwReader {
+            shared: Arc::clone(&self.shared),
         }
     }
 
     /// Per-pid bytes per second over the last closed one-second window. Empty during the
     /// first second. Only pids that produced events in the window are listed.
     pub fn rates(&self) -> HashMap<u32, EtwRates> {
-        self.shared.lock().rates(Instant::now())
+        self.reader().rates()
     }
 
     /// Per-connection bytes per second (TCP and UDP) over the last closed window.
     pub fn connections_traffic(&self) -> Vec<ConnTraffic> {
-        self.shared.lock().connections(Instant::now())
+        self.reader().connections_traffic()
     }
 
     /// Drops the counters of a process that exited.
     pub fn forget_pid(&self, pid: u32) {
-        self.shared.lock().forget_pid(pid);
+        self.reader().forget_pid(pid);
     }
 }
 
 impl Drop for EtwMonitor {
     fn drop(&mut self) {
-        self.session.stop();
+        // Stop this very session through its controller handle; if the system refuses
+        // for another reason than "already gone", try the name once as a last resort.
+        let status = self.session.stop();
+        if status != 0 && status != ERROR_WMI_INSTANCE_NOT_FOUND {
+            session_stop_by_name(&self.session.name);
+        }
         let Some(worker) = self.worker.take() else {
             return;
         };
-        let deadline = Instant::now() + JOIN_TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        if !wait_finished(&worker, JOIN_TIMEOUT) {
+            // ProcessTrace did not return: closing the consumer handle makes it.
+            self.consumer.close();
+            wait_finished(&worker, JOIN_TIMEOUT);
         }
         if worker.is_finished() {
             let _ = worker.join();
         }
-        // Otherwise the thread is detached; it ends by itself when ProcessTrace returns.
+        // Otherwise the thread is detached; it ends by itself when ProcessTrace returns and
+        // then releases the callback context.
     }
+}
+
+fn session_stop_by_name(name: &str) {
+    session::stop_session(name);
+}
+
+/// Waits until the thread ends or `limit` passes; whether it ended.
+fn wait_finished(worker: &JoinHandle<()>, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    worker.is_finished()
 }
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
@@ -412,5 +515,53 @@ mod tests {
             "no disk bytes: {seen:?}"
         );
         drop(monitor);
+    }
+
+    /// Needs administrator rights (`-- --ignored`). Starts and stops the monitor repeatedly,
+    /// checks that no session of ours is left, that a reported start time is plausible, and that a monitor can be started right after another was dropped.
+    #[test]
+    #[ignore = "requires administrator rights"]
+    fn live_start_stop_cycles_leave_no_session() {
+        let ours = format!("{}{}", session::SESSION_PREFIX, std::process::id());
+        let listed = || {
+            session::query_sessions()
+                .into_iter()
+                .find(|(name, _)| *name == ours)
+        };
+        for round in 0..5 {
+            let kinds = if round % 2 == 0 {
+                EtwKinds::ALL
+            } else {
+                EtwKinds {
+                    network: true,
+                    disk: false,
+                }
+            };
+            let monitor = EtwMonitor::start(kinds).expect("start (run elevated)");
+            let (_, started) = listed().expect("the session is listed while running");
+            let unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let now_ticks = (unix + 11_644_473_600) * 10_000_000;
+            // QueryAllTraces does not report the start time on current Windows builds
+            // (the stale-session check then relies on the image name); when it does, it
+            // must be plausible.
+            if let Some(started) = started {
+                assert!(
+                    started <= now_ticks + 50_000_000 && started + 600_000_000 >= now_ticks,
+                    "start {started} vs now {now_ticks}"
+                );
+            }
+            drop(monitor);
+            assert!(listed().is_none(), "round {round}: session left behind");
+        }
+        // Stopping the old monitor must not touch a new one started right after it.
+        let first = EtwMonitor::start(EtwKinds::ALL).expect("first");
+        drop(first);
+        let second = EtwMonitor::start(EtwKinds::ALL).expect("second");
+        assert!(listed().is_some());
+        drop(second);
+        assert!(listed().is_none());
     }
 }

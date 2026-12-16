@@ -31,6 +31,7 @@ mod users;
 pub mod view_model;
 pub mod views;
 mod vt_ui;
+mod vt_worker;
 mod who;
 mod window;
 

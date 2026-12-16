@@ -72,6 +72,13 @@ pub(crate) enum StartupPrompt {
         instruction: String,
         content: String,
     },
+    /// Another program's value already uses the Run value name: replace it?
+    ConfirmReplaceAutostart {
+        hwnd: isize,
+        language: Language,
+        existing: String,
+        exe: std::path::PathBuf,
+    },
 }
 
 impl StartupPrompt {
@@ -90,6 +97,37 @@ impl StartupPrompt {
                 instruction,
                 content,
             } => integration::show_error_dialog(hwnd as HWND, &title, &instruction, &content),
+            Self::ConfirmReplaceAutostart {
+                hwnd,
+                language,
+                existing,
+                exe,
+            } => {
+                let ui = Ui {
+                    hwnd: hwnd as HWND,
+                    language,
+                };
+                let body = language
+                    .get(Key::StartWithWindowsReplaceBody)
+                    .replace("{command}", &existing);
+                let confirmed = ui
+                    .dialog(
+                        language.get(Key::StartWithWindowsReplace),
+                        &body,
+                        Some(Key::ConfirmAction),
+                        None,
+                        true,
+                    )
+                    .0;
+                if confirmed && let Err(code) = autostart::enable(&exe) {
+                    integration::show_error_dialog(
+                        hwnd as HWND,
+                        language.get(Key::Title),
+                        language.get(Key::StartWithWindowsFailed),
+                        &integration::format_win32_error(code),
+                    );
+                }
+            }
         }
     }
 }
@@ -466,29 +504,37 @@ impl App {
             instruction: language.get(title).to_owned(),
             content,
         };
-        let outcome = if autostart::is_enabled() {
-            autostart::disable().map_err(|code| {
-                fail(
-                    integration::format_win32_error(code),
-                    Key::StartWithWindowsFailed,
-                )
-            })
-        } else {
-            match std::env::current_exe() {
-                Err(error) => Err(fail(error.to_string(), Key::StartWithWindowsFailed)),
-                Ok(exe) => match autostart::check_exe(&exe) {
+        let win32 = |code: u32| {
+            fail(
+                integration::format_win32_error(code),
+                Key::StartWithWindowsFailed,
+            )
+        };
+        let outcome = match std::env::current_exe() {
+            Err(error) => Err(fail(error.to_string(), Key::StartWithWindowsFailed)),
+            Ok(exe) => match autostart::ownership(&exe) {
+                Err(code) => Err(win32(code)),
+                // Ours: remove it (never a value someone else wrote).
+                Ok(autostart::Ownership::Ours) => autostart::disable(&exe).map_err(win32),
+                Ok(state) => match autostart::check_exe(&exe) {
                     Err(reason) => Err(fail(
                         language.get(unsafe_body(reason)).to_owned(),
                         Key::StartWithWindowsUnsafeTitle,
                     )),
-                    Ok(()) => autostart::enable(&exe).map_err(|code| {
-                        fail(
-                            integration::format_win32_error(code),
-                            Key::StartWithWindowsFailed,
-                        )
-                    }),
+                    Ok(()) => match state {
+                        // Another program's value uses the name: ask before replacing it.
+                        autostart::Ownership::Foreign(existing) => {
+                            Err(StartupPrompt::ConfirmReplaceAutostart {
+                                hwnd,
+                                language,
+                                existing,
+                                exe,
+                            })
+                        }
+                        _ => autostart::enable(&exe).map_err(win32),
+                    },
                 },
-            }
+            },
         };
         if let Err(prompt) = outcome {
             self.startup.prompts.push(prompt);

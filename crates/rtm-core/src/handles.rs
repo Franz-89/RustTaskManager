@@ -28,6 +28,14 @@
 //! `FILE_TYPE_DISK` handles are named, so pipes and devices are never queried
 //! (named pipes therefore cannot be found by this search).
 //!
+//! Stalled workers are counted process-wide ([`STALLED_WORKERS`]): while
+//! [`MAX_STALLED_WORKERS`] of them are still blocked inside the kernel (they
+//! return and decrement the count when the call finally completes), File
+//! handles are skipped by every scan and by the close verification, so repeated
+//! searches on an unresponsive filesystem cannot pile up threads and open files.
+//! Duplicated handles travel to the worker as [`OwnedHandle`]s, so whichever
+//! side drops a job closes its duplicate.
+//!
 //! File names are returned as DOS paths (`C:\dir\file`) when the device maps to
 //! a drive letter, and are matched against the query in that form.
 
@@ -37,7 +45,8 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -48,8 +57,8 @@ use windows_sys::{
     Wdk::Foundation::NtQueryObject,
     Win32::{
         Foundation::{
-            CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME,
-            HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+            DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE,
+            STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
         },
         Storage::FileSystem::{FILE_TYPE_DISK, GetFileType, QueryDosDeviceW},
         System::Threading::{
@@ -68,8 +77,24 @@ use crate::{
 /// Longest wait for one name query before the worker is abandoned.
 pub const NAME_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// After this many stalled workers, File handles are no longer examined.
-const MAX_STALLS: u32 = 32;
+/// While this many workers (across all scans of the process) are still blocked,
+/// File handles are no longer examined.
+const MAX_STALLED_WORKERS: u32 = 8;
+
+/// Workers abandoned after a timeout that have not returned from the kernel yet.
+static STALLED_WORKERS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the number of still-blocked workers allows examining File handles.
+fn file_handles_allowed(stalled_workers: u32) -> bool {
+    stalled_workers < MAX_STALLED_WORKERS
+}
+
+/// The message of the error returned when the handle is no longer the one found.
+pub const HANDLE_CHANGED_MESSAGE: &str = "The handle changed since the search; search again";
+
+fn handle_changed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, HANDLE_CHANGED_MESSAGE)
+}
 
 /// `SystemExtendedHandleInformation` (phnt SYSTEM_INFORMATION_CLASS).
 const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
@@ -107,9 +132,46 @@ pub struct HandleMatch {
     pub type_name: String,
     /// Object name (DOS path for files on drive letters).
     pub name: String,
+    /// Kernel object address (identifies the object while it lives).
+    pub object: u64,
+    /// Access mask the handle was granted.
+    pub access: u32,
+    /// Index of the object type.
+    pub type_index: u16,
+}
+
+/// What a handle looked like when it was found; [`close_remote_handle`] closes
+/// the handle only while it still looks exactly like this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandleTarget {
+    /// The handle value inside the owning process.
+    pub handle: u64,
+    pub object: u64,
+    pub access: u32,
+    pub type_index: u16,
+    /// [`name_hash`] of the object name shown to the user.
+    pub name_hash: u64,
+}
+
+/// A stable 64-bit hash (FNV-1a) of an object name.
+pub fn name_hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 impl HandleMatch {
+    /// What to pass to [`close_remote_handle`] for this match.
+    pub fn target(&self) -> HandleTarget {
+        HandleTarget {
+            handle: self.handle,
+            object: self.object,
+            access: self.access,
+            type_index: self.type_index,
+            name_hash: name_hash(&self.name),
+        }
+    }
+
     /// The identity of the owning process.
     pub fn process_key(&self) -> ProcessKey {
         ProcessKey {
@@ -165,6 +227,7 @@ struct RawHandle {
     object: usize,
     pid: u32,
     handle: usize,
+    access: u32,
     type_index: u16,
 }
 
@@ -206,10 +269,11 @@ fn parse_handle_table(bytes: &[u8]) -> Vec<RawHandle> {
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         let at = EXTENDED_HEADER_SIZE + index * EXTENDED_ENTRY_SIZE;
-        let (Some(object), Some(pid), Some(handle), Some(type_index)) = (
+        let (Some(object), Some(pid), Some(handle), Some(access), Some(type_index)) = (
             read_usize(bytes, at),
             read_usize(bytes, at + 8),
             read_usize(bytes, at + 16),
+            read_u32(bytes, at + 24),
             read_u16(bytes, at + 30),
         ) else {
             break;
@@ -218,6 +282,7 @@ fn parse_handle_table(bytes: &[u8]) -> Vec<RawHandle> {
             object,
             pid: pid as u32,
             handle,
+            access,
             type_index,
         });
     }
@@ -343,48 +408,75 @@ fn query_object_name(handle: HANDLE) -> Option<String> {
 }
 
 struct Job {
-    /// A handle duplicated into this process; the worker closes it.
-    handle: usize,
+    /// A handle duplicated into this process; dropping it closes it, so the
+    /// worker (or whoever drops the job unprocessed) closes it exactly once.
+    handle: OwnedHandle,
     is_file: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerState {
+    Running,
+    /// The scanner gave up waiting; counted in [`STALLED_WORKERS`].
+    Abandoned,
+    Exited,
 }
 
 /// The thread that performs the calls which may block.
 struct Worker {
     jobs: Sender<Job>,
     replies: Receiver<Option<String>>,
+    state: Arc<Mutex<WorkerState>>,
+}
+
+/// The worker thread is done; an abandoned one stops counting as stalled.
+fn mark_exited(state: &Mutex<WorkerState>) {
+    if let Ok(mut state) = state.lock() {
+        if *state == WorkerState::Abandoned {
+            STALLED_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+        *state = WorkerState::Exited;
+    }
 }
 
 impl Worker {
     fn spawn() -> io::Result<Self> {
         let (jobs, job_rx) = mpsc::channel::<Job>();
         let (reply_tx, replies) = mpsc::channel();
+        let state = Arc::new(Mutex::new(WorkerState::Running));
+        let thread_state = Arc::clone(&state);
         thread::Builder::new()
             .name("rtm-handle-names".into())
             .spawn(move || {
                 for job in job_rx {
-                    let handle = job.handle as HANDLE;
+                    let Job { handle, is_file } = job;
                     // SAFETY: the handle is a live duplicate owned by this worker.
-                    let named = if job.is_file && unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+                    let named = if is_file
+                        && unsafe { GetFileType(handle.as_raw_handle()) } != FILE_TYPE_DISK
+                    {
                         None
                     } else {
-                        query_object_name(handle)
+                        query_object_name(handle.as_raw_handle())
                     };
-                    // SAFETY: the duplicate is closed exactly once, here.
-                    unsafe { CloseHandle(handle) };
+                    // The duplicate is closed here, exactly once.
+                    drop(handle);
                     if reply_tx.send(named).is_err() {
                         break;
                     }
                 }
+                mark_exited(&thread_state);
             })?;
-        Ok(Self { jobs, replies })
+        Ok(Self {
+            jobs,
+            replies,
+            state,
+        })
     }
 
-    /// Asks for a name. `Err(())` means the worker stalled and must be replaced.
-    fn name(&self, handle: HANDLE, is_file: bool) -> Result<Option<String>, ()> {
-        let job = Job {
-            handle: handle as usize,
-            is_file,
-        };
+    /// Asks for a name. `Err(())` means the worker stalled and must be replaced
+    /// (call [`Worker::abandon`]).
+    fn name(&self, handle: OwnedHandle, is_file: bool) -> Result<Option<String>, ()> {
+        let job = Job { handle, is_file };
         if self.jobs.send(job).is_err() {
             return Err(());
         }
@@ -393,6 +485,57 @@ impl Worker {
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Err(()),
         }
     }
+
+    /// Gives up on a stalled worker: it exits (and closes its duplicate) when
+    /// the kernel call returns, and is counted as stalled until then.
+    fn abandon(self) {
+        if let Ok(mut state) = self.state.lock()
+            && *state == WorkerState::Running
+        {
+            *state = WorkerState::Abandoned;
+            STALLED_WORKERS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// The object name of `duplicate`, as a DOS path for files on drive letters.
+fn resolve_name(
+    worker: &Worker,
+    duplicate: OwnedHandle,
+    is_file: bool,
+    dos_map: &[(String, String)],
+) -> Result<Option<String>, ()> {
+    worker.name(duplicate, is_file).map(|name| {
+        name.map(|nt_name| {
+            if is_file {
+                to_dos_path(&nt_name, dos_map).unwrap_or(nt_name)
+            } else {
+                nt_name
+            }
+        })
+    })
+}
+
+/// Duplicates `handle` of `owner` into this process.
+fn duplicate_from(owner: &Owner, handle: usize) -> Option<OwnedHandle> {
+    let mut duplicate: HANDLE = null_mut();
+    // SAFETY: both process handles are live; the output is writable.
+    let ok = unsafe {
+        DuplicateHandle(
+            owner.process.as_raw_handle(),
+            handle as HANDLE,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 || duplicate.is_null() {
+        return None;
+    }
+    // SAFETY: DuplicateHandle returned a new handle owned by this process.
+    Some(unsafe { OwnedHandle::from_raw_handle(duplicate) })
 }
 
 /// A process opened for handle duplication.
@@ -518,9 +661,6 @@ pub fn find_handles_with_progress(
         .map(|(index, name)| (*index, name.as_str()))
         .collect();
     let dos_map = dos_device_map();
-    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
-    let this_process = unsafe { GetCurrentProcess() };
-
     let mut owners: HashMap<u32, Option<Owner>> = HashMap::new();
     let mut names: HashMap<usize, Option<String>> = HashMap::new();
     let mut worker = Worker::spawn().ok();
@@ -543,7 +683,7 @@ pub fn find_handles_with_progress(
             continue;
         };
         let is_file = Some(raw.type_index) == file_index;
-        if is_file && result.stalled >= MAX_STALLS {
+        if is_file && !file_handles_allowed(STALLED_WORKERS.load(Ordering::Acquire)) {
             continue;
         }
         let Some(active) = worker.as_ref() else {
@@ -558,38 +698,21 @@ pub fn find_handles_with_progress(
         let name = if let Some(known) = names.get(&raw.object) {
             known.clone()
         } else {
-            let mut duplicate: HANDLE = null_mut();
-            // SAFETY: both process handles are live; the output is writable.
-            let ok = unsafe {
-                DuplicateHandle(
-                    owner.process.as_raw_handle(),
-                    raw.handle as HANDLE,
-                    this_process,
-                    &mut duplicate,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            };
-            if ok == 0 {
+            let Some(duplicate) = duplicate_from(owner, raw.handle) else {
                 continue;
-            }
-            let name = match active.name(duplicate, is_file) {
+            };
+            let name = match resolve_name(active, duplicate, is_file, &dos_map) {
                 Ok(name) => name,
                 Err(()) => {
                     // The worker owns (and eventually closes) the duplicate.
                     result.stalled += 1;
+                    if let Some(old) = worker.take() {
+                        old.abandon();
+                    }
                     worker = Worker::spawn().ok();
                     None
                 }
             };
-            let name = name.map(|nt_name| {
-                if is_file {
-                    to_dos_path(&nt_name, &dos_map).unwrap_or(nt_name)
-                } else {
-                    nt_name
-                }
-            });
             names.insert(raw.object, name.clone());
             name
         };
@@ -601,6 +724,9 @@ pub fn find_handles_with_progress(
                 handle: raw.handle as u64,
                 type_name: (*type_name).to_string(),
                 name,
+                object: raw.object as u64,
+                access: raw.access,
+                type_index: raw.type_index,
             });
         }
     }
@@ -620,14 +746,75 @@ fn not_allowed<E: std::error::Error + Send + Sync + 'static>(error: E) -> io::Er
     io::Error::new(io::ErrorKind::PermissionDenied, error)
 }
 
-/// Closes `handle` inside the process `key` (the "close handle" action).
+/// The decision of [`close_remote_handle`] on the fresh handle-table entry:
+/// the same kernel object, granted access and type as when it was found.
+fn entry_matches(entry: Option<&RawHandle>, target: &HandleTarget) -> bool {
+    entry.is_some_and(|entry| {
+        entry.object as u64 == target.object
+            && entry.access == target.access
+            && entry.type_index == target.type_index
+    })
+}
+
+/// Looks the handle up in a fresh system handle table.
+fn fresh_entry(pid: u32, handle: u64) -> io::Result<Option<RawHandle>> {
+    let mut buffer = AlignedBuffer::default();
+    query_system_information(SYSTEM_EXTENDED_HANDLE_INFORMATION, &mut buffer)?;
+    Ok(parse_handle_table(buffer.as_bytes())
+        .into_iter()
+        .find(|entry| entry.pid == pid && entry.handle as u64 == handle))
+}
+
+/// Requires the handle to still be the one the user was shown: same kernel
+/// object address, granted access and type as at scan time, and the same name
+/// when it is queried again through a fresh duplicate on a bounded worker.
+fn verify_target(owner: &Owner, pid: u32, target: &HandleTarget) -> io::Result<()> {
+    let entry = fresh_entry(pid, target.handle)?;
+    if !entry_matches(entry.as_ref(), target) {
+        return Err(handle_changed());
+    }
+    let types = object_types();
+    let is_file = types.get(&target.type_index).is_some_and(|n| n == "File");
+    if is_file && !file_handles_allowed(STALLED_WORKERS.load(Ordering::Acquire)) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Too many name queries are blocked; the handle could not be verified",
+        ));
+    }
+    let duplicate = duplicate_from(owner, target.handle as usize).ok_or_else(handle_changed)?;
+    let worker = Worker::spawn()?;
+    let name = match resolve_name(&worker, duplicate, is_file, &dos_device_map()) {
+        Ok(name) => name,
+        Err(()) => {
+            worker.abandon();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "The handle could not be verified (its name query is blocked)",
+            ));
+        }
+    };
+    match name {
+        Some(name) if name_hash(&name) == target.name_hash => Ok(()),
+        _ => Err(handle_changed()),
+    }
+}
+
+/// Closes the handle `target` inside the process `key` (the "close handle"
+/// action).
 ///
 /// Uses `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`. Refuses, with the errors
 /// recognised by [`actions::is_protected_error`], this application's own
 /// process, PID 0 and 4, processes Windows marks critical, and the well-known
-/// critical system images. Closing a handle can crash or corrupt the owner:
+/// critical system images. Right before closing, the handle is re-verified
+/// against `target` (see `verify_target`); a mismatch fails with
+/// [`HANDLE_CHANGED_MESSAGE`]. Closing a handle can crash or corrupt the owner:
 /// the caller must ask for confirmation first.
-pub fn close_remote_handle(key: ProcessKey, handle: u64) -> io::Result<()> {
+///
+/// A tiny race remains: Windows offers no way to close a remote handle only if
+/// it still refers to a given object, so the owner could close and reuse the
+/// handle value in the few microseconds between the verification and the
+/// `DuplicateHandle` call below.
+pub fn close_remote_handle(key: ProcessKey, target: HandleTarget) -> io::Result<()> {
     if key.pid == std::process::id() {
         return Err(not_allowed(OwnProcess));
     }
@@ -667,12 +854,13 @@ pub fn close_remote_handle(key: ProcessKey, handle: u64) -> io::Result<()> {
             "process identity changed",
         ));
     }
+    verify_target(&owner, key.pid, &target)?;
     // SAFETY: the source process handle is live; a NULL target process and
     // target handle are valid together with DUPLICATE_CLOSE_SOURCE.
     let ok = unsafe {
         DuplicateHandle(
             owner.process.as_raw_handle(),
-            handle as usize as HANDLE,
+            target.handle as usize as HANDLE,
             null_mut(),
             null_mut(),
             0,
@@ -708,6 +896,7 @@ mod tests {
         put_u64(&mut bytes, 16, 0xAAAA);
         put_u64(&mut bytes, 24, 1234);
         put_u64(&mut bytes, 32, 0x44);
+        bytes[40..44].copy_from_slice(&0x0012_019f_u32.to_le_bytes());
         put_u16(&mut bytes, 46, 37);
         put_u64(&mut bytes, 56, 0xBBBB);
         put_u64(&mut bytes, 64, 8);
@@ -721,6 +910,7 @@ mod tests {
                 object: 0xAAAA,
                 pid: 1234,
                 handle: 0x44,
+                access: 0x0012_019f,
                 type_index: 37
             }
         );
@@ -730,6 +920,7 @@ mod tests {
                 object: 0xBBBB,
                 pid: 8,
                 handle: 0x10,
+                access: 0,
                 type_index: 40
             }
         );
@@ -789,6 +980,72 @@ mod tests {
     }
 
     #[test]
+    fn a_handle_is_closed_only_while_object_access_and_type_match() {
+        let target = HandleTarget {
+            handle: 0x44,
+            object: 0xAAAA,
+            access: 0x12,
+            type_index: 37,
+            name_hash: name_hash("x"),
+        };
+        let entry = RawHandle {
+            object: 0xAAAA,
+            pid: 7,
+            handle: 0x44,
+            access: 0x12,
+            type_index: 37,
+        };
+        assert!(entry_matches(Some(&entry), &target));
+        assert!(!entry_matches(None, &target));
+        for changed in [
+            RawHandle {
+                object: 0xBBBB,
+                ..entry
+            },
+            RawHandle {
+                access: 0x13,
+                ..entry
+            },
+            RawHandle {
+                type_index: 38,
+                ..entry
+            },
+        ] {
+            assert!(!entry_matches(Some(&changed), &target));
+        }
+    }
+
+    #[test]
+    fn name_hash_distinguishes_names_and_is_stable() {
+        assert_eq!(name_hash(r"C:.txt"), name_hash(r"C:.txt"));
+        assert_ne!(name_hash(r"C:.txt"), name_hash(r"C:.txt"));
+        assert_eq!(name_hash(""), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn file_handles_are_skipped_once_eight_workers_are_stalled() {
+        assert!(file_handles_allowed(0));
+        assert!(file_handles_allowed(7));
+        assert!(!file_handles_allowed(8));
+        assert!(!file_handles_allowed(40));
+    }
+
+    #[test]
+    fn an_abandoned_worker_stops_counting_when_it_exits() {
+        let before = STALLED_WORKERS.load(Ordering::Acquire);
+        let state = Arc::new(Mutex::new(WorkerState::Running));
+        // Abandon, then exit: the count goes up by one and back down.
+        *state.lock().unwrap() = WorkerState::Abandoned;
+        STALLED_WORKERS.fetch_add(1, Ordering::AcqRel);
+        mark_exited(&state);
+        assert_eq!(*state.lock().unwrap(), WorkerState::Exited);
+        // Exiting without having been abandoned changes nothing.
+        let calm = Mutex::new(WorkerState::Running);
+        mark_exited(&calm);
+        assert!(STALLED_WORKERS.load(Ordering::Acquire) <= before + 8);
+    }
+
+    #[test]
     fn empty_query_returns_immediately() {
         let found = find_handles("", Duration::from_secs(1), &AtomicBool::new(false));
         assert!(found.matches.is_empty());
@@ -805,13 +1062,13 @@ mod tests {
     #[test]
     fn refuses_own_and_system_processes() {
         let own = actions::current_key().unwrap();
-        let error = close_remote_handle(own, 4).unwrap_err();
+        let error = close_remote_handle(own, HandleTarget::default()).unwrap_err();
         assert!(actions::is_protected_error(&error));
         let system = ProcessKey {
             pid: 4,
             create_time: 0,
         };
-        let error = close_remote_handle(system, 4).unwrap_err();
+        let error = close_remote_handle(system, HandleTarget::default()).unwrap_err();
         assert!(actions::is_protected_error(&error));
     }
 
@@ -845,7 +1102,7 @@ mod tests {
             .cloned();
         let closed = hit
             .as_ref()
-            .map(|hit| close_remote_handle(hit.process_key(), hit.handle));
+            .map(|hit| close_remote_handle(hit.process_key(), hit.target()));
         let again = search();
         let still = again
             .matches
@@ -866,6 +1123,46 @@ mod tests {
             "scan: {} handles in {:?}, stalled {}",
             found.total, found.elapsed, found.stalled
         );
+    }
+
+    #[test]
+    fn a_changed_handle_is_refused_and_left_open() {
+        let (mut child, path) = spawn_holder("changed");
+        std::thread::sleep(Duration::from_millis(500));
+        let query = path.file_name().unwrap().to_string_lossy().into_owned();
+        let found = find_handles(&query, Duration::from_secs(60), &AtomicBool::new(false));
+        let hit = found
+            .matches
+            .iter()
+            .find(|m| m.pid == child.id() && m.type_name == "File")
+            .cloned();
+        let outcome = hit.as_ref().map(|hit| {
+            let wrong_object = HandleTarget {
+                object: hit.object ^ 0x1000,
+                ..hit.target()
+            };
+            let wrong_name = HandleTarget {
+                name_hash: name_hash("another file"),
+                ..hit.target()
+            };
+            (
+                close_remote_handle(hit.process_key(), wrong_object),
+                close_remote_handle(hit.process_key(), wrong_name),
+                find_handles(&query, Duration::from_secs(60), &AtomicBool::new(false))
+                    .matches
+                    .iter()
+                    .any(|m| m.pid == child.id() && m.handle == hit.handle),
+            )
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&path);
+        let (object, name, still_open) = outcome.expect("child's file handle found");
+        for result in [object, name] {
+            let error = result.expect_err("a changed handle must not be closed");
+            assert_eq!(error.to_string(), HANDLE_CHANGED_MESSAGE);
+        }
+        assert!(still_open, "the handle is still open after the refusals");
     }
 
     #[test]

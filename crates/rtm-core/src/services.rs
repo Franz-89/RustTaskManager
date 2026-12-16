@@ -312,17 +312,34 @@ pub fn parse_multi_sz(units: &[u16]) -> Vec<String> {
         .collect()
 }
 
-fn multi_sz_at(ptr: *const u16) -> Vec<String> {
-    if ptr.is_null() {
+/// Parses a list of NUL-terminated strings inside a bounded slice. The list ends at the
+/// first empty string (a single NUL for an empty list); an unterminated tail is ignored.
+fn parse_multi_sz_bounded(units: &[u16]) -> Vec<String> {
+    let mut strings = Vec::new();
+    let mut rest = units;
+    while let Some(end) = rest.iter().position(|&unit| unit == 0) {
+        if end == 0 {
+            break;
+        }
+        strings.push(String::from_utf16_lossy(&rest[..end]));
+        rest = &rest[end + 1..];
+    }
+    strings
+}
+
+/// The list a pointer inside `buffer` starts, parsed within the buffer's bounds. A pointer
+/// outside the buffer (or misaligned) yields no entries.
+fn multi_sz_in(ptr: *const u16, buffer: &Buffer) -> Vec<String> {
+    let start = buffer.0.as_ptr() as usize;
+    let end = start + buffer.0.len() * size_of::<u64>();
+    let at = ptr as usize;
+    if ptr.is_null() || at < start || at >= end || !at.is_multiple_of(size_of::<u16>()) {
         return Vec::new();
     }
-    let mut len = 0;
-    // SAFETY: The list ends with two NUL units inside the OS-filled buffer.
-    while unsafe { *ptr.add(len) } != 0 || unsafe { *ptr.add(len + 1) } != 0 {
-        len += 1;
-    }
-    // SAFETY: `len` units were just read from the same list.
-    parse_multi_sz(unsafe { slice::from_raw_parts(ptr, len + 2) })
+    // SAFETY: `ptr` lies inside the initialized buffer, so the `(end - at) / 2` units
+    // that follow it are all part of the same allocation.
+    let units = unsafe { slice::from_raw_parts(ptr, (end - at) / size_of::<u16>()) };
+    parse_multi_sz_bounded(units)
 }
 
 /// Service names a service depends on; entries starting with `+` are load-order
@@ -565,9 +582,10 @@ fn enumerate(manager: &ScHandle, types: u32) -> Result<Vec<Entry>, ServiceError>
             return Ok(entries);
         }
         if error == ERROR_MORE_DATA {
-            if needed > buffer.bytes() {
-                buffer = Buffer::new(needed as usize);
-                // The page just read is already stored; resume continues after it.
+            // The page just read is already stored and `resume` continues after it. The
+            // buffer stays at the 256 KiB the API allows, whatever `needed` says.
+            if count == 0 {
+                return Err(ServiceError::from_code(error));
             }
             continue;
         }
@@ -598,7 +616,7 @@ fn query_config(service: &ScHandle) -> Option<Config> {
             return Some(Config {
                 start_raw: config.dwStartType,
                 binary: wide_ptr(config.lpBinaryPathName),
-                dependencies: multi_sz_at(config.lpDependencies),
+                dependencies: multi_sz_in(config.lpDependencies, &buffer),
                 account: wide_ptr(config.lpServiceStartName).filter(|a| !a.is_empty()),
             });
         }
@@ -879,8 +897,8 @@ fn wait_on(
 // Control.
 // ---------------------------------------------------------------------------
 
-fn start_with(manager: &ScHandle, name: &str, timeout: Duration) -> Result<(), ServiceError> {
-    let service = manager.service(name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+/// Starts the (already open) service and waits until it runs.
+fn start_open(service: &ScHandle, timeout: Duration) -> Result<(), ServiceError> {
     // SAFETY: The handle permits starting; no arguments are passed.
     if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
         let error = ServiceError::last();
@@ -888,18 +906,19 @@ fn start_with(manager: &ScHandle, name: &str, timeout: Duration) -> Result<(), S
             return Err(error);
         }
     }
-    wait_on(&service, ServiceState::Running, timeout)
+    wait_on(service, ServiceState::Running, timeout)
 }
 
 /// Starts the service and waits (up to [`DEFAULT_TIMEOUT`]) until it runs. Starting a
 /// running service succeeds.
 pub fn start(name: &str) -> Result<(), ServiceError> {
     let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
-    start_with(&manager, name, DEFAULT_TIMEOUT)
+    let service = manager.service(name, SERVICE_START | SERVICE_QUERY_STATUS)?;
+    start_open(&service, DEFAULT_TIMEOUT)
 }
 
-/// Names of the running (or starting) services that depend on this one, in the order
-/// they must be stopped.
+/// Names of the active (running, starting, stopping or paused) services that depend on
+/// this one, in the order they must be stopped.
 fn active_dependents(service: &ScHandle) -> Result<Vec<String>, ServiceError> {
     let mut buffer = Buffer::new(4096);
     let (mut needed, mut count) = (0_u32, 0_u32);
@@ -961,54 +980,103 @@ fn stop_one(service: &ScHandle, timeout: Duration) -> Result<(), ServiceError> {
     wait_on(service, ServiceState::Stopped, timeout)
 }
 
-const STOP_ACCESS: u32 = SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
+/// Everything one action on a service needs from its single handle.
+const CONTROL_ACCESS: u32 =
+    SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS;
 
-fn stop_checked(
-    name: &str,
-    with_dependents: bool,
+/// The error of a stop whose live dependents are not the ones the user confirmed.
+pub const DEPENDENTS_CHANGED_MESSAGE: &str = "Dependent services changed; try again";
+
+/// Whether two lists of service names hold the same services (names are case-insensitive,
+/// order does not matter).
+fn same_services(live: &[String], confirmed: &[String]) -> bool {
+    let normalize = |names: &[String]| {
+        let mut names: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    normalize(live) == normalize(confirmed)
+}
+
+/// Checks the live dependents against the confirmed ones and stops them, then the service,
+/// all through the handles already open. Returns the stopped dependents (stop order) with
+/// their handles, ready to be started again.
+fn stop_open(
+    manager: &ScHandle,
+    service: &ScHandle,
+    confirmed: &[String],
     timeout: Duration,
-) -> Result<Vec<String>, ServiceError> {
-    let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
-    let service = manager.service(name, STOP_ACCESS)?;
-    let dependents = active_dependents(&service)?;
-    if !dependents.is_empty() && !with_dependents {
-        return Err(ServiceError::new(
-            ServiceErrorKind::DependentsRunning,
-            0,
-            format!("running dependents: {}", dependents.join(", ")),
-        ));
+) -> Result<Vec<(String, ScHandle)>, ServiceError> {
+    let dependents = active_dependents(service)?;
+    if !same_services(&dependents, confirmed) {
+        return Err(if confirmed.is_empty() {
+            ServiceError::new(
+                ServiceErrorKind::DependentsRunning,
+                0,
+                format!("running dependents: {}", dependents.join(", ")),
+            )
+        } else {
+            ServiceError::new(ServiceErrorKind::Other, 0, DEPENDENTS_CHANGED_MESSAGE)
+        });
     }
-    for dependent in &dependents {
-        stop_one(&manager.service(dependent, STOP_ACCESS)?, timeout)?;
+    let mut stopped = Vec::with_capacity(dependents.len());
+    for dependent in dependents {
+        let handle = manager.service(&dependent, CONTROL_ACCESS)?;
+        stop_one(&handle, timeout)?;
+        stopped.push((dependent, handle));
     }
-    stop_one(&service, timeout)?;
-    Ok(dependents)
+    stop_one(service, timeout)?;
+    Ok(stopped)
 }
 
 /// Stops the service and waits (up to [`DEFAULT_TIMEOUT`]). Fails with
-/// [`ServiceErrorKind::DependentsRunning`] (names in `reason`) when running services
+/// [`ServiceErrorKind::DependentsRunning`] (names in `reason`) when active services
 /// depend on it; stopping a stopped service succeeds.
 pub fn stop(name: &str) -> Result<(), ServiceError> {
-    stop_checked(name, false, DEFAULT_TIMEOUT).map(|_| ())
-}
-
-/// Stops the running dependents first, then the service itself.
-pub fn stop_with_dependents(name: &str) -> Result<(), ServiceError> {
-    stop_checked(name, true, DEFAULT_TIMEOUT).map(|_| ())
-}
-
-/// Stops the service with its running dependents, starts it again, then starts the
-/// dependents that were stopped (their failures are ignored). `timeout` bounds each
-/// state transition.
-pub fn restart(name: &str, timeout: Duration) -> Result<(), ServiceError> {
-    let stopped = stop_checked(name, true, timeout)?;
     let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
-    start_with(&manager, name, timeout)?;
+    let service = manager.service(name, CONTROL_ACCESS)?;
+    stop_open(&manager, &service, &[], DEFAULT_TIMEOUT).map(|_| ())
+}
+
+/// Stops the active dependents first, then the service itself. `confirmed` holds the names
+/// of the dependents the user agreed to stop; when the live set differs, nothing is stopped
+/// and the error says [`DEPENDENTS_CHANGED_MESSAGE`].
+pub fn stop_with_dependents(name: &str, confirmed: &[String]) -> Result<(), ServiceError> {
+    let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
+    let service = manager.service(name, CONTROL_ACCESS)?;
+    stop_open(&manager, &service, confirmed, DEFAULT_TIMEOUT).map(|_| ())
+}
+
+/// What a restart could not bring back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestartReport {
+    /// Dependents that were stopped for the restart and could not be started again.
+    pub not_restarted: Vec<String>,
+}
+
+/// Stops the service with its active dependents (which must be the `confirmed` ones),
+/// starts it again, then starts the dependents that were stopped. The whole action uses
+/// one handle per service, opened before anything is stopped. `timeout` bounds each state
+/// transition; dependents that fail to start are listed in the report.
+pub fn restart(
+    name: &str,
+    timeout: Duration,
+    confirmed: &[String],
+) -> Result<RestartReport, ServiceError> {
+    let manager = ScHandle::manager(SC_MANAGER_CONNECT)?;
+    let service = manager.service(name, CONTROL_ACCESS)?;
+    let stopped = stop_open(&manager, &service, confirmed, timeout)?;
+    start_open(&service, timeout)?;
+    let mut report = RestartReport::default();
     // Dependents come back in reverse of the order they were stopped.
-    for dependent in stopped.iter().rev() {
-        let _ = start_with(&manager, dependent, timeout);
+    for (dependent, handle) in stopped.iter().rev() {
+        if start_open(handle, timeout).is_err() {
+            report.not_restarted.push(dependent.clone());
+        }
     }
-    Ok(())
+    report.not_restarted.reverse();
+    Ok(report)
 }
 
 /// Changes how the service starts. Boot and System apply to drivers only and are
@@ -1122,6 +1190,35 @@ mod tests {
         );
         assert!(parse_multi_sz(&[0, 0]).is_empty());
         assert!(parse_multi_sz(&[]).is_empty());
+    }
+
+    #[test]
+    fn bounded_multi_sz_stops_at_the_first_empty_string_or_the_end() {
+        // An empty field is a single NUL; the unit after it is not read.
+        assert!(parse_multi_sz_bounded(&[0]).is_empty());
+        assert!(parse_multi_sz_bounded(&[0, 0x41, 0]).is_empty());
+        assert!(parse_multi_sz_bounded(&[]).is_empty());
+        assert_eq!(parse_multi_sz_bounded(&wide(&["A", "Bc"])), ["A", "Bc"]);
+        // No terminator inside the buffer: the unterminated tail is dropped.
+        assert_eq!(parse_multi_sz_bounded(&[0x41, 0, 0x42, 0x43]), ["A"]);
+    }
+
+    #[test]
+    fn a_dependency_pointer_outside_the_buffer_yields_nothing() {
+        let buffer = Buffer::new(64);
+        let other = [0x41_u16, 0];
+        assert!(multi_sz_in(other.as_ptr(), &buffer).is_empty());
+        assert!(multi_sz_in(std::ptr::null(), &buffer).is_empty());
+    }
+
+    #[test]
+    fn dependent_sets_compare_by_name_without_order_or_case() {
+        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(same_services(&set(&["A", "b"]), &set(&["B", "a"])));
+        assert!(same_services(&[], &[]));
+        assert!(!same_services(&set(&["A"]), &[]));
+        assert!(!same_services(&set(&["A"]), &set(&["A", "B"])));
+        assert!(!same_services(&set(&["A", "C"]), &set(&["A", "B"])));
     }
 
     #[test]

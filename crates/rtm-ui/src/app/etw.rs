@@ -20,9 +20,15 @@ impl App {
         let disk = show_processes && self.processes.column_visible(Column::Disk);
         self.etw.set(Demand::NetworkColumn, network);
         self.etw.set(Demand::DiskColumn, disk);
-        // The columns have numbers only from what the running monitor collects.
+        self.refresh_etw_columns();
+    }
+
+    /// The columns have numbers only from what the running monitor collects. The monitor
+    /// starts on its own thread, so this is also checked with every snapshot.
+    fn refresh_etw_columns(&mut self) {
         let kinds = self.etw.kinds();
-        let (now_network, now_disk) = (network && kinds.network, disk && kinds.disk);
+        let now_network = self.etw.demanded(Demand::NetworkColumn) && kinds.network;
+        let now_disk = self.etw.demanded(Demand::DiskColumn) && kinds.disk;
         let current = &self.processes.state.etw;
         if current.network != now_network || current.disk != now_disk {
             self.processes.state.etw = Arc::new(EtwTable {
@@ -36,6 +42,7 @@ impl App {
     /// Reads the rates of the last closed window into the table the rows are built from.
     /// Runs before the process view rebuilds its rows for the new snapshot.
     pub(super) fn update_etw(&mut self, snapshot: &Snapshot) {
+        self.refresh_etw_columns();
         let table = &self.processes.state.etw;
         if snapshot.mode != SamplingMode::Full || !(table.network || table.disk) {
             return;

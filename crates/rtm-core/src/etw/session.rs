@@ -7,7 +7,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER,
-            GetLastError, HANDLE,
+            ERROR_MORE_DATA, FILETIME, GetLastError, HANDLE,
         },
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
@@ -20,7 +20,8 @@ use windows_sys::{
                 WNODE_FLAG_TRACED_GUID,
             },
             Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
             },
         },
     },
@@ -113,6 +114,14 @@ impl Properties {
         }
     }
 
+    /// The time the session was created (FILETIME ticks), when the system filled it in.
+    fn start_time(&self) -> Option<u64> {
+        let props = self.buffer.as_ptr().cast::<EVENT_TRACE_PROPERTIES>();
+        // SAFETY: the buffer holds a whole EVENT_TRACE_PROPERTIES and is 8-byte aligned.
+        let stamp = unsafe { (*props).Wnode.Anonymous2.TimeStamp };
+        u64::try_from(stamp).ok().filter(|ticks| *ticks > 0)
+    }
+
     /// Reads the logger name that the system wrote after the structure.
     fn logger_name(&self) -> String {
         let offset = size_of::<EVENT_TRACE_PROPERTIES>();
@@ -139,7 +148,8 @@ fn os_error(context: &'static str, code: u32) -> EtwError {
     }
 }
 
-/// Stops the session called `name`. Returns the OS status (0 on success).
+/// Stops the session called `name`. Returns the OS status (0 on success). Only for sessions
+/// this process did not start itself (leftovers); an own session is stopped by its handle.
 pub(crate) fn stop_session(name: &str) -> u32 {
     let name = wide(name);
     let mut props = Properties::new();
@@ -156,52 +166,126 @@ pub(crate) fn stop_session(name: &str) -> u32 {
     }
 }
 
-/// Stops sessions named `RustTaskManager-<pid>` whose process no longer exists (left behind
-/// by a crash). Sessions of live processes, including other running instances, are kept.
-pub(crate) fn sweep_stale_sessions() {
-    const MAX: usize = 64;
-    let mut storage: Vec<Properties> = (0..MAX).map(|_| Properties::new()).collect();
-    let mut pointers: Vec<*mut EVENT_TRACE_PROPERTIES> = storage
-        .iter_mut()
-        .map(|p| {
-            p.init(true);
-            p.as_ptr()
-        })
-        .collect();
-    let mut count = 0u32;
-    // SAFETY: `pointers` holds MAX pointers to buffers sized for properties plus two names.
-    let status = unsafe { QueryAllTracesW(pointers.as_mut_ptr(), MAX as u32, &mut count) };
-    if status != 0 {
-        return;
+/// What is known about the process a stale-looking session name points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// No process has this pid.
+    Missing,
+    /// A process exists but could not be inspected: it is left alone.
+    Unknown,
+    /// A process with this creation time (FILETIME ticks) and image kind.
+    Known { created: u64, is_rtm: bool },
+}
+
+/// Whether a session named after a pid is a leftover. `started` is the session's start
+/// time in FILETIME ticks when the system reports it. The session is kept only while its
+/// owner could be the process that created it: an `rtm` image that started before the
+/// session did. A process that merely reuses the pid (another program, or an `rtm` that
+/// started after the session) does not keep it alive.
+pub(crate) fn is_stale(owner: Owner, started: Option<u64>) -> bool {
+    match owner {
+        Owner::Missing => true,
+        Owner::Unknown => false,
+        Owner::Known { created, is_rtm } => {
+            let before_session = started.is_none_or(|start| created <= start);
+            !(is_rtm && before_session)
+        }
     }
-    let names: Vec<String> = storage
-        .iter()
-        .take((count as usize).min(MAX))
-        .map(Properties::logger_name)
-        .collect();
-    for name in names {
+}
+
+/// Stops sessions named `RustTaskManager-<pid>` whose owner is gone or is not the process
+/// that started them (a reused pid), left behind by a crash. Sessions of live instances
+/// are kept.
+pub(crate) fn sweep_stale_sessions() {
+    let sessions = query_sessions();
+    for (name, started) in sessions {
         let Some(pid) = name
             .strip_prefix(SESSION_PREFIX)
             .and_then(|rest| rest.parse::<u32>().ok())
         else {
             continue;
         };
-        if !process_exists(pid) {
+        if is_stale(owner_of(pid), started) {
             stop_session(&name);
         }
     }
 }
 
-fn process_exists(pid: u32) -> bool {
+/// Every running trace session: name and start time (FILETIME ticks, when reported).
+pub(crate) fn query_sessions() -> Vec<(String, Option<u64>)> {
+    let mut capacity = 64usize;
+    // `ERROR_MORE_DATA` reports the required number: retry at that size (sessions can be
+    // created between the calls, so allow a few rounds and some slack).
+    for _ in 0..4 {
+        let mut storage: Vec<Properties> = (0..capacity).map(|_| Properties::new()).collect();
+        let mut pointers: Vec<*mut EVENT_TRACE_PROPERTIES> = storage
+            .iter_mut()
+            .map(|p| {
+                p.init(true);
+                p.as_ptr()
+            })
+            .collect();
+        let mut count = 0u32;
+        // SAFETY: `pointers` holds `capacity` pointers to buffers sized for properties plus
+        // two names.
+        let status = unsafe { QueryAllTracesW(pointers.as_mut_ptr(), capacity as u32, &mut count) };
+        if status == ERROR_MORE_DATA {
+            capacity = (count as usize).max(capacity) + 16;
+            continue;
+        }
+        if status != 0 {
+            return Vec::new();
+        }
+        return storage
+            .iter()
+            .take((count as usize).min(capacity))
+            .map(|p| (p.logger_name(), p.start_time()))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn owner_of(pid: u32) -> Owner {
     // SAFETY: plain query call; the handle is closed below.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         // SAFETY: reads the thread's last error right after the failed call.
-        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            Owner::Missing
+        } else {
+            Owner::Unknown
+        };
     }
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the handle is live and the four outputs are writable.
+    let timed =
+        unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    let mut image = vec![0u16; 1024];
+    let mut len = image.len() as u32;
+    // SAFETY: `image` is writable for `len` units; the handle is live.
+    let named = unsafe { QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut len) };
     // SAFETY: valid handle, closed once.
     unsafe { CloseHandle(handle) };
-    true
+    if timed == 0 || named == 0 {
+        // A process that has exited but whose object is still referenced.
+        return Owner::Unknown;
+    }
+    let path = String::from_utf16_lossy(&image[..len as usize]);
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let is_rtm = file.eq_ignore_ascii_case("rtm.exe")
+        || own.is_some_and(|own| file.eq_ignore_ascii_case(&own));
+    Owner::Known {
+        created: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+        is_rtm,
+    }
 }
 
 /// A started real-time session. Stopped by [`Session::stop`] (not on drop, the owner decides
@@ -260,9 +344,22 @@ impl Session {
         }
     }
 
-    /// Stops the session; a consumer blocked in ProcessTrace then returns.
-    pub(crate) fn stop(&self) {
-        stop_session(&self.name);
+    /// Stops the session through its controller handle (never by name: a session of the
+    /// same name started later by a new monitor must not be touched). A consumer blocked
+    /// in ProcessTrace then returns. Returns the OS status (0 on success).
+    pub(crate) fn stop(&self) -> u32 {
+        let mut props = Properties::new();
+        props.init(true);
+        // SAFETY: the handle came from StartTrace and is stopped once; with a non-zero
+        // handle the (null) name is ignored; `props` is a valid properties buffer.
+        unsafe {
+            ControlTraceW(
+                self.handle,
+                ptr::null(),
+                props.as_ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        }
     }
 }
 
@@ -295,12 +392,45 @@ pub(crate) fn open_trace(
     Ok(handle)
 }
 
-/// Blocks until the session is stopped, then closes the trace handle.
-pub(crate) fn process_and_close(handle: PROCESSTRACE_HANDLE) {
-    // SAFETY: `handle` comes from a successful OpenTrace and is processed and closed only by
-    // the single consumer thread; the null time bounds mean "all events".
-    unsafe {
-        ProcessTrace(&handle, 1, ptr::null(), ptr::null());
-        CloseTrace(handle);
+/// Blocks until the session is stopped or the trace is closed. The handle is closed by
+/// [`close_trace`] afterwards.
+pub(crate) fn process(handle: PROCESSTRACE_HANDLE) -> u32 {
+    // SAFETY: `handle` comes from a successful OpenTrace and is processed only by the single
+    // consumer thread; the null time bounds mean "all events".
+    unsafe { ProcessTrace(&handle, 1, ptr::null(), ptr::null()) }
+}
+
+/// Closes the consumer handle (`CloseTrace`). While `ProcessTrace` still runs on it this
+/// asks it to return (the status is then `ERROR_CTX_CLOSE_PENDING`).
+pub(crate) fn close_trace(handle: PROCESSTRACE_HANDLE) -> u32 {
+    // SAFETY: the handle came from OpenTrace; the caller guarantees it is closed once.
+    unsafe { CloseTrace(handle) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(created: u64, is_rtm: bool) -> Owner {
+        Owner::Known { created, is_rtm }
+    }
+
+    #[test]
+    fn a_session_is_stale_when_its_owner_is_gone_or_not_the_creator() {
+        // No process with the pid.
+        assert!(is_stale(Owner::Missing, Some(100)));
+        // The owner could not be inspected: leave the session alone.
+        assert!(!is_stale(Owner::Unknown, Some(100)));
+        // An rtm that started before the session is its owner.
+        assert!(!is_stale(known(50, true), Some(100)));
+        assert!(!is_stale(known(100, true), Some(100)));
+        // An rtm (or anything) that started after the session only reuses the pid.
+        assert!(is_stale(known(150, true), Some(100)));
+        assert!(is_stale(known(150, false), Some(100)));
+        // Another program holding the pid.
+        assert!(is_stale(known(50, false), Some(100)));
+        // Without a start time only the image decides.
+        assert!(!is_stale(known(150, true), None));
+        assert!(is_stale(known(50, false), None));
     }
 }

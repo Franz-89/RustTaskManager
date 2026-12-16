@@ -321,16 +321,7 @@ pub fn save(measurements: &HashMap<String, Measurement>) -> io::Result<()> {
     let Some(path) = file_path() else {
         return Ok(());
     };
-    if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory)?;
-    }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temp, serialize(measurements))?;
-    if let Err(error) = fs::rename(&temp, &path) {
-        let _ = fs::remove_file(temp);
-        return Err(error);
-    }
-    Ok(())
+    rtm_core::atomic_file::write_atomic(&path, serialize(measurements).as_bytes())
 }
 
 /// Seconds-since-1970 to a local-time-free `YYYY-MM-DD` date (UTC), for the status text.

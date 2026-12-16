@@ -58,7 +58,7 @@ pub(crate) enum PendingDialog {
     ReplaceTaskManager,
     About,
     BrowseFile,
-    CloseHandle(rtm_core::model::ProcessKey, u64),
+    CloseHandle(rtm_core::model::ProcessKey, rtm_core::handles::HandleTarget),
     Export,
     VirusTotal,
 }
@@ -111,7 +111,9 @@ pub(crate) struct App {
     p5: phase5a::State,
 }
 
-pub(crate) use handles::{confirm_close as confirm_close_handle, report_close_failure};
+pub(crate) use handles::{
+    FieldInput, classify_field, confirm_close as confirm_close_handle, report_close_failure,
+};
 pub(crate) use startup::STARTUP_RESULT;
 
 pub(crate) struct PendingMenu {

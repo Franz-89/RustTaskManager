@@ -31,6 +31,12 @@ pub trait CliIo {
     fn write_stdout(&mut self, text: &str) -> io::Result<()>;
     fn write_stderr(&mut self, text: &str) -> io::Result<()>;
     fn read_line(&mut self) -> io::Result<String>;
+
+    /// Whether a person can answer a prompt: standard input is a console. A redirected
+    /// input must not be taken as confirmation.
+    fn stdin_is_interactive(&self) -> bool {
+        true
+    }
 }
 
 /// Win32 console / redirected-handle I/O implementation.
@@ -89,6 +95,10 @@ impl CliIo for WinConsole {
 
     fn read_line(&mut self) -> io::Result<String> {
         read_std_input_line()
+    }
+
+    fn stdin_is_interactive(&self) -> bool {
+        std_handle(STD_INPUT_HANDLE).is_some_and(is_console_handle)
     }
 }
 

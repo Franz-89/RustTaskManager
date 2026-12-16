@@ -87,16 +87,18 @@ fn compare_ascii_ci(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Returns `true` when `process_name` matches `query` case-insensitively, allowing the
-/// caller to omit a trailing `.exe`.
+/// Returns `true` when `process_name` matches `query` (Windows ordinal case-insensitive
+/// comparison). A query that ends in `.exe` is a full image name and matches only that
+/// name (`worker.exe` does not match `worker.exe.exe`); any other query may omit the
+/// extension.
 pub fn matches_process_name(process_name: &str, query: &str) -> bool {
-    if process_name.eq_ignore_ascii_case(query) {
+    if actions::names_equal_ignore_case(process_name, query) {
         return true;
     }
-    if let Some(stem) = strip_exe_suffix(process_name) {
-        return stem.eq_ignore_ascii_case(query);
+    if strip_exe_suffix(query).is_some() {
+        return false;
     }
-    false
+    strip_exe_suffix(process_name).is_some_and(|stem| actions::names_equal_ignore_case(stem, query))
 }
 
 fn strip_exe_suffix(name: &str) -> Option<&str> {
@@ -145,6 +147,23 @@ pub fn resolve_kill_targets<'a>(
         }
     }
     ordered
+}
+
+/// Whether the user may be asked to confirm: the target list and the prompt must both have
+/// been written, and a person must be able to answer. Otherwise `--yes` is required. The
+/// error is the message to print.
+fn may_ask(
+    listed: &io::Result<()>,
+    prompted: &io::Result<()>,
+    interactive: bool,
+) -> Result<(), &'static str> {
+    if listed.is_err() || prompted.is_err() {
+        return Err("Cannot show the list of processes; use --yes to confirm without a prompt.");
+    }
+    if !interactive {
+        return Err("Input is not interactive; use --yes to confirm without a prompt.");
+    }
+    Ok(())
 }
 
 /// Returns `true` if a confirmation response means yes (`y` or `yes`, case-insensitive).
@@ -421,7 +440,7 @@ pub fn exec_kill(args: &KillArgs, io: &mut impl CliIo) -> u8 {
     for target in &targets {
         let _ = writeln!(summary, "  PID {:>7}  {}", target.key.pid, target.name);
     }
-    let _ = io.write_stdout(&summary);
+    let listed = io.write_stdout(&summary);
 
     if !args.yes {
         let action_word = if args.force || args.tree {
@@ -429,7 +448,15 @@ pub fn exec_kill(args: &KillArgs, io: &mut impl CliIo) -> u8 {
         } else {
             "Close/terminate"
         };
-        let _ = io.write_stdout(&format!("{action_word} {} {noun}? [y/N] ", targets.len()));
+        let prompted = if listed.is_ok() {
+            io.write_stdout(&format!("{action_word} {} {noun}? [y/N] ", targets.len()))
+        } else {
+            Ok(())
+        };
+        if let Err(message) = may_ask(&listed, &prompted, io.stdin_is_interactive()) {
+            let _ = io.write_stderr(&format!("{message}\n"));
+            return EXIT_ERROR;
+        }
         match io.read_line() {
             Ok(answer) if is_confirmation_yes(&answer) => {}
             Ok(_) => {
@@ -445,28 +472,30 @@ pub fn exec_kill(args: &KillArgs, io: &mut impl CliIo) -> u8 {
 
     let mut any_error = false;
     if args.tree {
-        let roots = resolve_kill_targets(&snapshot, &args.target, false);
-        let mut terminated: HashSet<ProcessKey> = HashSet::new();
-        for root in roots {
-            if terminated.contains(&root.key) {
-                continue;
-            }
-            let order = actions::tree_order(&snapshot, root.key).unwrap_or_default();
-            match actions::terminate_tree(&snapshot, root.key) {
-                Ok(()) => {
-                    for key in order {
-                        terminated.insert(key);
-                        let name = snapshot.process(key.pid).map_or("", |p| p.name.as_ref());
-                        let _ = io.write_stdout(&format!("Terminated PID {} ({name})\n", key.pid));
+        // The one plan that was shown: every process once, children before parents.
+        let keys: Vec<ProcessKey> = targets.iter().map(|target| target.key).collect();
+        match actions::terminate_keys(keys) {
+            Ok(outcomes) => {
+                for (key, result) in outcomes {
+                    let name = snapshot.process(key.pid).map_or("", |p| p.name.as_ref());
+                    match result {
+                        Ok(()) => {
+                            let _ =
+                                io.write_stdout(&format!("Terminated PID {} ({name})\n", key.pid));
+                        }
+                        Err(err) => {
+                            any_error = true;
+                            let _ = io.write_stderr(&format!(
+                                "Failed on PID {} ({name}): {err}\n",
+                                key.pid
+                            ));
+                        }
                     }
                 }
-                Err(err) => {
-                    any_error = true;
-                    let _ = io.write_stderr(&format!(
-                        "Failed to terminate tree rooted at PID {} ({}): {err}\n",
-                        root.key.pid, root.name
-                    ));
-                }
+            }
+            Err(err) => {
+                any_error = true;
+                let _ = io.write_stderr(&format!("Nothing was terminated: {err}\n"));
             }
         }
     } else {
@@ -1118,5 +1147,54 @@ mod tests {
 
         let empty_port = format_port_json(65530, &[], &HashMap::new());
         assert_valid_json(&empty_port);
+    }
+
+    #[test]
+    fn a_full_exe_name_matches_only_that_name() {
+        assert!(matches_process_name("worker.exe", "worker.exe"));
+        assert!(matches_process_name("Worker.EXE", "worker.exe"));
+        assert!(!matches_process_name("worker.exe.exe", "worker.exe"));
+        assert!(matches_process_name("worker.exe.exe", "worker.exe.exe"));
+        // Without the extension the usual short form still works.
+        assert!(matches_process_name("worker.exe", "worker"));
+        assert!(matches_process_name("WORKER.EXE", "Worker"));
+        assert!(!matches_process_name("worker2.exe", "worker"));
+        // Case folding is not limited to ASCII.
+        assert!(matches_process_name("\u{c9}diteur.exe", "\u{e9}diteur.exe"));
+        assert!(matches_process_name("\u{c9}diteur.exe", "\u{e9}diteur"));
+        assert!(!matches_process_name("System", "worker.exe"));
+    }
+
+    #[test]
+    fn confirmation_needs_a_shown_list_and_a_person() {
+        let broken = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(may_ask(&Ok(()), &Ok(()), true), Ok(()));
+        assert!(may_ask(&broken(), &Ok(()), true).is_err());
+        assert!(may_ask(&Ok(()), &broken(), true).is_err());
+        assert!(may_ask(&Ok(()), &Ok(()), false).is_err());
+        assert!(
+            may_ask(&Ok(()), &Ok(()), false)
+                .unwrap_err()
+                .contains("--yes")
+        );
+    }
+
+    #[test]
+    fn the_tree_plan_lists_each_process_once_children_first() {
+        let snap = make_snapshot(vec![
+            make_proc(10, 4, 10, "app.exe", 0.0, 1, 0.0),
+            make_proc(11, 10, 20, "app.exe", 0.0, 1, 0.0),
+            make_proc(12, 11, 30, "app.exe", 0.0, 1, 0.0),
+            make_proc(4, 0, 0, "System", 0.0, 0, 0.0),
+        ]);
+        // The name matches a parent, its child and its grandchild.
+        let plan: Vec<u32> =
+            resolve_kill_targets(&snap, &KillTarget::Name("app.exe".to_owned()), true)
+                .iter()
+                .map(|p| p.key.pid)
+                .collect();
+        assert_eq!(plan, vec![12, 11, 10]);
+        let unique: HashSet<u32> = plan.iter().copied().collect();
+        assert_eq!(unique.len(), plan.len());
     }
 }

@@ -366,6 +366,12 @@ pub fn terminate(key: ProcessKey, force_critical: bool) -> io::Result<()> {
 
 /// Collect descendants before their parent, rejecting PID relationships where
 /// the alleged parent was created after its child.
+///
+/// Known limitation: the parent check compares creation times, which come from the wall
+/// clock. If the clock was set backwards, a new process that reuses the PID of a departed
+/// parent can look older than a surviving child of the old process, and that child would
+/// be included. Windows keeps no start sequence number to rule this out, so callers that
+/// ask for confirmation show the whole list first.
 pub fn tree_order(snapshot: &Snapshot, root: ProcessKey) -> io::Result<Vec<ProcessKey>> {
     if !snapshot
         .process(root.pid)
@@ -423,6 +429,64 @@ pub fn terminate_all_named(snapshot: &Snapshot, name: &str) -> io::Result<()> {
             .collect(),
         None,
     )
+}
+
+/// Terminates exactly `keys`, in the given order, and reports what happened to each.
+///
+/// Every target is opened and checked before any is terminated: a protected process in
+/// the list aborts the whole call (`Err`, nothing terminated). Processes that cannot be
+/// opened for another reason, and this application's own process, are reported as failed
+/// targets; the others are terminated.
+pub fn terminate_keys(keys: Vec<ProcessKey>) -> io::Result<Vec<(ProcessKey, io::Result<()>)>> {
+    let Plan {
+        targets,
+        failures,
+        own,
+    } = prepare(keys, std::process::id(), None, |key| {
+        termination_handle(key, 0, false)
+    })?;
+    let mut outcomes = Vec::new();
+    for failure in failures {
+        let key = failure
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ProcessActionError>())
+            .map(|wrapped| wrapped.key);
+        if let Some(key) = key {
+            outcomes.push((key, Err(failure)));
+        }
+    }
+    for (key, handle) in &targets {
+        let result = kill_handle(handle).map_err(|error| ProcessActionError::at(*key, error));
+        outcomes.push((*key, result));
+    }
+    if let Some(key) = own {
+        outcomes.push((
+            key,
+            Err(ProcessActionError::at(key, refusal(Protection::Own))),
+        ));
+    }
+    Ok(outcomes)
+}
+
+/// Whether two names are equal under Windows' ordinal case-insensitive comparison (the
+/// rule the file system uses), including non-ASCII letters.
+pub fn names_equal_ignore_case(a: &str, b: &str) -> bool {
+    let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let (a, b) = (wide(a), wide(b));
+    let (Ok(len_a), Ok(len_b)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        return false;
+    };
+    // SAFETY: both pointers are valid for the stated number of UTF-16 units.
+    let order = unsafe {
+        windows_sys::Win32::Globalization::CompareStringOrdinal(
+            a.as_ptr(),
+            len_a,
+            b.as_ptr(),
+            len_b,
+            1,
+        )
+    };
+    order == windows_sys::Win32::Globalization::CSTR_EQUAL
 }
 
 fn terminate_set(keys: Vec<ProcessKey>, root: Option<ProcessKey>) -> io::Result<()> {

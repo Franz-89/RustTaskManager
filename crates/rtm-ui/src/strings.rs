@@ -363,6 +363,11 @@ strings! {
     UpdateUnavailable => ("Update information not available", "Update information not available"),
     UiaPaneTabs => ("Details tabs", "Details tabs"),
     UpdateFailed => ("Update check failed: {error}", "Update check failed: {error}"),
+    // Review fixes
+    SvcNotRestarted => ("The service restarted, but these dependent services could not be started again:", "The service restarted, but these dependent services could not be started again:"),
+    VtRemoveFailed => ("Could not remove the key: {error}", "Could not remove the key: {error}"),
+    StartWithWindowsReplace => ("Replace the existing startup entry?", "Replace the existing startup entry?"),
+    StartWithWindowsReplaceBody => ("A startup entry named RustTaskManager already exists and starts something else:\n{command}\nReplace it with RustTaskManager?", "A startup entry named RustTaskManager already exists and starts something else:\n{command}\nReplace it with RustTaskManager?"),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

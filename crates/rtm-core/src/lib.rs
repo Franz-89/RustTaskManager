@@ -18,6 +18,7 @@
 
 pub mod actions;
 pub mod apps;
+pub mod atomic_file;
 pub mod details;
 pub mod diagnostics;
 pub mod etw;

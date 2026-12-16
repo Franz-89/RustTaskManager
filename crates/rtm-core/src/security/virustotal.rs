@@ -36,8 +36,16 @@ pub struct VtStats {
 
 impl VtStats {
     /// Engines that gave a verdict of any kind.
-    pub fn total(&self) -> u32 {
-        self.malicious + self.suspicious + self.harmless + self.undetected
+    pub fn total(&self) -> u64 {
+        u64::from(self.malicious)
+            + u64::from(self.suspicious)
+            + u64::from(self.harmless)
+            + u64::from(self.undetected)
+    }
+
+    /// Engines that flagged the file (malicious or suspicious).
+    pub fn flagged(&self) -> u64 {
+        u64::from(self.malicious) + u64::from(self.suspicious)
     }
 }
 
@@ -105,18 +113,21 @@ pub fn parse_report(body: &str) -> Result<VtReport, VtError> {
     let stats = attributes
         .get("last_analysis_stats")
         .ok_or_else(|| VtError::BadResponse("missing last_analysis_stats".into()))?;
-    let count = |key: &str| {
+    // A counter that is missing, not a whole number or out of range makes the whole answer
+    // invalid: a damaged object must not read as "clean".
+    let count = |key: &str| -> Result<u32, VtError> {
         stats
             .get(key)
             .and_then(Json::as_u64)
-            .map_or(0, |n| n.min(u64::from(u32::MAX)) as u32)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| VtError::BadResponse(format!("invalid {key} count")))
     };
     Ok(VtReport::Known {
         stats: VtStats {
-            malicious: count("malicious"),
-            suspicious: count("suspicious"),
-            harmless: count("harmless"),
-            undetected: count("undetected"),
+            malicious: count("malicious")?,
+            suspicious: count("suspicious")?,
+            harmless: count("harmless")?,
+            undetected: count("undetected")?,
         },
         last_analysis_date: attributes.get("last_analysis_date").and_then(Json::as_u64),
     })
@@ -179,7 +190,8 @@ impl Transport for WinHttp {
                 "invalid API key",
             ));
         }
-        crate::net::http_get(
+        // The key travels in a header: never follow a redirect with it.
+        crate::net::http_get_no_redirect(
             host,
             path,
             "RustTaskManager",
@@ -302,6 +314,39 @@ mod tests {
     }
 
     #[test]
+    fn damaged_or_oversized_counters_are_rejected() {
+        let body = |stats: &str| {
+            format!(r#"{{"data":{{"attributes":{{"last_analysis_stats":{stats}}}}}}}"#)
+        };
+        for bad in [
+            r#"{"malicious":"3","suspicious":0,"harmless":0,"undetected":0}"#,
+            r#"{"malicious":-1,"suspicious":0,"harmless":0,"undetected":0}"#,
+            r#"{"malicious":1.5,"suspicious":0,"harmless":0,"undetected":0}"#,
+            r#"{"malicious":4294967296,"suspicious":0,"harmless":0,"undetected":0}"#,
+            r#"{"malicious":0,"suspicious":0,"harmless":0}"#,
+            r#"[]"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                matches!(parse_report(&body(bad)), Err(VtError::BadResponse(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn totals_do_not_wrap_around() {
+        let stats = VtStats {
+            malicious: u32::MAX,
+            suspicious: u32::MAX,
+            harmless: u32::MAX,
+            undetected: u32::MAX,
+        };
+        assert_eq!(stats.flagged(), 2 * u64::from(u32::MAX));
+        assert_eq!(stats.total(), 4 * u64::from(u32::MAX));
+    }
+
+    #[test]
     fn missing_fields_are_bad_responses() {
         assert!(matches!(
             parse_report(SAMPLE_NOT_FOUND),
@@ -315,10 +360,12 @@ mod tests {
             parse_report(r#"{"data":{"attributes":{}}}"#),
             Err(VtError::BadResponse(_))
         ));
-        // Absent counters count as zero; absent date is None.
-        let report =
-            parse_report(r#"{"data":{"attributes":{"last_analysis_stats":{"malicious":2}}}}"#)
-                .unwrap();
+        // Absent date is None.
+        let report = parse_report(
+            r#"{"data":{"attributes":{"last_analysis_stats":
+               {"malicious":2,"suspicious":0,"harmless":0,"undetected":0}}}}"#,
+        )
+        .unwrap();
         assert_eq!(
             report,
             VtReport::Known {

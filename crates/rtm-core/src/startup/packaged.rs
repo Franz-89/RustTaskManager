@@ -254,28 +254,65 @@ pub(super) fn set_enabled(pfn: &str, task: &str, enabled: bool) -> Result<(), St
     let path = format!(r"{}\{pfn}\{task}", system_app_data());
     let key =
         Key::open(HKEY_CURRENT_USER, &path, Access::WRITE).map_err(StartupError::from_win32)?;
-    let current = key.value("State").and_then(|v| v.as_u64());
-    if matches!(current, Some(3 | 4)) {
-        return Err(StartupError::Unsupported(
-            "this startup task is controlled by policy",
-        ));
-    }
-    let dword = |v: u32| v.to_le_bytes();
-    if enabled {
-        key.set("State", REG_DWORD, &dword(2))
-            .map_err(StartupError::from_win32)?;
-        key.set("UserEnabledStartupOnce", REG_DWORD, &dword(1))
-            .map_err(StartupError::from_win32)?;
+    let stored = key
+        .value_status("State")
+        .map_err(StartupError::from_win32)?;
+    mutable_state(stored.as_ref().map(|v| (v.kind, v.data.as_slice())))?;
+    let (aux_name, aux_kind, aux_data): (&str, u32, Vec<u8>) = if enabled {
+        (
+            "UserEnabledStartupOnce",
+            REG_DWORD,
+            1_u32.to_le_bytes().to_vec(),
+        )
     } else {
-        key.set("State", REG_DWORD, &dword(1))
-            .map_err(StartupError::from_win32)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        key.set("LastDisabledTime", REG_QWORD, &now.to_le_bytes())
-            .map_err(StartupError::from_win32)?;
+        ("LastDisabledTime", REG_QWORD, now.to_le_bytes().to_vec())
+    };
+    // The auxiliary value goes first and `State` last, so a failure leaves the visible
+    // state untouched; the auxiliary write is undone when `State` cannot be written.
+    let previous = key
+        .value_status(aux_name)
+        .map_err(StartupError::from_win32)?;
+    key.set(aux_name, aux_kind, &aux_data)
+        .map_err(StartupError::from_win32)?;
+    let state = if enabled { 2_u32 } else { 1_u32 };
+    if let Err(code) = key.set("State", REG_DWORD, &state.to_le_bytes()) {
+        let undone = match previous {
+            Some(old) => key.set(aux_name, old.kind, &old.data),
+            None => key.delete_value(aux_name),
+        };
+        let mut error = StartupError::from_win32(code);
+        if undone.is_err() && matches!(error, StartupError::Os { .. }) {
+            error = StartupError::Os {
+                code,
+                context: "packaged startup task (partially applied)",
+            };
+        }
+        return Err(error);
     }
     Ok(())
+}
+
+/// Checks that the stored `State` is a `REG_DWORD` holding a value this code understands
+/// and may change: 0 (disabled), 1 (disabled by the user) or 2 (enabled). A missing,
+/// malformed or other value (policy states 3 and 4, unknown future ones) is refused.
+fn mutable_state(stored: Option<(u32, &[u8])>) -> Result<(), StartupError> {
+    match stored {
+        Some((REG_DWORD, data)) => match data.as_array::<4>().map(|b| u32::from_le_bytes(*b)) {
+            Some(0..=2) => Ok(()),
+            Some(3 | 4) => Err(StartupError::Unsupported(
+                "this startup task is controlled by policy",
+            )),
+            _ => Err(StartupError::Unsupported(
+                "this startup task has an unrecognized state",
+            )),
+        },
+        _ => Err(StartupError::Unsupported(
+            "this startup task has an unrecognized state",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +339,27 @@ mod tests {
                 since: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             }
         );
+    }
+
+    #[test]
+    fn only_recognized_dword_states_may_be_changed() {
+        let dword = |v: u32| v.to_le_bytes();
+        for ok in 0..=2 {
+            assert!(mutable_state(Some((REG_DWORD, &dword(ok)))).is_ok(), "{ok}");
+        }
+        for policy in [3, 4] {
+            assert_eq!(
+                mutable_state(Some((REG_DWORD, &dword(policy)))),
+                Err(StartupError::Unsupported(
+                    "this startup task is controlled by policy"
+                ))
+            );
+        }
+        assert!(mutable_state(Some((REG_DWORD, &dword(7)))).is_err());
+        assert!(mutable_state(None).is_err());
+        assert!(mutable_state(Some((REG_DWORD, &[2, 0]))).is_err());
+        assert!(mutable_state(Some((REG_QWORD, &2_u64.to_le_bytes()))).is_err());
+        assert!(mutable_state(Some((3, &dword(2)))).is_err());
     }
 
     #[test]

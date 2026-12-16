@@ -264,7 +264,9 @@ impl App {
     pub fn apply_followup(&mut self, followup: Followup) {
         match followup {
             Followup::None => {}
-            Followup::Service(name, action) => self.p4_run_service(name, action),
+            Followup::Service(name, action, confirmed) => {
+                self.p4_run_service(name, action, confirmed);
+            }
             Followup::Session { id, logoff } => {
                 background::run_session_action(&self.p4.mailbox, id, logoff);
             }
@@ -281,10 +283,10 @@ impl App {
         }
     }
 
-    fn p4_run_service(&mut self, name: Arc<str>, action: ServiceAction) {
+    fn p4_run_service(&mut self, name: Arc<str>, action: ServiceAction, confirmed: Vec<String>) {
         self.p4.services.model.mark_busy(&name, Some(action.busy()));
         self.p4.services.refresh_rows();
-        background::run_service_action(&self.p4.mailbox, name, action);
+        background::run_service_action(&self.p4.mailbox, name, action, confirmed);
         self.request_paint();
         self.sync_uia(false);
     }
@@ -321,12 +323,27 @@ impl App {
                     Err(_) => {}
                 }
             }
-            Event::ServiceDone { name, result } => {
+            Event::ServiceDone {
+                name,
+                result,
+                not_restarted,
+            } => {
                 self.p4.services.model.mark_busy(&name, None);
                 self.p4.listing = false;
                 self.p4_refresh();
                 if let Err(error) = result {
                     self.p4_request(Request::ServiceFailed(error));
+                } else if !not_restarted.is_empty() {
+                    let all = self.p4.services.model.all();
+                    let shown = not_restarted
+                        .iter()
+                        .map(|dependent| {
+                            all.iter()
+                                .find(|service| service.name.eq_ignore_ascii_case(dependent))
+                                .map_or_else(|| dependent.clone(), |s| s.display_name.to_string())
+                        })
+                        .collect();
+                    self.p4_request(Request::ServicePartial(shown));
                 }
             }
             Event::Description { name, text } => self.p4.services.set_description(&name, text),
@@ -488,18 +505,18 @@ impl App {
             return;
         }
         let name = Arc::clone(&service.name);
-        let dependents: Vec<Arc<str>> =
-            rtm_core::services::running_dependents(self.p4.services.model.all(), &service.name)
-                .into_iter()
-                .filter(|dependent| {
-                    matches!(
-                        dependent.state,
-                        rtm_core::services::ServiceState::Running
-                            | rtm_core::services::ServiceState::StartPending
-                    )
-                })
-                .map(|dependent| Arc::clone(&dependent.display_name))
-                .collect();
+        // Every dependent that is not stopped (paused ones too): the same set the SCM
+        // reports as active, which the worker compares with before stopping anything.
+        let live =
+            rtm_core::services::running_dependents(self.p4.services.model.all(), &service.name);
+        let dependents: Vec<Arc<str>> = live
+            .iter()
+            .map(|dependent| Arc::clone(&dependent.display_name))
+            .collect();
+        let confirmed: Vec<String> = live
+            .iter()
+            .map(|dependent| dependent.name.to_string())
+            .collect();
         let (action, confirm) = match command {
             Command::ServiceStart => (ServiceAction::Start, false),
             Command::ServiceStop => (ServiceAction::Stop, !dependents.is_empty()),
@@ -516,9 +533,10 @@ impl App {
                 name,
                 display: Arc::clone(&service.display_name),
                 dependents,
+                confirmed,
             });
         } else {
-            self.p4_run_service(name, action);
+            self.p4_run_service(name, action, confirmed);
         }
     }
 }

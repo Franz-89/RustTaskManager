@@ -1,7 +1,7 @@
 //! `Run`/`RunOnce` registry keys and the Startup folders.
 
 use super::{
-    Part, SourceFailure, StartupEntry, StartupSource, StartupState,
+    Part, SourceFailure, StartupEntry, StartupError, StartupSource, StartupState,
     approved::{self, ApprovedKind},
     cmdline,
     com::ComGuard,
@@ -106,24 +106,83 @@ fn run_keys(part: &mut Part, cache: &mut MetaCache) {
     }
 }
 
+/// Frees a `CoTaskMem` string on drop, whatever the shell call reported.
+struct TaskMemString(*mut u16);
+
+impl Drop for TaskMemString {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the pointer was returned by the shell in a CoTaskMem allocation and is
+            // freed once, here.
+            unsafe { CoTaskMemFree(Some(self.0.cast_const().cast())) };
+        }
+    }
+}
+
 fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
-    let mut out: *mut u16 = null_mut();
-    // SAFETY: `id` is a valid KNOWNFOLDERID; `out` receives a CoTaskMem string on success.
-    let hr = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut out) };
-    if hr < 0 || out.is_null() {
+    let mut out = TaskMemString(null_mut());
+    // SAFETY: `id` is a valid KNOWNFOLDERID; `out.0` receives a CoTaskMem string (the shell
+    // documents that it must be freed even when the call fails).
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut out.0) };
+    if hr < 0 || out.0.is_null() {
         return None;
     }
-    // SAFETY: on success `out` is a valid NUL-terminated UTF-16 string, freed right after.
+    // SAFETY: on success `out.0` is a valid NUL-terminated UTF-16 string, freed on drop.
     let path = unsafe {
         let mut len = 0;
-        while *out.add(len) != 0 {
+        while *out.0.add(len) != 0 {
             len += 1;
         }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(out, len));
-        CoTaskMemFree(Some(out.cast()));
-        s
+        String::from_utf16_lossy(std::slice::from_raw_parts(out.0, len))
     };
     Some(PathBuf::from(path))
+}
+
+/// The value data of a Run value now: `None` when the value (or its key) is gone.
+pub(super) fn current_run_command(
+    hive: Hive,
+    wow64: bool,
+    value_name: &str,
+) -> Result<Option<String>, StartupError> {
+    let access = if wow64 { Access::READ_32 } else { Access::READ };
+    let key = match Key::open(hive.root(), RUN, access) {
+        Ok(key) => key,
+        Err(2) => return Ok(None),
+        Err(code) => return Err(StartupError::from_win32(code)),
+    };
+    let value = key
+        .value_status(value_name)
+        .map_err(StartupError::from_win32)?;
+    Ok(value.and_then(|v| v.as_string()))
+}
+
+/// The command of a Startup folder file now, as the list builds it; `None` when the file is
+/// gone. COM must be initialised on the calling thread.
+pub(super) fn current_folder_command(file: &Path) -> Option<String> {
+    file.is_file().then(|| startup_file_command(file).0)
+}
+
+/// The command line and image of a Startup folder file (a shortcut is followed).
+fn startup_file_command(file: &Path) -> (String, Option<PathBuf>) {
+    let is_lnk = file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if is_lnk {
+        match resolve_shortcut(file) {
+            Some((target, args)) => {
+                let command = if args.is_empty() {
+                    format!("\"{target}\"")
+                } else {
+                    format!("\"{target}\" {args}")
+                };
+                let image = cmdline::resolve_image(&format!("\"{target}\""));
+                (command, image)
+            }
+            None => (file.display().to_string(), Some(file.to_path_buf())),
+        }
+    } else {
+        (file.display().to_string(), Some(file.to_path_buf()))
+    }
 }
 
 fn startup_folder(common: bool, part: &mut Part, cache: &mut MetaCache) {
@@ -156,25 +215,7 @@ fn startup_folder(common: bool, part: &mut Part, cache: &mut MetaCache) {
         if !file.is_file() || file_name.eq_ignore_ascii_case("desktop.ini") {
             continue;
         }
-        let is_lnk = file
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        let (command, image) = if is_lnk {
-            match resolve_shortcut(&file) {
-                Some((target, args)) => {
-                    let command = if args.is_empty() {
-                        format!("\"{target}\"")
-                    } else {
-                        format!("\"{target}\" {args}")
-                    };
-                    let image = cmdline::resolve_image(&format!("\"{target}\""));
-                    (command, image)
-                }
-                None => (file.display().to_string(), Some(file.clone())),
-            }
-        } else {
-            (file.display().to_string(), Some(file.clone()))
-        };
+        let (command, image) = startup_file_command(&file);
         let meta = image.as_deref().map(|p| cache.get(p)).unwrap_or_default();
         let stem = file
             .file_stem()

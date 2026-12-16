@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     details_model::{
         self, GeneralInput, HashView, ModRow, VtView, WorkDirView, general_fields, net_rows,
-        vt_error_text, vt_summary,
+        vt_summary,
     },
     details_pane::{ModState, NetState, SubTab},
     etw_host::Demand,
@@ -28,8 +28,7 @@ use rtm_core::{
     modules,
     ports::Connection,
     security::{
-        KnownFolders, PathRisk, RiskReason, VtClient, VtReport, load_api_key, path_risk_in,
-        save_api_key, sha256_file, sha256_hex,
+        KnownFolders, PathRisk, RiskReason, VtReport, path_risk_in, sha256_file, sha256_hex,
     },
 };
 use rtm_core::{update, workdir};
@@ -52,15 +51,24 @@ const CONNECTIONS_EVERY: Duration = Duration::from_millis(1500);
 /// How long a status note stays.
 const NOTE_TTL: Duration = Duration::from_secs(20);
 
+/// Whether a VirusTotal key is stored, as last reported by the worker (the menu reads it
+/// without touching the disk).
+static VT_KEY_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the user saved a VirusTotal API key (the file exists; it is not decrypted).
+pub(crate) fn vt_key_saved() -> bool {
+    VT_KEY_SAVED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_vt_saved(host: &mut VtHost, saved: bool) {
+    host.saved = Some(saved);
+    VT_KEY_SAVED.store(saved, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn vt_key_path() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .filter(|dir| !dir.is_empty())
         .map(|dir| PathBuf::from(dir).join("RustTaskManager").join("vt.key"))
-}
-
-/// Whether the user saved a VirusTotal API key (the file exists; it is not decrypted).
-pub(crate) fn vt_key_saved() -> bool {
-    vt_key_path().is_some_and(|path| path.is_file())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -100,6 +108,16 @@ enum Mods {
     Failed(String),
 }
 
+/// The VirusTotal worker (started on first use) and what the UI knows about the key.
+#[derive(Default)]
+struct VtHost {
+    sender: Option<std::sync::mpsc::Sender<crate::vt_worker::Command>>,
+    /// Raised whenever the key changes; answers of older revisions are dropped.
+    revision: u64,
+    /// Whether a key file exists; unknown until the first probe answers.
+    saved: Option<bool>,
+}
+
 /// What the pane remembers about one process.
 #[derive(Default)]
 struct Entry {
@@ -119,7 +137,18 @@ enum Event {
     },
     Vt {
         key: ProcessKey,
+        revision: u64,
         result: Result<VtReport, String>,
+    },
+    /// The key file was looked for at startup.
+    VtPresent(bool),
+    VtSaved {
+        revision: u64,
+        result: io::Result<()>,
+    },
+    VtRemoved {
+        revision: u64,
+        result: io::Result<()>,
     },
     Modules {
         key: ProcessKey,
@@ -230,7 +259,7 @@ pub(super) struct State {
     modules_busy: bool,
     work_dir_busy: bool,
     net: NetFeed,
-    vt_client: Arc<Mutex<Option<VtClient>>>,
+    vt: VtHost,
     note: Option<(String, Instant)>,
     exporting: bool,
     update: UpdateState,
@@ -238,11 +267,18 @@ pub(super) struct State {
 
 impl State {
     pub fn new(hwnd: HWND, filter_edit: SearchEdit) -> Self {
+        let mailbox = Mailbox {
+            queue: Arc::default(),
+            hwnd: hwnd as isize,
+        };
+        // Looking for the key file touches the profile folder: not on the UI thread.
+        let probe = mailbox.clone();
+        spawn("rtm-vt-probe", move || {
+            let saved = vt_key_path().is_some_and(|path| path.is_file());
+            probe.post(Event::VtPresent(saved));
+        });
         Self {
-            mailbox: Mailbox {
-                queue: Arc::default(),
-                hwnd: hwnd as isize,
-            },
+            mailbox,
             filter_edit,
             filter_rect: Rect::default(),
             risks: HashMap::new(),
@@ -253,7 +289,7 @@ impl State {
             modules_busy: false,
             work_dir_busy: false,
             net: NetFeed::default(),
-            vt_client: Arc::default(),
+            vt: VtHost::default(),
             note: None,
             exporting: false,
             update: UpdateState::default(),
@@ -353,35 +389,6 @@ pub(super) fn handles(command: Command) -> bool {
 
 fn hex_of(digest: &[u8; 32]) -> String {
     sha256_hex(digest)
-}
-
-/// One VirusTotal lookup on the client that keeps the rate limit and the cache.
-fn lookup(
-    client: &Mutex<Option<VtClient>>,
-    digest: &[u8; 32],
-    language: Language,
-) -> Result<VtReport, String> {
-    let mut guard = client.lock().map_err(|_| "internal error".to_owned())?;
-    if guard.is_none() {
-        let key = load_api_key(&vt_key_path().ok_or_else(|| "no APPDATA".to_owned())?).map_err(
-            |error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    language.get(Key::VtNeedsKey).to_owned()
-                } else {
-                    language
-                        .get(Key::VtFailed)
-                        .replace("{error}", &error.to_string())
-                }
-            },
-        )?;
-        *guard = Some(VtClient::new(&key));
-    }
-    let Some(client) = guard.as_mut() else {
-        return Err(language.get(Key::VtNeedsKey).to_owned());
-    };
-    client
-        .lookup(digest)
-        .map_err(|error| vt_error_text(&error, language))
 }
 
 impl App {
@@ -805,12 +812,14 @@ impl App {
         match entry.hash.clone() {
             Hash::Done(digest, _) => {
                 entry.vt_started = true;
-                let client = Arc::clone(&self.p5.vt_client);
-                let mailbox = self.p5.mailbox.clone();
-                if !spawn("rtm-virustotal", move || {
-                    let result = lookup(&client, &digest, language);
-                    mailbox.post(Event::Vt { key, result });
-                }) {
+                let revision = self.p5.vt.revision;
+                let sent = self.p5_vt_send(crate::vt_worker::Command::Lookup {
+                    key,
+                    digest,
+                    language,
+                    revision,
+                });
+                if !sent {
                     self.p5.entry(key).vt = Vt::Failed("could not start a thread".into());
                 }
             }
@@ -1008,7 +1017,7 @@ impl App {
     }
 
     fn p5_check_virustotal(&mut self) {
-        if !vt_key_saved() {
+        if self.p5.vt.saved == Some(false) {
             let text = self.language.get(Key::VtNeedsKey).to_owned();
             self.p5_note_set(text);
             return;
@@ -1047,47 +1056,68 @@ impl App {
 
     /// The VirusTotal dialog (run with no borrow of the application held).
     pub fn vt_dialog_state(&self) -> (Language, Theme, bool) {
-        (self.language, self.theme, vt_key_saved())
+        (self.language, self.theme, self.p5.vt.saved.unwrap_or(false))
     }
 
-    /// What the user chose in the VirusTotal dialog.
+    /// Sends a command to the VirusTotal worker, starting it on first use.
+    fn p5_vt_send(&mut self, command: crate::vt_worker::Command) -> bool {
+        use crate::vt_worker::{self, Reply};
+        if self.p5.vt.sender.is_none() {
+            let mailbox = self.p5.mailbox.clone();
+            self.p5.vt.sender = vt_worker::spawn(vt_key_path(), move |reply| {
+                mailbox.post(match reply {
+                    Reply::Lookup {
+                        key,
+                        revision,
+                        result,
+                    } => Event::Vt {
+                        key,
+                        revision,
+                        result,
+                    },
+                    Reply::Saved { revision, result } => Event::VtSaved { revision, result },
+                    Reply::Removed { revision, result } => Event::VtRemoved { revision, result },
+                });
+            });
+        }
+        self.p5
+            .vt
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send(command).is_ok())
+    }
+
+    /// What the user chose in the VirusTotal dialog. The key is saved or removed by the
+    /// worker; the answer arrives as an event.
     pub fn on_vt_action(&mut self, action: VtAction) {
-        match action {
-            VtAction::None => {}
-            VtAction::Save(key) => {
-                let result = vt_key_path()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is missing"))
-                    .and_then(|path| save_api_key(&key, &path));
-                match result {
-                    Ok(()) => self.p5_forget_vt(),
-                    Err(error) => {
-                        let text = self
-                            .language
-                            .get(Key::VtSaveFailed)
-                            .replace("{error}", &error.to_string());
-                        self.p5_note_set(text);
-                    }
-                }
-            }
-            VtAction::Remove => {
-                if let Some(path) = vt_key_path() {
-                    let _ = std::fs::remove_file(path);
-                }
-                self.p5_forget_vt();
-            }
+        use crate::vt_worker::Command;
+        let revision = match action {
+            VtAction::None => return,
+            VtAction::Save(_) | VtAction::Remove => self.p5_forget_vt(),
+        };
+        let command = match action {
+            VtAction::Save(key) => Command::Save { key, revision },
+            _ => Command::Remove { revision },
+        };
+        if !self.p5_vt_send(command) {
+            let text = self
+                .language
+                .get(Key::VtSaveFailed)
+                .replace("{error}", "no worker thread");
+            self.p5_note_set(text);
         }
     }
 
-    /// A new or removed key invalidates the client and the answers that came with it.
-    fn p5_forget_vt(&mut self) {
-        if let Ok(mut client) = self.p5.vt_client.lock() {
-            *client = None;
-        }
+    /// A new or removed key invalidates the lookups in flight and the answers that came
+    /// with the old one. Returns the new key revision.
+    fn p5_forget_vt(&mut self) -> u64 {
+        self.p5.vt.revision += 1;
         for (_, entry) in &mut self.p5.entries {
             entry.vt = Vt::None;
             entry.vt_started = false;
         }
         self.request_paint();
+        self.p5.vt.revision
     }
 
     /// Writes the snapshot to the file the user chose.
@@ -1156,7 +1186,14 @@ impl App {
                 self.p5_pump_vt(key);
                 self.p5_refresh();
             }
-            Event::Vt { key, result } => {
+            Event::Vt {
+                key,
+                revision,
+                result,
+            } => {
+                if !crate::vt_worker::is_current(revision, self.p5.vt.revision) {
+                    return;
+                }
                 self.p5.entry(key).vt = match result {
                     Ok(report) => Vt::Done(report),
                     Err(error) => Vt::Failed(error),
@@ -1187,6 +1224,41 @@ impl App {
                     self.p5_push_network();
                 } else {
                     self.p5.net.busy = false;
+                }
+            }
+            Event::VtPresent(saved) => {
+                if self.p5.vt.saved.is_none() {
+                    set_vt_saved(&mut self.p5.vt, saved);
+                }
+            }
+            Event::VtSaved { revision, result } => {
+                if !crate::vt_worker::is_current(revision, self.p5.vt.revision) {
+                    return;
+                }
+                match result {
+                    Ok(()) => set_vt_saved(&mut self.p5.vt, true),
+                    Err(error) => {
+                        let text = self
+                            .language
+                            .get(Key::VtSaveFailed)
+                            .replace("{error}", &error.to_string());
+                        self.p5_note_set(text);
+                    }
+                }
+            }
+            Event::VtRemoved { revision, result } => {
+                if !crate::vt_worker::is_current(revision, self.p5.vt.revision) {
+                    return;
+                }
+                match result {
+                    Ok(()) => set_vt_saved(&mut self.p5.vt, false),
+                    Err(error) => {
+                        let text = self
+                            .language
+                            .get(Key::VtRemoveFailed)
+                            .replace("{error}", &error.to_string());
+                        self.p5_note_set(text);
+                    }
                 }
             }
             Event::Update { manual, result } => self.p5_update_result(manual, result),
@@ -1223,7 +1295,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtm_core::security::{VtError, VtStats, virustotal::Transport};
+    use crate::details_model::vt_error_text;
+    use rtm_core::security::{VtClient, VtError, VtStats, virustotal::Transport};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Canned {

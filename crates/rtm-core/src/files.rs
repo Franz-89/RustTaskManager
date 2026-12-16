@@ -97,6 +97,9 @@ fn kind(application_type: i32) -> FileUserKind {
     }
 }
 
+/// How many times the sizing and filling calls are repeated while the set of users grows.
+const RETRIES: usize = 8;
+
 /// Lists the processes that use any of `paths`.
 ///
 /// Every path must name a file. A directory yields an error of kind
@@ -134,8 +137,9 @@ pub fn file_users(paths: &[&Path]) -> io::Result<Vec<FileUser>> {
 
     let mut list: Vec<RM_PROCESS_INFO> = Vec::new();
     let mut count = 0_u32;
+    let mut complete = false;
     // The set of users can grow between the sizing call and the filling call.
-    for _ in 0..8 {
+    for _ in 0..RETRIES {
         let mut needed = 0_u32;
         let mut reasons = 0_u32;
         count = list.len() as u32;
@@ -148,7 +152,10 @@ pub fn file_users(paths: &[&Path]) -> io::Result<Vec<FileUser>> {
         // RM_PROCESS_INFO entries.
         let status = unsafe { RmGetList(session.0, &mut needed, &mut count, buffer, &mut reasons) };
         match status {
-            ERROR_SUCCESS => break,
+            ERROR_SUCCESS => {
+                complete = true;
+                break;
+            }
             ERROR_MORE_DATA => {
                 list.clear();
                 list.resize(needed as usize + 1, RM_PROCESS_INFO::default());
@@ -156,6 +163,14 @@ pub fn file_users(paths: &[&Path]) -> io::Result<Vec<FileUser>> {
             }
             error => return Err(io::Error::from_raw_os_error(error as i32)),
         }
+    }
+    // Only a call that ended in success has a list worth reading; running out of retries
+    // while the set kept growing is an error, not an empty answer.
+    if !complete {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the list of file users kept changing; try again",
+        ));
     }
     let mut users: Vec<FileUser> = Vec::new();
     for info in list.iter().take(count as usize) {

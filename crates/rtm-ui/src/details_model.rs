@@ -97,7 +97,7 @@ pub(crate) fn vt_summary(report: &VtReport, language: Language) -> (String, bool
     match report {
         VtReport::Unknown => (language.get(Key::VtUnknown).to_owned(), false),
         VtReport::Known { stats, .. } => {
-            let flagged = stats.malicious + stats.suspicious;
+            let flagged = stats.flagged();
             if flagged == 0 {
                 (
                     language

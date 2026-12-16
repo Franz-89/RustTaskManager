@@ -2,7 +2,7 @@
 
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
     System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
         KEY_SET_VALUE, KEY_WOW64_32KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
@@ -148,6 +148,12 @@ impl Key {
 
     /// Reads a value, or `None` when it does not exist or cannot be read.
     pub(super) fn value(&self, name: &str) -> Option<RawValue> {
+        self.value_status(name).ok().flatten()
+    }
+
+    /// Reads a value: `Ok(None)` when it does not exist, `Err` (the Win32 error) when it
+    /// cannot be read.
+    pub(super) fn value_status(&self, name: &str) -> Result<Option<RawValue>, u32> {
         let wname = wide(name);
         let mut size = 256u32;
         loop {
@@ -169,11 +175,14 @@ impl Key {
                 size = len.max(size.saturating_mul(2));
                 continue;
             }
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
             if rc != ERROR_SUCCESS {
-                return None;
+                return Err(rc);
             }
             data.truncate(len as usize);
-            return Some(RawValue { kind, data });
+            return Ok(Some(RawValue { kind, data }));
         }
     }
 
@@ -274,7 +283,6 @@ impl Key {
     }
 
     /// Deletes a value. The error is the Win32 error code.
-    #[cfg(test)]
     pub(super) fn delete_value(&self, name: &str) -> Result<(), u32> {
         let wname = wide(name);
         // SAFETY: `wname` is NUL-terminated.

@@ -10,10 +10,14 @@ use super::App;
 use crate::{
     actions_ui::Ui,
     strings::{Key, Language},
-    who::{self, WhoQuery, WhoState},
+    who::{self, WhoState},
     window::{self, SearchEdit},
 };
-use rtm_core::{actions, handles::HandleProgress, model::ProcessKey};
+use rtm_core::{
+    actions,
+    handles::{HandleProgress, HandleTarget},
+    model::ProcessKey,
+};
 use std::{
     io,
     path::PathBuf,
@@ -61,23 +65,29 @@ pub(crate) enum FieldInput {
     Text(String),
 }
 
-/// Reads the field: quotes around a pasted path are dropped, and a text that names an
-/// existing file or folder is a path.
-pub(crate) fn classify_field(raw: &str, exists: impl Fn(&std::path::Path) -> bool) -> FieldInput {
+/// The text of the field without surrounding blanks and quotes; `None` when it is empty.
+pub(crate) fn field_text(raw: &str) -> Option<String> {
     let text = raw.trim();
     let unquoted = text
         .strip_prefix('"')
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(text)
         .trim();
-    if unquoted.is_empty() {
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+/// Reads the field: quotes around a pasted path are dropped, and a text that names an
+/// existing file or folder is a path. `exists` may block (a network path), so this runs on
+/// a worker thread, never on the UI thread.
+pub(crate) fn classify_field(raw: &str, exists: impl Fn(&std::path::Path) -> bool) -> FieldInput {
+    let Some(unquoted) = field_text(raw) else {
         return FieldInput::Empty;
-    }
-    let path = PathBuf::from(unquoted);
+    };
+    let path = PathBuf::from(&unquoted);
     if path.is_absolute() && exists(&path) {
         FieldInput::Path(path)
     } else {
-        FieldInput::Text(unquoted.to_owned())
+        FieldInput::Text(unquoted)
     }
 }
 
@@ -90,24 +100,23 @@ impl App {
 
     /// *Find handles*, or Enter in the field.
     pub(super) fn find_handles_field(&mut self) {
-        let input = classify_field(&self.handles.edit.text(), |path| path.exists());
-        match input {
-            FieldInput::Empty => {
-                self.stop_handle_search();
-                self.who_id += 1;
-                self.diagnosis.set_who(Some(WhoState::Message {
-                    target: String::new(),
-                    message: Key::HandlesFieldCue,
-                }));
-                self.request_paint();
-                self.sync_uia(false);
-            }
-            FieldInput::Path(path) => self.start_who(WhoQuery::Files(vec![path])),
-            FieldInput::Text(text) => self.start_handle_search(text),
-        }
+        let raw = self.handles.edit.text();
+        let Some(text) = field_text(&raw) else {
+            self.stop_handle_search();
+            self.who_id += 1;
+            self.diagnosis.set_who(Some(WhoState::Message {
+                target: String::new(),
+                message: Key::HandlesFieldCue,
+            }));
+            self.request_paint();
+            self.sync_uia(false);
+            return;
+        };
+        self.start_field_search(raw, &text);
     }
 
-    fn start_handle_search(&mut self, text: String) {
+    /// Starts the worker that classifies the field text and runs the matching query.
+    fn start_field_search(&mut self, raw: String, text: &str) {
         self.stop_handle_search();
         self.who_id += 1;
         self.who_target = format!("\"{text}\"");
@@ -118,8 +127,8 @@ impl App {
             scanned: 0,
             total: 0,
         }));
-        who::spawn_handles(
-            text,
+        who::spawn_field(
+            raw,
             self.who_id,
             self.hwnd as isize,
             Arc::clone(&self.who_slot),
@@ -156,13 +165,14 @@ impl App {
     }
 
     /// Starts closing a handle the user confirmed.
-    pub fn start_close_handle(&mut self, key: ProcessKey, handle: u64) {
+    pub fn start_close_handle(&mut self, key: ProcessKey, target: HandleTarget) {
+        let handle = target.handle;
         let slot = Arc::clone(&self.handles.closed);
         let hwnd = self.hwnd as isize;
         let spawned = thread::Builder::new()
             .name("rtm-close-handle".into())
             .spawn(move || {
-                let result = rtm_core::handles::close_remote_handle(key, handle);
+                let result = rtm_core::handles::close_remote_handle(key, target);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some((key, handle, result));
                 }
@@ -224,6 +234,14 @@ pub(crate) fn report_close_failure(hwnd: HWND, language: Language, error: &io::E
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn the_field_text_drops_quotes_and_blanks() {
+        assert_eq!(field_text("  \"a b\"  ").as_deref(), Some("a b"));
+        assert_eq!(field_text("x").as_deref(), Some("x"));
+        assert_eq!(field_text(" \"\" "), None);
+        assert_eq!(field_text(""), None);
+    }
 
     #[test]
     fn the_field_distinguishes_paths_from_text() {

@@ -102,9 +102,7 @@ pub fn save_api_key(key: &str, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, cipher)?;
-    fs::rename(&temp, path)
+    crate::atomic_file::write_atomic(path, &cipher)
 }
 
 /// Reads and decrypts the key saved by [`save_api_key`].

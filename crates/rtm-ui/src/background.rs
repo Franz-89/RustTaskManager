@@ -19,7 +19,10 @@ use std::{
     collections::HashMap,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        mpsc::{self, Receiver, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -69,6 +72,8 @@ pub(crate) enum Event {
     ServiceDone {
         name: Arc<str>,
         result: Result<(), ServiceError>,
+        /// Dependents a restart stopped and could not start again.
+        not_restarted: Vec<String>,
     },
     Description {
         name: Arc<str>,
@@ -132,17 +137,33 @@ pub(crate) fn list_services(mailbox: &Mailbox, snapshot: Option<Arc<Snapshot>>) 
     });
 }
 
-pub(crate) fn run_service_action(mailbox: &Mailbox, name: Arc<str>, action: ServiceAction) {
+/// Runs `action` on `name`. `confirmed` holds the names of the dependent services the user
+/// agreed to stop; a stop or restart whose live dependents differ is refused.
+pub(crate) fn run_service_action(
+    mailbox: &Mailbox,
+    name: Arc<str>,
+    action: ServiceAction,
+    confirmed: Vec<String>,
+) {
     let mailbox = mailbox.clone();
     spawn("rtm-service-action", move || {
+        let mut not_restarted = Vec::new();
         let result = match action {
             ServiceAction::Start => services::start(&name),
             ServiceAction::Stop => services::stop(&name),
-            ServiceAction::StopWithDependents => services::stop_with_dependents(&name),
-            ServiceAction::Restart => services::restart(&name, RESTART_STEP),
+            ServiceAction::StopWithDependents => services::stop_with_dependents(&name, &confirmed),
+            ServiceAction::Restart => {
+                services::restart(&name, RESTART_STEP, &confirmed).map(|report| {
+                    not_restarted = report.not_restarted;
+                })
+            }
             ServiceAction::SetStart(start) => services::set_start_type(&name, start),
         };
-        mailbox.post(Event::ServiceDone { name, result });
+        mailbox.post(Event::ServiceDone {
+            name,
+            result,
+            not_restarted,
+        });
     });
 }
 
@@ -188,18 +209,61 @@ pub(crate) fn rules_path() -> Option<PathBuf> {
         .map(|dir| PathBuf::from(dir).join("RustTaskManager").join("rules.ini"))
 }
 
-pub(crate) fn save_rules(mailbox: &Mailbox, set: RuleSet) {
-    let mailbox = mailbox.clone();
-    spawn("rtm-rules-save", move || {
+/// One request to write the rules file.
+struct SaveJob {
+    set: RuleSet,
+    mailbox: Mailbox,
+}
+
+/// The newest of `first` and everything already queued behind it: older revisions are
+/// superseded and never written.
+fn latest_of<T>(first: T, queue: &Receiver<T>) -> T {
+    let mut latest = first;
+    while let Ok(newer) = queue.try_recv() {
+        latest = newer;
+    }
+    latest
+}
+
+fn save_worker(queue: Receiver<SaveJob>) {
+    while let Ok(first) = queue.recv() {
+        let job = latest_of(first, &queue);
         let result = match rules_path() {
-            Some(path) => set.save(&path),
+            Some(path) => job.set.save(&path),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "the settings folder is unknown",
             )),
         };
-        mailbox.post(Event::RulesSaved(result));
+        job.mailbox.post(Event::RulesSaved(result));
+    }
+}
+
+/// Queues a write of the rules. One worker writes them in the order they were queued and
+/// skips revisions that a newer one already replaced, so the file always ends with the
+/// latest edit and two writes never run at once.
+pub(crate) fn save_rules(mailbox: &Mailbox, set: RuleSet) {
+    static SAVER: OnceLock<Option<Sender<SaveJob>>> = OnceLock::new();
+    let saver = SAVER.get_or_init(|| {
+        let (sender, queue) = mpsc::channel();
+        thread::Builder::new()
+            .name("rtm-rules-save".into())
+            .spawn(move || save_worker(queue))
+            .ok()
+            .map(|_| sender)
     });
+    let job = SaveJob {
+        set,
+        mailbox: mailbox.clone(),
+    };
+    let sent = saver
+        .as_ref()
+        .is_some_and(|sender| sender.send(job).is_ok());
+    if !sent {
+        mailbox.post(Event::RulesSaved(Err(io::Error::other(
+            "the rules could not be saved",
+        ))));
+    }
 }
 
 /// Applies the planned rule actions; only the failures come back.
@@ -283,4 +347,24 @@ pub(crate) fn rule_from_process(
     rule.affinity = (current != system && current != 0).then_some(current as u64);
     rule.efficiency_mode = Some(actions::efficiency_mode(key)?);
     Ok(rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_newest_queued_save_is_written() {
+        let (sender, queue) = mpsc::channel();
+        for revision in 1..=4 {
+            sender.send(revision).unwrap();
+        }
+        let first = queue.recv().unwrap();
+        assert_eq!(latest_of(first, &queue), 4);
+        assert!(queue.try_recv().is_err());
+        // A lone job is returned as it is.
+        sender.send(9).unwrap();
+        let first = queue.recv().unwrap();
+        assert_eq!(latest_of(first, &queue), 9);
+    }
 }

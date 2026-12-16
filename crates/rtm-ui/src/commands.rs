@@ -154,7 +154,7 @@ pub enum Command {
     /// the "who uses" query when the text is a file).
     FindHandles,
     /// Close this handle of this process, after a confirmation.
-    CloseHandle(ProcessKey, u64),
+    CloseHandle(ProcessKey, rtm_core::handles::HandleTarget),
     /// Enable or disable the selected startup entry.
     StartupToggle,
     /// Jump from a startup entry that is a service to the Services tab.

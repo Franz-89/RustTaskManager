@@ -69,6 +69,9 @@ pub(crate) enum WhoRaw {
     Files(io::Result<Vec<FileUser>>),
     Ports(io::Result<Vec<Connection>>),
     Handles(HandleSearch),
+    /// The worker found out what the search field meant (a file or folder, or
+    /// text); the answer belongs under this target.
+    Retargeted(String, Box<WhoRaw>),
 }
 
 /// One process in the results.
@@ -81,7 +84,7 @@ pub(crate) struct WhoRow {
     /// What it holds: the kind of program, or the socket.
     pub detail: String,
     /// The handle value, for the rows of a handle search (they can be closed).
-    pub handle: Option<u64>,
+    pub handle: Option<rtm_core::handles::HandleTarget>,
 }
 
 /// What the view shows for a query.
@@ -166,7 +169,7 @@ pub(crate) fn spawn(query: WhoQuery, id: u64, hwnd: isize, slot: Slot) {
     }
 }
 
-fn run(query: &WhoQuery) -> WhoRaw {
+pub(crate) fn run(query: &WhoQuery) -> WhoRaw {
     match query {
         WhoQuery::Files(paths) => {
             let refs: Vec<&std::path::Path> = paths.iter().map(PathBuf::as_path).collect();
@@ -176,42 +179,59 @@ fn run(query: &WhoQuery) -> WhoRaw {
     }
 }
 
-/// Runs a handle search for `text` on its own thread. While it runs, a second thread asks
-/// the window (through the same message as a finished query, with an empty slot) to redraw
-/// the progress read from `progress`; `cancel` stops the search at the next handle.
-pub(crate) fn spawn_handles(
-    text: String,
+/// Runs a handle search for `text` on the calling thread. While it runs, a second thread
+/// asks the window (through the same message as a finished query, with an empty slot) to
+/// redraw the progress read from `progress`; `cancel` stops the search at the next handle.
+pub(crate) fn handle_search_blocking(
+    text: &str,
+    hwnd: isize,
+    progress: &HandleProgress,
+    cancel: &AtomicBool,
+) -> WhoRaw {
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker_done = Arc::clone(&done);
+    let ticker = thread::Builder::new()
+        .name("rtm-handles-progress".into())
+        .spawn(move || {
+            while !ticker_done.load(Ordering::Acquire) {
+                thread::sleep(PROGRESS_INTERVAL);
+                window::post_who_result(hwnd);
+            }
+        });
+    let search = handles::find_handles_with_progress(text, HANDLE_SEARCH_TIMEOUT, cancel, progress);
+    done.store(true, Ordering::Release);
+    drop(ticker);
+    WhoRaw::Handles(search)
+}
+
+/// Runs what the search field holds on its own thread. The worker decides whether the text
+/// is an existing file or folder (probing the file system can block on an unavailable share,
+/// so the UI thread never does it) and then runs the matching query.
+pub(crate) fn spawn_field(
+    raw_text: String,
     id: u64,
     hwnd: isize,
     slot: Slot,
     progress: Arc<HandleProgress>,
     cancel: Arc<AtomicBool>,
 ) {
-    let done = Arc::new(AtomicBool::new(false));
-    let ticker_done = Arc::clone(&done);
     let spawned = thread::Builder::new()
         .name("rtm-handles".into())
         .spawn(move || {
-            let ticker = thread::Builder::new()
-                .name("rtm-handles-progress".into())
-                .spawn(move || {
-                    while !ticker_done.load(Ordering::Acquire) {
-                        thread::sleep(PROGRESS_INTERVAL);
-                        window::post_who_result(hwnd);
-                    }
-                });
-            let search = handles::find_handles_with_progress(
-                &text,
-                HANDLE_SEARCH_TIMEOUT,
-                &cancel,
-                &progress,
-            );
-            done.store(true, Ordering::Release);
+            let answer = match crate::app::classify_field(&raw_text, |path| path.exists()) {
+                crate::app::FieldInput::Path(path) => {
+                    let query = WhoQuery::Files(vec![path]);
+                    WhoRaw::Retargeted(query.target(), Box::new(run(&query)))
+                }
+                crate::app::FieldInput::Text(text) => {
+                    handle_search_blocking(&text, hwnd, &progress, &cancel)
+                }
+                crate::app::FieldInput::Empty => return,
+            };
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some((id, WhoRaw::Handles(search)));
+                *guard = Some((id, answer));
             }
             window::post_who_result(hwnd);
-            drop(ticker);
         });
     if spawned.is_err() {
         eprintln!("could not start the handle search thread");
@@ -271,7 +291,7 @@ pub(crate) fn rows_for_handles(
                 pid: found.pid,
                 name,
                 detail: format!("{} · {}", found.type_name, found.name),
-                handle: Some(found.handle),
+                handle: Some(found.target()),
             }
         })
         .collect();
@@ -279,7 +299,7 @@ pub(crate) fn rows_for_handles(
         a.pid
             .cmp(&b.pid)
             .then_with(|| a.detail.cmp(&b.detail))
-            .then_with(|| a.handle.cmp(&b.handle))
+            .then_with(|| a.handle.map(|t| t.handle).cmp(&b.handle.map(|t| t.handle)))
     });
     let mut notes = Vec::new();
     if search.inaccessible_processes > 0 {
@@ -314,6 +334,9 @@ pub(crate) fn state_for(
     numbers: &NumberFormat,
 ) -> WhoState {
     match raw {
+        WhoRaw::Retargeted(own_target, inner) => {
+            state_for(own_target, *inner, snapshot, language, numbers)
+        }
         WhoRaw::Handles(search) => handles_state(
             target,
             &search,
@@ -565,6 +588,9 @@ mod tests {
             handle,
             type_name: "File".into(),
             name: name.into(),
+            object: 0x1000 + handle,
+            access: 0x12,
+            type_index: 37,
         }
     }
 
@@ -583,7 +609,10 @@ mod tests {
         };
         let (rows, note) = rows_for_handles(&search, None, Language::English, &numbers, false);
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].pid, rows[0].handle), (30, Some(0x10)));
+        assert_eq!(
+            (rows[0].pid, rows[0].handle.map(|t| t.handle)),
+            (30, Some(0x10))
+        );
         assert_eq!(rows[0].detail, r"File · C:\data\a.txt");
         assert_eq!(rows[0].name, "Process 30 (not running)");
         assert_eq!(rows[0].key, None);

@@ -232,8 +232,8 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 - [x] Build ARM64 (compilazione incrociata sulla CI, verde; non provata su un dispositivo ARM64)
 - [ ] Firma del codice (scegliere il certificato) per evitare gli avvisi di SmartScreen
 - [x] Pacchetto portabile `.zip` (`cargo xtask package`, flusso di rilascio sui tag `v*`) e modelli di manifest per winget; l'invio a winget richiede un repository pubblico
-- [ ] Controllo degli aggiornamenti, solo se l'utente lo attiva
-- [ ] README con funzioni, requisiti e informativa sulla privacy
+- [x] Controllo degli aggiornamenti, solo se l'utente lo attiva (una volta al giorno sull'API delle release di GitHub; con il repository privato risponde 404, verificato dal vivo)
+- [x] README con funzioni, requisiti e informativa sulla privacy
 
 ## Rischi da tenere d'occhio
 

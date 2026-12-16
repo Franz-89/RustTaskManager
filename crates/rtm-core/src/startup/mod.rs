@@ -182,6 +182,8 @@ pub enum StartupError {
     NotFound,
     /// This kind of entry cannot be toggled here; the text says where to do it.
     Unsupported(&'static str),
+    /// The entry was replaced or edited after the list was read; refresh and choose again.
+    Changed,
     /// Another failure.
     Os {
         /// Win32 error or `HRESULT` code.
@@ -210,6 +212,9 @@ impl fmt::Display for StartupError {
             Self::AccessDenied => f.write_str("access denied (administrator rights needed)"),
             Self::NotFound => f.write_str("entry not found"),
             Self::Unsupported(why) => f.write_str(why),
+            Self::Changed => f.write_str(
+                "the entry changed since the list was read; refresh the list and try again",
+            ),
             Self::Os { code, context } => write!(f, "{context} failed (0x{code:08x})"),
         }
     }
@@ -300,6 +305,25 @@ impl Part {
 /// ([`StartupError::AccessDenied`]); services are not handled here
 /// ([`StartupError::Unsupported`]).
 pub fn set_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), StartupError> {
+    // The toggle writes by name, so first make sure the name still stands for what the
+    // user saw: an installer may have replaced the value, shortcut or task meanwhile. A
+    // small window remains between this check and the write.
+    match &entry.source {
+        StartupSource::RunKey {
+            once: false,
+            hive,
+            wow64,
+            value_name,
+        } => revalidate(
+            &entry.command,
+            run::current_run_command(*hive, *wow64, value_name)?.as_deref(),
+        )?,
+        StartupSource::StartupFolder { file, .. } => {
+            let _com = com::ComGuard::new();
+            revalidate(&entry.command, run::current_folder_command(file).as_deref())?;
+        }
+        _ => {}
+    }
     match &entry.source {
         StartupSource::RunKey { once: true, .. } => Err(StartupError::Unsupported(
             "RunOnce entries cannot be disabled; they run once and are removed by Windows",
@@ -339,10 +363,22 @@ pub fn set_enabled(entry: &StartupEntry, enabled: bool) -> Result<(), StartupErr
             package_family_name,
             task_id,
         } => packaged::set_enabled(package_family_name, task_id, enabled),
-        StartupSource::ScheduledTask { path, .. } => tasks::set_enabled(path, enabled),
+        StartupSource::ScheduledTask { path, .. } => {
+            tasks::set_enabled(path, enabled, &entry.command)
+        }
         StartupSource::Service { .. } => Err(StartupError::Unsupported(
             "services are managed in the Services tab",
         )),
+    }
+}
+
+/// Compares the command the user saw with the one stored now; a missing or different one
+/// means the entry was replaced.
+fn revalidate(expected: &str, current: Option<&str>) -> Result<(), StartupError> {
+    if current == Some(expected) {
+        Ok(())
+    } else {
+        Err(StartupError::Changed)
     }
 }
 
@@ -361,6 +397,20 @@ mod tests {
             once: false,
             value_name: Arc::from(name),
         }
+    }
+
+    #[test]
+    fn a_replaced_or_missing_command_fails_revalidation() {
+        assert_eq!(revalidate(r"C:.exe -x", Some(r"C:.exe -x")), Ok(()));
+        assert_eq!(
+            revalidate(r"C:.exe -x", Some(r"C:.exe")),
+            Err(StartupError::Changed)
+        );
+        assert_eq!(
+            revalidate(r"C:.exe", Some(r"c:.exe")),
+            Err(StartupError::Changed)
+        );
+        assert_eq!(revalidate(r"C:.exe", None), Err(StartupError::Changed));
     }
 
     #[test]

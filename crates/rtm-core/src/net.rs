@@ -8,10 +8,11 @@ use std::{
 };
 
 use windows_sys::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 struct Internet(*mut std::ffi::c_void);
@@ -70,6 +71,34 @@ pub fn http_get(
     headers: &[(&str, &str)],
     max_body: usize,
 ) -> io::Result<(u16, Vec<u8>)> {
+    get(host, path, user_agent, headers, max_body, true)
+}
+
+/// [`http_get`] for requests that carry credentials: redirects are never followed (WinHTTP
+/// would resend custom headers to the new host) and a 3xx answer is an error.
+pub fn http_get_no_redirect(
+    host: &str,
+    path: &str,
+    user_agent: &str,
+    headers: &[(&str, &str)],
+    max_body: usize,
+) -> io::Result<(u16, Vec<u8>)> {
+    get(host, path, user_agent, headers, max_body, false)
+}
+
+/// Whether a status is a redirect (the 3xx class).
+fn is_redirect(status: u16) -> bool {
+    (300..400).contains(&status)
+}
+
+fn get(
+    host: &str,
+    path: &str,
+    user_agent: &str,
+    headers: &[(&str, &str)],
+    max_body: usize,
+    follow_redirects: bool,
+) -> io::Result<(u16, Vec<u8>)> {
     let headers = wide(&header_block(headers)?);
     if user_agent.contains(['\r', '\n']) {
         return Err(io::Error::new(
@@ -105,6 +134,18 @@ pub fn http_get(
             WINHTTP_FLAG_SECURE,
         )
     })?;
+    if !follow_redirects {
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        // SAFETY: the request handle is live and the buffer is a u32 of the stated size.
+        ok(unsafe {
+            WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&policy as *const u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        })?;
+    }
     // SAFETY: the headers are a wide string of the stated length (-1 = NUL-terminated).
     ok(unsafe { WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) })?;
     // SAFETY: the request was sent.
@@ -124,6 +165,9 @@ pub fn http_get(
         )
     })?;
 
+    if !follow_redirects && is_redirect(status as u16) {
+        return Err(io::Error::other("the server answered with a redirect"));
+    }
     let mut body = Vec::new();
     loop {
         let mut available = 0_u32;
@@ -161,6 +205,12 @@ pub fn http_get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_3xx_class_is_a_redirect() {
+        assert!(is_redirect(301) && is_redirect(302) && is_redirect(307) && is_redirect(399));
+        assert!(!is_redirect(200) && !is_redirect(299) && !is_redirect(400) && !is_redirect(0));
+    }
 
     #[test]
     fn header_block_joins_lines_and_rejects_injection() {

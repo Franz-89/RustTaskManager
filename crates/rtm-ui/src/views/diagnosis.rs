@@ -482,7 +482,9 @@ impl DiagnosisView {
     /// Takes a closed handle out of the results.
     pub(crate) fn remove_handle_row(&mut self, key: ProcessKey, handle: u64) {
         if let Some(WhoState::Rows { rows, .. }) = &mut self.who {
-            rows.retain(|row| !(row.key == Some(key) && row.handle == Some(handle)));
+            rows.retain(|row| {
+                !(row.key == Some(key) && row.handle.map(|target| target.handle) == Some(handle))
+            });
         }
         self.clamp_scrolls();
     }
@@ -2465,7 +2467,10 @@ mod tests {
                     pid: 6,
                     name: "six.exe".into(),
                     detail: "y".into(),
-                    handle: Some(0x44),
+                    handle: Some(rtm_core::handles::HandleTarget {
+                        handle: 0x44,
+                        ..Default::default()
+                    }),
                 },
             ],
             empty: Key::WhoNoUsers,
@@ -2539,7 +2544,10 @@ mod tests {
                 pid: 5,
                 name: "five.exe".into(),
                 detail: "File · x".into(),
-                handle: Some(0x44),
+                handle: Some(rtm_core::handles::HandleTarget {
+                    handle: 0x44,
+                    ..Default::default()
+                }),
             }],
             empty: Key::HandlesNone,
             note: Some("3 processes could not be inspected".into()),
@@ -2547,7 +2555,13 @@ mod tests {
         assert!(!view.is_scanning());
         assert_eq!(
             view.result_command(0, ButtonKind::End),
-            Some(Command::CloseHandle(key, 0x44))
+            Some(Command::CloseHandle(
+                key,
+                rtm_core::handles::HandleTarget {
+                    handle: 0x44,
+                    ..Default::default()
+                }
+            ))
         );
         assert_eq!(
             view.result_command(0, ButtonKind::Show),

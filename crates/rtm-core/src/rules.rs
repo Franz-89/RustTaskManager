@@ -21,13 +21,9 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
     fs, io,
-    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 /// How long a process whose image path is unknown is held back when a path-specific
@@ -89,6 +85,11 @@ pub struct RuleAction {
     pub efficiency_mode: Option<bool>,
 }
 
+/// Exact-path rules compare paths ignoring case, as on a default NTFS volume. Known
+/// limitation: in a directory marked case-sensitive (WSL), `Build\worker.exe` and
+/// `build\worker.exe` are different files but count as the same rule target here. Such
+/// directories are rare on Windows and file identity would need an open handle per
+/// process, so this is accepted; the original spelling is kept in the rule.
 fn path_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").to_lowercase()
 }
@@ -118,34 +119,9 @@ impl RuleSet {
         }
     }
 
-    /// Writes the file atomically: a temporary file in the same folder replaces it.
+    /// Writes the file atomically and durably (see [`crate::atomic_file::write_atomic`]).
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(directory) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(directory)?;
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, self.serialize())?;
-        let wide = |p: &Path| {
-            p.as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<u16>>()
-        };
-        let (from, to) = (wide(&temp), wide(path));
-        // SAFETY: Both paths are NUL-terminated UTF-16 strings.
-        let ok = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        Ok(())
+        crate::atomic_file::write_atomic(path, self.serialize().as_bytes())
     }
 
     /// Parses the INI text. See the module notes for the accepted syntax.
