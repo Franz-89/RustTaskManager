@@ -32,6 +32,8 @@ pub struct Settings {
     pub record_in_background: bool,
     /// Services tab: hide the services of Windows.
     pub services_non_microsoft: bool,
+    /// Process CPU as 100% = one logical core instead of the share of the whole machine.
+    pub cpu_per_core: bool,
     /// Height of the process details pane in DIPs; 0 is the default height.
     pub details_height: u16,
     /// Opt-in: look for a newer release on GitHub at most once a day.
@@ -55,6 +57,7 @@ impl Default for Settings {
             minimize_to_tray: false,
             record_in_background: false,
             services_non_microsoft: false,
+            cpu_per_core: false,
             details_height: 0,
             check_updates: false,
             last_update_check: 0,
@@ -127,6 +130,7 @@ impl Settings {
                     }
                 }
                 ("view", "descending") => set_bool(&mut settings.sort.descending, value),
+                ("view", "cpu_per_core") => set_bool(&mut settings.cpu_per_core, value),
                 ("view", "details_height") => {
                     if let Ok(height) = value.parse::<u16>() {
                         settings.details_height = height.min(2000);
@@ -214,11 +218,12 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
             self.refresh.millis(),
+            u8::from(self.cpu_per_core),
             self.details_height,
             u8::from(self.skip_end_task_confirmation),
             u8::from(self.always_on_top),
@@ -317,6 +322,7 @@ mod tests {
             minimize_to_tray: true,
             record_in_background: true,
             services_non_microsoft: true,
+            cpu_per_core: true,
             details_height: 312,
             check_updates: true,
             last_update_check: 1_800_000_000,

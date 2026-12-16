@@ -1087,6 +1087,7 @@ impl PerformanceView {
         let paged = fmt.memory(mem.paged_pool);
         let nonpaged = fmt.memory(mem.nonpaged_pool);
         let compressed = format_opt_memory(mem.compressed, context);
+        let pagefile = format_memory_pair(mem.pagefile_used, mem.pagefile_total, context);
         let row1 = Rect::new(
             detail.left,
             row0.bottom + 8.0,
@@ -1098,6 +1099,7 @@ impl PerformanceView {
             context,
             row1,
             &[
+                (lang.get(Key::PagingFile), &pagefile),
                 (lang.get(Key::Modified), &modified),
                 (lang.get(Key::PagedPool), &paged),
                 (lang.get(Key::NonPagedPool), &nonpaged),
@@ -2284,6 +2286,9 @@ mod tests {
                     standby: Some(4 * 1024 * 1024 * 1024),
                     modified: Some(256 * 1024 * 1024),
                     hard_faults_per_sec: None,
+                    pagefile_used: 2 * 1024 * 1024 * 1024,
+                    pagefile_peak: 3 * 1024 * 1024 * 1024,
+                    pagefile_total: 4 * 1024 * 1024 * 1024,
                 },
                 disks: disks.into_boxed_slice(),
                 network: vec![NetworkStats {

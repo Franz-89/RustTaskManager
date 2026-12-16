@@ -26,6 +26,8 @@ pub(super) struct State {
     mailbox: Mailbox,
     listing: bool,
     users_busy: bool,
+    /// A process whose user filter was requested before its user was known.
+    pending_user_filter: Option<rtm_core::model::ProcessKey>,
     sessions: Vec<SessionInfo>,
     rules: RuleSet,
     applier: RuleApplier,
@@ -47,6 +49,7 @@ impl State {
             mailbox: Mailbox::new(hwnd),
             listing: false,
             users_busy: false,
+            pending_user_filter: None,
             sessions: Vec::new(),
             rules_active: background::any_enabled(&rules),
             rules,
@@ -111,6 +114,15 @@ impl App {
     fn p4_users_needed(&self) -> bool {
         self.processes.column_visible(Column::User)
             || !self.processes.state.filter.trim().is_empty()
+            || self.p4.pending_user_filter.is_some()
+    }
+
+    /// "Show only this user" on a process whose user has not been read yet: reads the users
+    /// now and filters when they arrive.
+    pub(super) fn p4_request_user_filter(&mut self, key: rtm_core::model::ProcessKey) {
+        self.p4.pending_user_filter = Some(key);
+        self.p4_update_timer();
+        self.p4_refresh();
     }
 
     pub(super) fn p4_keep_recording(&self) -> bool {
@@ -358,6 +370,12 @@ impl App {
                     self.processes.table.set_users(users);
                     self.processes.rebuild();
                 }
+                if let Some(key) = self.p4.pending_user_filter.take() {
+                    if let Some(token) = pending_user_token(&key, &self.processes.state.users) {
+                        self.set_search_text(&token);
+                    }
+                    self.p4_update_timer();
+                }
             }
             Event::Sessions(sessions) => self.p4.sessions = sessions,
             Event::SessionDone(result) => {
@@ -562,10 +580,35 @@ fn open_services_console() {
         });
 }
 
+/// The filter text for a pending "Show only this user", if the user is known by now.
+fn pending_user_token(
+    key: &rtm_core::model::ProcessKey,
+    users: &crate::users::UserMap,
+) -> Option<String> {
+    users
+        .get(key)
+        .map(|user| crate::view_model::user_token(user))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services_model::Busy;
+
+    #[test]
+    fn a_pending_user_filter_resolves_only_for_a_known_user() {
+        let key = rtm_core::model::ProcessKey {
+            pid: 7,
+            create_time: 1,
+        };
+        let mut users = crate::users::UserMap::new();
+        assert_eq!(pending_user_token(&key, &users), None);
+        users.insert(key, Arc::from(r"PC\bob"));
+        assert_eq!(
+            pending_user_token(&key, &users).as_deref(),
+            Some(r"user:PC\bob")
+        );
+    }
 
     #[test]
     fn the_refresh_runs_for_the_services_tab_and_for_the_users_of_the_processes_tab() {

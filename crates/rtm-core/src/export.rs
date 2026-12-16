@@ -7,6 +7,7 @@
 //! - `seq`: `u64` — snapshot sequence number
 //! - `elapsed_ms`: `u64` — interval since the previous snapshot in milliseconds
 //! - `mode`: `"full"` | `"system_only"`
+//! - `cpu_percent_mode`: `"total"` | `"per_core"` — how the process `cpu_percent` values are scaled
 //! - `system`: object
 //!   - `uptime_ms`: `u64`
 //!   - `process_count`: `u32`
@@ -23,7 +24,8 @@
 //!   - `parent_pid`: `u32`
 //!   - `session_id`: `u32`
 //!   - `name`: `string`
-//!   - `cpu_percent`: `f32`
+//!   - `cpu_percent`: `f32` (share of the whole machine; times the logical processor count when the
+//!     export was made with per-core CPU percentages, see top-level `cpu_percent_mode`)
 //!   - `cpu_time_ms`: `u64`
 //!   - `private_bytes`: `u64`
 //!   - `working_set_bytes`: `u64`
@@ -74,6 +76,17 @@ pub fn snapshot_to_json(
     snapshot: &Snapshot,
     details: impl Fn(ProcessKey) -> Option<Arc<ProcessDetails>>,
 ) -> String {
+    snapshot_to_json_with(snapshot, details, false)
+}
+
+/// Like [`snapshot_to_json`]; with `cpu_per_core` the process `cpu_percent` values are
+/// multiplied by the logical processor count (100% = one fully used logical core).
+pub fn snapshot_to_json_with(
+    snapshot: &Snapshot,
+    details: impl Fn(ProcessKey) -> Option<Arc<ProcessDetails>>,
+    cpu_per_core: bool,
+) -> String {
+    let cpu_scale = snapshot.cpu_scale(cpu_per_core);
     let estimated = 1024 + snapshot.processes.len() * 320;
     let mut out = String::with_capacity(estimated);
 
@@ -90,6 +103,11 @@ pub fn snapshot_to_json(
         },
     );
     out.push_str(",\n");
+    let _ = writeln!(
+        out,
+        "  \"cpu_percent_mode\": \"{}\",",
+        if cpu_per_core { "per_core" } else { "total" }
+    );
 
     out.push_str("  \"system\": ");
     write_system_json(&mut out, &snapshot.system);
@@ -100,7 +118,7 @@ pub fn snapshot_to_json(
         out.push('\n');
         for (idx, proc_stats) in snapshot.processes.iter().enumerate() {
             let resolved = details(proc_stats.key).or_else(|| proc_stats.details.clone());
-            write_process_json(&mut out, proc_stats, resolved.as_deref());
+            write_process_json(&mut out, proc_stats, resolved.as_deref(), cpu_scale);
             if idx + 1 < snapshot.processes.len() {
                 out.push(',');
             }
@@ -123,6 +141,17 @@ pub fn snapshot_to_text(
     snapshot: &Snapshot,
     details: impl Fn(ProcessKey) -> Option<Arc<ProcessDetails>>,
 ) -> String {
+    snapshot_to_text_with(snapshot, details, false)
+}
+
+/// Like [`snapshot_to_text`]; with `cpu_per_core` the process CPU% column is multiplied by
+/// the logical processor count (100% = one fully used logical core).
+pub fn snapshot_to_text_with(
+    snapshot: &Snapshot,
+    details: impl Fn(ProcessKey) -> Option<Arc<ProcessDetails>>,
+    cpu_per_core: bool,
+) -> String {
+    let cpu_scale = snapshot.cpu_scale(cpu_per_core);
     let mut out = String::with_capacity(1024 + snapshot.processes.len() * 120);
     let mode_label = match snapshot.mode {
         SamplingMode::Full => "full",
@@ -168,7 +197,7 @@ pub fn snapshot_to_text(
         let io_total_rate = sanitize_f64(proc_stats.io_rates.read_bytes_per_sec)
             + sanitize_f64(proc_stats.io_rates.write_bytes_per_sec)
             + sanitize_f64(proc_stats.io_rates.other_bytes_per_sec);
-        let cpu = sanitize_f32(proc_stats.cpu_percent);
+        let cpu = sanitize_f32(proc_stats.cpu_percent * cpu_scale);
         let suspended = if proc_stats.suspended {
             " [suspended]"
         } else {
@@ -354,6 +383,7 @@ fn write_process_json(
     out: &mut String,
     proc_stats: &ProcessStats,
     details: Option<&ProcessDetails>,
+    cpu_scale: f32,
 ) {
     out.push_str("    {\n");
     let _ = writeln!(out, "      \"pid\": {},", proc_stats.key.pid);
@@ -367,7 +397,7 @@ fn write_process_json(
     out.push_str("      \"name\": ");
     write_json_string(out, &proc_stats.name);
     out.push_str(",\n      \"cpu_percent\": ");
-    write_json_f32(out, proc_stats.cpu_percent);
+    write_json_f32(out, proc_stats.cpu_percent * cpu_scale);
     let _ = writeln!(
         out,
         ",\n      \"cpu_time_ms\": {},",
@@ -1017,6 +1047,9 @@ mod tests {
                     standby: None,
                     modified: Some(64 * 1024 * 1024),
                     hard_faults_per_sec: Some(f64::NAN),
+                    pagefile_used: 0,
+                    pagefile_peak: 0,
+                    pagefile_total: 0,
                 },
                 disks: Box::from([DiskStats {
                     name: Arc::from("0 C:"),

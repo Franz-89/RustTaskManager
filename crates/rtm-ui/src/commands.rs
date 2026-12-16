@@ -138,6 +138,12 @@ pub enum Command {
     CopyCommandLine,
     CreateMemoryDump,
     TogglePerCoreCpu,
+    /// Show the CPU of processes as 100% = one logical core, or as the share of the machine.
+    ToggleCpuPercentPerCore,
+    /// Fill the search with `session:<n>`.
+    FilterSession(u32),
+    /// Fill the search with the user of this process.
+    FilterUser(ProcessKey),
     FindPortOwner(u16),
     ToggleRecordInBackground,
     /// Select this exact process in the Processes tab.

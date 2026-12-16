@@ -27,6 +27,9 @@ pub const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: i32 = PROCESSOR_PERFORMANCE_
 /// System-wide performance counters (phnt SYSTEM_INFORMATION_CLASS).
 pub const SYSTEM_PERFORMANCE_INFORMATION: i32 = 2;
 
+/// Paging file usage, one entry per paging file (phnt SYSTEM_INFORMATION_CLASS).
+pub const SYSTEM_PAGE_FILE_INFORMATION: i32 = 18;
+
 /// Memory page lists by state and priority (phnt SYSTEM_INFORMATION_CLASS).
 pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
 
@@ -146,6 +149,18 @@ pub(crate) struct SystemPerformanceInformation {
     pub non_paged_pool_pages: u32,
 }
 
+// Layout source: phnt ntexapi.h, SYSTEM_PAGEFILE_INFORMATION. Sizes are in pages.
+// The file name is a UNICODE_STRING pointing into the same buffer; it is not read.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct SystemPagefileInformation {
+    pub next_entry_offset: u32,
+    pub total_size: u32,
+    pub total_in_use: u32,
+    pub peak_usage: u32,
+    pub page_file_name: UnicodeString,
+}
+
 // Layout source: phnt ntexapi.h, SYSTEM_MEMORY_LIST_INFORMATION.
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -190,6 +205,7 @@ pub fn query_system_information(class: i32, buf: &mut AlignedBuffer) -> io::Resu
         class,
         SYSTEM_PROCESS_INFORMATION
             | SYSTEM_PERFORMANCE_INFORMATION
+            | SYSTEM_PAGE_FILE_INFORMATION
             | SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
             | SYSTEM_MEMORY_LIST_INFORMATION
     );
@@ -277,6 +293,9 @@ mod tests {
         );
         assert_eq!(size_of::<SystemProcessorPerformanceInformation>(), 48);
         assert_eq!(size_of::<SystemMemoryListInformation>(), 176);
+        assert_eq!(size_of::<SystemPagefileInformation>(), 32);
+        assert_eq!(offset_of!(SystemPagefileInformation, total_in_use), 8);
+        assert_eq!(offset_of!(SystemPagefileInformation, peak_usage), 12);
         assert_eq!(
             offset_of!(SystemPerformanceInformation, committed_pages),
             0x30

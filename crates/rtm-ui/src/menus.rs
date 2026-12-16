@@ -19,6 +19,7 @@ pub(crate) struct OverflowState {
     pub always_on_top: bool,
     pub compact_mode: bool,
     pub minimize_to_tray: bool,
+    pub cpu_per_core: bool,
     pub record_in_background: bool,
     pub check_updates: bool,
     /// The version of a known newer release.
@@ -88,6 +89,11 @@ impl Menu {
             } else {
                 0
             },
+        );
+        menu.push(
+            lang.get(Key::CpuPercentPerCore),
+            Command::ToggleCpuPercentPerCore,
+            if state.cpu_per_core { MF_CHECKED } else { 0 },
         );
         menu.push(
             lang.get(Key::StartWithWindows),
@@ -249,6 +255,20 @@ impl Menu {
         menu.push(
             lang.get(Key::DetailsMenu),
             Command::ShowDetails,
+            enabled(single.is_some()),
+        );
+        menu.push(
+            lang.get(Key::FilterSessionMenu),
+            single.map_or(Command::FilterSession(0), |process| {
+                Command::FilterSession(process.session_id)
+            }),
+            enabled(single.is_some()),
+        );
+        menu.push(
+            lang.get(Key::FilterUserMenu),
+            single.map_or(Command::FilterSession(0), |process| {
+                Command::FilterUser(process.key)
+            }),
             enabled(single.is_some()),
         );
         menu.separator();

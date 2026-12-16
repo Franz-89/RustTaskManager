@@ -100,6 +100,13 @@ pub(crate) struct CompactUiaSummary {
 }
 
 impl CompactView {
+    /// Factor from the sampled share of the machine to the shown CPU of a process.
+    fn cpu_scale(&self, context: &PaintContext<'_>) -> f32 {
+        self.snapshot
+            .as_ref()
+            .map_or(1.0, |snapshot| snapshot.cpu_scale(context.cpu_per_core))
+    }
+
     fn paint_bar(gfx: &mut Graphics, context: &PaintContext<'_>, spec: BarSpec<'_>) -> Result<()> {
         let theme = context.theme;
         let label_rect = Rect::new(spec.left, spec.top, spec.right, spec.top + LABEL_ROW_H);
@@ -138,6 +145,7 @@ impl CompactView {
     pub(crate) fn uia_summary(&self, context: &PaintContext<'_>) -> CompactUiaSummary {
         let lang = context.language;
         let numbers = context.numbers;
+        let cpu_scale = self.cpu_scale(context);
         let pixel = context.dpi.hairline();
         let left = self.bounds.left + PAD_X;
         let right = (self.bounds.right - PAD_X).max(left + 1.0);
@@ -185,7 +193,7 @@ impl CompactView {
                 if row_bottom > self.bounds.bottom - 2.0 {
                     break;
                 }
-                let cpu_t = numbers.percent(f64::from(proc_item.cpu_percent));
+                let cpu_t = numbers.percent(f64::from(proc_item.cpu_percent * cpu_scale));
                 let mem_t = numbers.memory(proc_item.private_bytes);
                 items.push((
                     format!("{}: {cpu_t} · {mem_t}", proc_item.name),
@@ -210,6 +218,7 @@ impl View for CompactView {
         let theme = context.theme;
         let lang = context.language;
         let numbers = context.numbers;
+        let cpu_scale = self.cpu_scale(context);
         let pixel = context.dpi.hairline();
 
         let left = self.bounds.left + PAD_X;
@@ -311,7 +320,7 @@ impl View for CompactView {
                 theme.text,
             )?;
 
-            let cpu_text = numbers.percent(f64::from(proc_item.cpu_percent));
+            let cpu_text = numbers.percent(f64::from(proc_item.cpu_percent * cpu_scale));
             gfx.text(
                 &cpu_text,
                 Rect::new(cpu_right - CPU_COL_W, row_top, cpu_right, row_bottom),

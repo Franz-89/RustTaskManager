@@ -46,6 +46,8 @@ pub struct ListArgs {
     pub json: bool,
     /// Include the "System Idle Process" (pid 0), hidden by default.
     pub all: bool,
+    /// CPU% where 100 is one fully used logical core, instead of the share of the machine.
+    pub per_core: bool,
 }
 
 /// Target specification for `rtm kill`.
@@ -83,6 +85,8 @@ pub struct PortArgs {
 pub struct ExportArgs {
     pub json: bool,
     pub out: Option<PathBuf>,
+    /// Process CPU% where 100 is one fully used logical core.
+    pub per_core: bool,
 }
 
 /// Parsed CLI subcommand.
@@ -165,6 +169,7 @@ fn parse_list(args: &[std::ffi::OsString]) -> Result<ListArgs, String> {
         match text.as_ref() {
             "--json" => parsed.json = true,
             "--all" => parsed.all = true,
+            "--per-core" => parsed.per_core = true,
             "--sort" => {
                 idx += 1;
                 let value = args.get(idx).ok_or_else(|| {
@@ -321,6 +326,7 @@ fn parse_export(args: &[std::ffi::OsString]) -> Result<ExportArgs, String> {
         let text = args[idx].to_string_lossy();
         match text.as_ref() {
             "--json" => parsed.json = true,
+            "--per-core" => parsed.per_core = true,
             "--out" => {
                 idx += 1;
                 let value = args
@@ -392,6 +398,7 @@ mod tests {
                 top: None,
                 json: false,
                 all: false,
+                per_core: false,
             })
         );
         assert_eq!(
@@ -401,6 +408,7 @@ mod tests {
                 top: Some(10),
                 json: true,
                 all: false,
+                per_core: false,
             })
         );
         assert_eq!(
@@ -410,6 +418,7 @@ mod tests {
                 top: Some(3),
                 json: false,
                 all: false,
+                per_core: false,
             })
         );
         assert_eq!(
@@ -419,6 +428,7 @@ mod tests {
                 top: None,
                 json: false,
                 all: false,
+                per_core: false,
             })
         );
         assert_eq!(
@@ -428,6 +438,7 @@ mod tests {
                 top: None,
                 json: false,
                 all: false,
+                per_core: false,
             })
         );
         assert_eq!(
@@ -496,6 +507,7 @@ mod tests {
             Command::Export(ExportArgs {
                 json: true,
                 out: Some(PathBuf::from("snap.json")),
+                per_core: false,
             })
         );
         assert_eq!(
@@ -503,6 +515,21 @@ mod tests {
             Command::Export(ExportArgs {
                 json: false,
                 out: Some(PathBuf::from("snap.txt")),
+                per_core: false,
+            })
+        );
+        assert_eq!(
+            parse_command(["list", "--per-core"]).unwrap(),
+            Command::List(ListArgs {
+                per_core: true,
+                ..ListArgs::default()
+            })
+        );
+        assert_eq!(
+            parse_command(["export", "--per-core"]).unwrap(),
+            Command::Export(ExportArgs {
+                per_core: true,
+                ..ExportArgs::default()
             })
         );
         assert!(parse_command(["export", "--out"]).is_err());

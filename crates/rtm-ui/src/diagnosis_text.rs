@@ -155,6 +155,22 @@ pub(crate) fn finding_copy(
                 &[("count", &numbers.integer(faults_per_sec.max(0.0) as u64))],
             ),
         },
+        FindingKind::PagefilePressure {
+            used_percent,
+            used,
+            total,
+            faults_per_sec,
+        } => FindingCopy {
+            title: get(Key::FindingPagefileTitle).to_owned(),
+            help: fill(
+                get(Key::FindingPagefileHelp),
+                &[
+                    ("percent", &numbers.total_percent(f64::from(*used_percent))),
+                    ("usage", &numbers.memory_total(*used, *total)),
+                    ("count", &numbers.integer(faults_per_sec.max(0.0) as u64)),
+                ],
+            ),
+        },
         FindingKind::DiskBusy {
             disk,
             active_percent,
@@ -241,6 +257,12 @@ mod tests {
                 gpu: Arc::from("GPU 0 - Example"),
                 percent: 98.0,
             },
+            FindingKind::PagefilePressure {
+                used_percent: 91.0,
+                used: 9 * 1_073_741_824,
+                total: 10 * 1_073_741_824,
+                faults_per_sec: 1200.0,
+            },
         ]
     }
 
@@ -320,6 +342,12 @@ mod tests {
         assert_eq!(copy(5).title, "Only 7% of memory is free");
         assert_eq!(copy(7).title, "Disk 0 C: is busy 99% of the time");
         assert_eq!(copy(8).title, "GPU 0 - Example is working at 98%");
+        assert_eq!(
+            copy(9).title,
+            "The paging file is almost full and Windows keeps reading from disk"
+        );
+        assert!(copy(9).help.contains("91%"), "{}", copy(9).help);
+        assert!(copy(9).help.contains("(9/10 GB)"), "{}", copy(9).help);
         assert!(copy(1).help.contains("30 MB"), "{}", copy(1).help);
         assert!(copy(2).help.contains("450"), "{}", copy(2).help);
     }
@@ -335,6 +363,7 @@ mod tests {
                 Some(key(2)),
                 Some(key(3)),
                 Some(key(4)),
+                None,
                 None,
                 None,
                 None,

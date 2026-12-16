@@ -8,14 +8,16 @@ use windows_sys::Win32::System::{
 use crate::{
     model::{MemoryStats, ProcessStats},
     nt::{
-        AlignedBuffer, SYSTEM_MEMORY_LIST_INFORMATION, SYSTEM_PERFORMANCE_INFORMATION,
-        SystemMemoryListInformation, SystemPerformanceInformation, query_system_information,
+        AlignedBuffer, SYSTEM_MEMORY_LIST_INFORMATION, SYSTEM_PAGE_FILE_INFORMATION,
+        SYSTEM_PERFORMANCE_INFORMATION, SystemMemoryListInformation, SystemPagefileInformation,
+        SystemPerformanceInformation, query_system_information,
     },
 };
 
 pub(super) struct MemoryCollector {
     buffer: AlignedBuffer,
     performance: AlignedBuffer,
+    pagefile: AlignedBuffer,
     page_size: u64,
     /// `PageReadCount` of the previous sample, for the hard fault rate.
     previous_page_reads: Option<u32>,
@@ -29,6 +31,7 @@ impl MemoryCollector {
         Self {
             buffer: AlignedBuffer::with_capacity(size_of::<SystemMemoryListInformation>()),
             performance: AlignedBuffer::with_capacity(1024),
+            pagefile: AlignedBuffer::with_capacity(1024),
             page_size: info.dwPageSize.into(),
             previous_page_reads: None,
         }
@@ -64,6 +67,18 @@ impl MemoryCollector {
         true
     }
 
+    /// Reads paging file use, summed over all paging files, into `stats`.
+    fn sample_pagefile(&mut self, stats: &mut MemoryStats) {
+        if query_system_information(SYSTEM_PAGE_FILE_INFORMATION, &mut self.pagefile).is_err() {
+            return;
+        }
+        let (used, peak, total) = sum_pagefiles(self.pagefile.as_bytes());
+        let bytes = |pages: u64| pages.saturating_mul(self.page_size);
+        stats.pagefile_used = bytes(used);
+        stats.pagefile_peak = bytes(peak);
+        stats.pagefile_total = bytes(total);
+    }
+
     pub(super) fn sample(&mut self, elapsed: Duration) -> MemoryStats {
         let mut stats = MemoryStats::default();
         let mut physical = MEMORYSTATUSEX {
@@ -78,6 +93,7 @@ impl MemoryCollector {
         if !self.sample_performance(&mut stats, elapsed) {
             sample_performance_fallback(&mut stats);
         }
+        self.sample_pagefile(&mut stats);
         if query_system_information(SYSTEM_MEMORY_LIST_INFORMATION, &mut self.buffer)
             .is_ok_and(|len| len >= size_of::<SystemMemoryListInformation>())
         {
@@ -109,6 +125,39 @@ fn hard_fault_rate(previous: Option<u32>, current: u32, elapsed: Duration) -> Op
         return None;
     }
     previous.map(|previous| f64::from(current.wrapping_sub(previous)) / seconds)
+}
+
+/// Sums `(in use, peak, total)` pages over the chained SYSTEM_PAGEFILE_INFORMATION
+/// entries in `bytes`. A malformed chain ends the walk with what was read so far.
+fn sum_pagefiles(bytes: &[u8]) -> (u64, u64, u64) {
+    let (mut used, mut peak, mut total) = (0_u64, 0_u64, 0_u64);
+    let mut offset = 0_usize;
+    while let Some(end) = offset.checked_add(size_of::<SystemPagefileInformation>()) {
+        if end > bytes.len() {
+            break;
+        }
+        // SAFETY: The range offset..end lies inside the slice (checked above) and
+        // every field read is an integer. read_unaligned imposes no alignment demand.
+        let entry = unsafe {
+            bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<SystemPagefileInformation>()
+                .read_unaligned()
+        };
+        used += u64::from(entry.total_in_use);
+        peak += u64::from(entry.peak_usage);
+        total += u64::from(entry.total_size);
+        let next = entry.next_entry_offset as usize;
+        if next == 0 {
+            break;
+        }
+        offset = match offset.checked_add(next) {
+            Some(next_offset) => next_offset,
+            None => break,
+        };
+    }
+    (used, peak, total)
 }
 
 fn sample_performance_fallback(stats: &mut MemoryStats) {
@@ -164,6 +213,42 @@ mod tests {
         assert_eq!(hard_fault_rate(Some(100), 600, second), Some(500.0));
         assert_eq!(hard_fault_rate(Some(100), 600, second * 2), Some(250.0));
         assert_eq!(hard_fault_rate(Some(u32::MAX - 9), 10, second), Some(20.0));
+    }
+
+    fn entry(next: u32, total: u32, used: u32, peak: u32) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for value in [next, total, used, peak] {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        // UNICODE_STRING: length, maximum length, padding, buffer address.
+        raw.extend_from_slice(&[0; 16]);
+        raw
+    }
+
+    #[test]
+    fn pagefile_buffer_is_summed_over_the_chain() {
+        let size = size_of::<SystemPagefileInformation>() as u32;
+        let mut raw = entry(size, 1000, 250, 400);
+        raw.extend(entry(0, 500, 50, 100));
+        assert_eq!(sum_pagefiles(&raw), (300, 500, 1500));
+    }
+
+    #[test]
+    fn pagefile_buffer_edge_cases() {
+        assert_eq!(sum_pagefiles(&[]), (0, 0, 0));
+        // The next offset points past the buffer: only the first entry counts.
+        let raw = entry(4096, 10, 2, 3);
+        assert_eq!(sum_pagefiles(&raw), (2, 3, 10));
+        // A truncated entry is ignored.
+        assert_eq!(sum_pagefiles(&raw[..20]), (0, 0, 0));
+    }
+
+    #[test]
+    fn sampled_pagefile_is_consistent() {
+        let mut collector = MemoryCollector::new();
+        let stats = collector.sample(Duration::from_secs(1));
+        assert!(stats.pagefile_used <= stats.pagefile_total);
+        assert!(stats.pagefile_peak <= stats.pagefile_total);
     }
 
     #[test]

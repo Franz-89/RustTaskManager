@@ -25,11 +25,11 @@ RustTaskManager (rtm) — lightweight Windows task manager
 
 USAGE:
     rtm                                          Launch the graphical interface
-    rtm list [--sort cpu|mem|io|name|pid] [--top N] [--all] [--json]
+    rtm list [--sort cpu|mem|io|name|pid] [--top N] [--all] [--per-core] [--json]
     rtm kill <name|pid> [--tree] [--force] [--yes]
     rtm who-uses <file> [--json]
     rtm port <number> [--json]
-    rtm export [--json] [--out <file>]
+    rtm export [--json] [--per-core] [--out <file>]
     rtm help | --help
 
 COMMANDS:
@@ -37,6 +37,8 @@ COMMANDS:
                 --sort <col>  Sort by cpu (default), mem, io, name, or pid.
                 --top <N>     Show only the first N processes.
                 --all         Include the System Idle Process (pid 0), hidden by default.
+                --per-core    CPU% where 100 is one fully used logical core (up to
+                              N x 100 on N cores), instead of the share of the machine.
                 --json        Emit JSON instead of a table.
 
     kill        Close or terminate processes matching a PID or image name
@@ -54,6 +56,7 @@ COMMANDS:
 
     export      Capture a full system and process snapshot (text or JSON).
                 --json        Emit JSON instead of plain text.
+                --per-core    Process CPU% where 100 is one fully used logical core.
                 --out <file>  Write output to <file> instead of stdout.
 
     help        Show this help message.

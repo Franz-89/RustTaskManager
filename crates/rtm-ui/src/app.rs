@@ -188,6 +188,7 @@ impl App {
             columns: settings.columns,
             language,
             windows_directory: window::windows_directory(),
+            cpu_per_core: settings.cpu_per_core,
             ..ViewState::default()
         };
         let notify_handle = hwnd as isize;
@@ -456,6 +457,7 @@ impl App {
             language: self.language,
             numbers: &self.numbers,
             dpi: self.geometry.dpi,
+            cpu_per_core: self.processes.state.cpu_per_core,
         }
     }
 
@@ -502,6 +504,7 @@ impl App {
             language: self.language,
             numbers: &self.numbers,
             dpi: self.geometry.dpi,
+            cpu_per_core: self.processes.state.cpu_per_core,
         };
         let startup_text = self.tab_status_text(&context);
         let status = Status {
@@ -806,6 +809,7 @@ impl App {
             sort: self.processes.state.sort,
             columns: self.processes.state.columns.clone(),
             refresh: self.refresh,
+            cpu_per_core: self.processes.state.cpu_per_core,
             skip_end_task_confirmation: self.actions.skip_confirmation,
             always_on_top: self.always_on_top,
             compact_mode: self.compact_mode,
@@ -895,6 +899,12 @@ impl App {
         self.p4_search_changed();
     }
 
+    /// Replaces the text of the search box and filters by it.
+    fn set_search_text(&mut self, text: &str) {
+        self.search.set_text(text);
+        self.on_search_change();
+    }
+
     pub fn palette_is_open(&self) -> bool {
         self.palette.is_some()
     }
@@ -973,6 +983,7 @@ impl App {
             language: self.language,
             numbers: &self.numbers,
             dpi: self.geometry.dpi,
+            cpu_per_core: self.processes.state.cpu_per_core,
         };
         if let Some(palette) = &mut self.palette
             && palette.refresh(self.processes.snapshot().map(Arc::as_ref), &context)
@@ -1172,6 +1183,7 @@ impl App {
             always_on_top: self.always_on_top,
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
+            cpu_per_core: self.processes.state.cpu_per_core,
             record_in_background: self.record_in_background,
             check_updates: self.p5.check_updates(),
             update_version: self.p5.update_version(),
@@ -1696,6 +1708,23 @@ impl App {
             Command::ToggleMinimizeToTray => {
                 self.minimize_to_tray = !self.minimize_to_tray;
                 window::set_minimize_to_tray_flag(self.minimize_to_tray);
+            }
+            Command::ToggleCpuPercentPerCore => {
+                self.processes.state.cpu_per_core = !self.processes.state.cpu_per_core;
+                self.processes.rebuild();
+            }
+            Command::FilterSession(session) => {
+                self.set_search_text(&crate::view_model::session_token(session));
+                return;
+            }
+            Command::FilterUser(key) => {
+                if let Some(user) = self.processes.state.users.get(&key) {
+                    let token = crate::view_model::user_token(user);
+                    self.set_search_text(&token);
+                } else {
+                    self.p4_request_user_filter(key);
+                }
+                return;
             }
             Command::ToggleReplaceTaskManager => {
                 self.queue_dialog(PendingDialog::ReplaceTaskManager);

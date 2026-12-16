@@ -12,7 +12,8 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 - `Rete` e `Disco` mostrano il traffico di rete e le richieste di I/O sui file di ogni processo, ricavati da Event Tracing for Windows (ETW). Servono privilegi di amministratore (senza, la barra di stato lo segnala) e la raccolta parte solo mentre la colonna è visibile. `Disco` conta le richieste al file system (cache inclusa), come la colonna `Disco` di Gestione attività, non i trasferimenti fisici.
 - `Sicurezza` segnala i programmi eseguiti da un percorso scrivibile da qualunque programma dell'utente: cartella temporanea, `AppData`, `Download`, Desktop, Cestino, unità rimovibile o percorso di rete. È un controllo locale sul percorso del file, non un'analisi antivirus.
 - Azioni: `Termina attività`, `Termina albero dei processi`, termina tutte le istanze, `Sospendi` / `Riprendi`, `Riavvia`, `Priorità`, `Affinità…`, `Modalità efficienza`, `Apri percorso file`, `Proprietà`, `Copia riga di comando`, `Crea file di dump`, `Seleziona finestra`. I processi protetti da Windows e RustTaskManager stesso sono esclusi.
-- Ricerca (`Ctrl+F`) e `Velocità aggiornamento` regolabile (0,5 s, 1 s, 2 s, 5 s, `In pausa`).
+- Ricerca (`Ctrl+F`) e `Velocità aggiornamento` regolabile (0,5 s, 1 s, 2 s, 5 s, `In pausa`). Nella ricerca `session:<n>` e `user:<nome>` filtrano per sessione e utente (anche insieme a un testo); lo stesso filtro si applica dal menu del tasto destro su un processo.
+- Opzione `CPU % per core` nel menu `⋯`: la CPU dei processi è espressa rispetto a un core logico invece che al totale, come in Process Explorer.
 - Pannello dei dettagli: `Invio`, doppio clic o `Dettagli` nel menu contestuale lo aprono in basso per il processo selezionato (si ridimensiona trascinando il bordo superiore; `Esc` o la `✕` lo chiudono). Ha tre schede:
   - `Generale`: percorso dell'immagine, riga di comando, cartella di lavoro, autore, versione, firma, impronta SHA-256, un avviso se il programma parte da un percorso insolito, ora di avvio, processo padre, utente e, se richiesto, il risultato di VirusTotal.
   - `Rete`: le connessioni TCP e UDP del processo (indirizzi, porte, stato); con i privilegi di amministratore anche i byte inviati e ricevuti al secondo per connessione (ETW).
@@ -76,15 +77,15 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 `rtm.exe` senza argomenti apre la finestra. Con un comando stampa nella console e termina.
 
 ```text
-rtm list [--sort cpu|mem|io|name|pid] [--top N] [--all] [--json]
+rtm list [--sort cpu|mem|io|name|pid] [--top N] [--all] [--per-core] [--json]
 rtm kill <nome|pid> [--tree] [--force] [--yes]
 rtm who-uses <file> [--json]
 rtm port <numero> [--json]
-rtm export [--json] [--out <file>]
+rtm export [--json] [--per-core] [--out <file>]
 rtm help
 ```
 
-- `list` campiona i processi per 500 ms e stampa CPU, memoria e I/O (`--all` include il processo di inattività).
+- `list` campiona i processi per 500 ms e stampa CPU, memoria e I/O (`--all` include il processo di inattività; `--per-core` esprime la CPU di ogni processo rispetto a un core logico invece che al totale, quindi può superare il 100%).
 - `kill` chiude i processi con quel PID o nome (con o senza `.exe`); senza `--force` invia prima `WM_CLOSE`. I processi protetti e `rtm` stesso sono rifiutati.
 - `who-uses` elenca i processi che tengono aperto un file (Restart Manager di Windows).
 - `port` elenca i socket TCP e UDP su una porta locale.

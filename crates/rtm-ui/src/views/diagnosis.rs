@@ -417,6 +417,13 @@ pub struct DiagnosisView {
 }
 
 impl DiagnosisView {
+    /// Factor from the stored share of the machine to the CPU of a process as displayed.
+    fn cpu_scale(&self, context: &PaintContext<'_>) -> f64 {
+        self.snapshot.as_ref().map_or(1.0, |snapshot| {
+            f64::from(snapshot.cpu_scale(context.cpu_per_core))
+        })
+    }
+
     pub fn new(history: SharedHistory) -> Self {
         Self {
             history,
@@ -971,6 +978,7 @@ impl DiagnosisView {
         let Some(seq) = self.cursor_seq(&history) else {
             return String::new();
         };
+        let cpu_scale = self.cpu_scale(context);
         let mut text = String::new();
         for metric in ProcessMetric::ALL {
             let entries = history.top_at(seq, metric);
@@ -985,7 +993,7 @@ impl DiagnosisView {
                     format!(
                         "{} {}",
                         entry.name,
-                        entry_value(metric, entry.value, context.numbers)
+                        entry_value(metric, entry.value, context.numbers, cpu_scale)
                     )
                 })
                 .collect();
@@ -1008,9 +1016,15 @@ fn metric_label(metric: ProcessMetric) -> Key {
 }
 
 /// Formats a quantized top-list value (see [`ProcessMetric`]).
-pub(crate) fn entry_value(metric: ProcessMetric, value: u32, numbers: &NumberFormat) -> String {
+pub(crate) fn entry_value(
+    metric: ProcessMetric,
+    value: u32,
+    numbers: &NumberFormat,
+    cpu_scale: f64,
+) -> String {
     match metric {
-        ProcessMetric::Cpu | ProcessMetric::Gpu => numbers.percent(f64::from(value) / 100.0),
+        ProcessMetric::Cpu => numbers.percent(f64::from(value) / 100.0 * cpu_scale),
+        ProcessMetric::Gpu => numbers.percent(f64::from(value) / 100.0),
         ProcessMetric::Memory => numbers.memory(u64::from(value) * 1024),
         ProcessMetric::Io => numbers.rate(f64::from(value) * 1024.0),
     }
@@ -1503,7 +1517,12 @@ impl DiagnosisView {
             if line.bottom > limit {
                 break;
             }
-            let value = entry_value(metric, entry.value, context.numbers);
+            let value = entry_value(
+                metric,
+                entry.value,
+                context.numbers,
+                self.cpu_scale(context),
+            );
             gfx.text(
                 &entry.name,
                 Rect::new(line.left, line.top, line.right - 72.0, line.bottom),

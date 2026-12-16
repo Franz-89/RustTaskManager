@@ -163,6 +163,9 @@ pub struct ViewState {
     pub etw: Arc<EtwTable>,
     /// Processes that run from an unusual place (the Security column).
     pub security: Arc<SecurityMap>,
+    /// CPU shown as 100% = one fully used logical core (up to N x 100%) instead of the
+    /// share of the whole machine as Windows does.
+    pub cpu_per_core: bool,
 }
 
 /// The processes that run from a location any user-level program can write to.
@@ -192,6 +195,7 @@ impl Default for ViewState {
             users: Arc::default(),
             etw: Arc::default(),
             security: Arc::default(),
+            cpu_per_core: false,
         }
     }
 }
@@ -222,7 +226,11 @@ pub enum Section {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Values {
+    /// CPU as displayed and sorted: the share of the machine, times the logical processor
+    /// count in per-core mode.
     pub cpu: f64,
+    /// CPU as a share of the whole machine (0..=100, summed for groups), for the heat colour.
+    pub cpu_share: f64,
     pub memory: u64,
     pub working_set: u64,
     pub peak_working_set: u64,
@@ -241,8 +249,9 @@ pub struct Values {
 }
 
 impl Values {
-    fn add(&mut self, process: &ProcessStats, etw: &EtwTable) {
-        self.cpu += f64::from(process.cpu_percent);
+    fn add(&mut self, process: &ProcessStats, etw: &EtwTable, cpu_scale: f64) {
+        self.cpu += f64::from(process.cpu_percent) * cpu_scale;
+        self.cpu_share += f64::from(process.cpu_percent);
         self.memory = self.memory.saturating_add(process.private_bytes);
         self.working_set = self.working_set.saturating_add(process.working_set);
         self.peak_working_set = self
@@ -301,11 +310,11 @@ impl Row {
         index: usize,
         snapshot: &Snapshot,
         parent: Option<ProcessKey>,
-        etw: &EtwTable,
+        state: &ViewState,
     ) -> Self {
         let process = &snapshot.processes[index];
         let mut values = Values::default();
-        values.add(process, etw);
+        values.add(process, &state.etw, cpu_scale(snapshot, state));
         Self {
             kind: RowKind::Process,
             key: Some(process.key),
@@ -368,23 +377,29 @@ pub struct Rows {
     pub matched_processes: usize,
 }
 
+/// Factor from the sampled CPU share (of the whole machine) to the displayed value.
+fn cpu_scale(snapshot: &Snapshot, state: &ViewState) -> f64 {
+    f64::from(snapshot.cpu_scale(state.cpu_per_core))
+}
+
 pub fn build_rows(snapshot: &Snapshot, state: &ViewState) -> Rows {
-    let query = state.filter.trim().to_lowercase();
+    let filter = ParsedFilter::parse(&state.filter);
     let matches: Vec<_> = snapshot
         .processes
         .iter()
-        .map(|process| matches_filter(process, &query, &state.users))
+        .map(|process| matches_filter(process, &filter, &state.users))
         .collect();
     let matched_processes = matches.iter().filter(|&&matched| matched).count();
+    let filtering = !filter.is_empty();
     let items = match state.mode {
-        Mode::App => app_rows(snapshot, state, &matches, !query.is_empty()),
-        Mode::Tree => tree_rows(snapshot, state, matches, !query.is_empty()),
+        Mode::App => app_rows(snapshot, state, &matches, filtering),
+        Mode::Tree => tree_rows(snapshot, state, matches, filtering),
         Mode::List => {
             let mut rows: Vec<_> = matches
                 .iter()
                 .enumerate()
                 .filter(|&(_, matched)| *matched)
-                .map(|(index, _)| Row::process(index, snapshot, None, &state.etw))
+                .map(|(index, _)| Row::process(index, snapshot, None, state))
                 .collect();
             sort_rows(&mut rows, snapshot, state, |row| row);
             rows
@@ -503,12 +518,7 @@ fn tree_rows(
         .enumerate()
         .filter(|(i, _)| included[*i])
     {
-        let row = Row::process(
-            index,
-            snapshot,
-            parent.map(|i| processes[i].key),
-            &state.etw,
-        );
+        let row = Row::process(index, snapshot, parent.map(|i| processes[i].key), state);
         if let Some(parent) = parent {
             children[parent].push(row);
         } else {
@@ -538,7 +548,106 @@ fn tree_rows(
     rows
 }
 
-fn matches_filter(process: &ProcessStats, query: &str, users: &UserMap) -> bool {
+/// The search text split into plain text and the `session:<n>` and `user:<name>` tokens.
+///
+/// `user:` takes the rest of the word, or a quoted text when the name has spaces
+/// (`user:"NT AUTHORITY\SYSTEM"`). Several tokens of one kind are alternatives; the kinds and
+/// the plain text must all match. A token without a value is ignored while it is typed and
+/// `session:` followed by something that is not a number is plain text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedFilter {
+    /// Case-folded plain text; empty when there is none.
+    pub text: String,
+    pub sessions: Vec<u32>,
+    /// Case-folded user names (substrings of `DOMAIN\user`).
+    pub users: Vec<String>,
+}
+
+impl ParsedFilter {
+    pub fn parse(input: &str) -> Self {
+        let mut parsed = Self::default();
+        let mut words = Vec::new();
+        let mut rest = input.trim();
+        let mut tokens = false;
+        while !rest.is_empty() {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let word = &rest[..end];
+            let mut consumed = end;
+            if let Some(value) = strip_prefix_ignore_case(word, "session:") {
+                if value.is_empty() {
+                    tokens = true;
+                } else if let Ok(id) = value.parse::<u32>() {
+                    parsed.sessions.push(id);
+                    tokens = true;
+                } else {
+                    words.push(word);
+                }
+            } else if let Some(value) = strip_prefix_ignore_case(word, "user:") {
+                tokens = true;
+                let value = if value.starts_with('"') {
+                    // The quoted name may contain spaces: take everything up to the closing quote.
+                    let tail = &rest["user:\"".len()..];
+                    let close = tail.find('"').unwrap_or(tail.len());
+                    consumed = ("user:\"".len() + close + 1).min(rest.len());
+                    &tail[..close]
+                } else {
+                    value
+                };
+                let value = value.trim();
+                if !value.is_empty() {
+                    parsed.users.push(value.to_lowercase());
+                }
+            } else {
+                words.push(word);
+            }
+            rest = rest[consumed..].trim_start();
+        }
+        parsed.text = if tokens {
+            words.join(" ").to_lowercase()
+        } else {
+            input.trim().to_lowercase()
+        };
+        parsed
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.sessions.is_empty() && self.users.is_empty()
+    }
+}
+
+fn strip_prefix_ignore_case<'a>(word: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = word.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &word[prefix.len()..])
+}
+
+/// The search token that shows only the processes of `session`.
+pub fn session_token(session: u32) -> String {
+    format!("session:{session}")
+}
+
+/// The search token that shows only the processes of `user`.
+pub fn user_token(user: &str) -> String {
+    if user.contains(char::is_whitespace) {
+        format!("user:\"{user}\"")
+    } else {
+        format!("user:{user}")
+    }
+}
+
+fn matches_filter(process: &ProcessStats, filter: &ParsedFilter, users: &UserMap) -> bool {
+    if !filter.sessions.is_empty() && !filter.sessions.contains(&process.session_id) {
+        return false;
+    }
+    if !filter.users.is_empty() {
+        let Some(user) = users.get(&process.key).map(|user| user.to_lowercase()) else {
+            return false;
+        };
+        if !filter.users.iter().any(|wanted| user.contains(wanted)) {
+            return false;
+        }
+    }
+    let query = filter.text.as_str();
     if query.is_empty() {
         return true;
     }
@@ -566,6 +675,7 @@ struct AppGroup {
 }
 
 fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering: bool) -> Vec<Row> {
+    let cpu_scale = cpu_scale(snapshot, state);
     let mut groups = HashMap::<_, AppGroup>::new();
     for (index, process) in snapshot.processes.iter().enumerate() {
         let key = snapshot
@@ -577,14 +687,14 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
                 .processes
                 .binary_search_by_key(&key.pid, |p| p.key.pid)
                 .unwrap_or(index);
-            let mut root = Row::process(root_index, snapshot, None, &state.etw);
+            let mut root = Row::process(root_index, snapshot, None, state);
             root.values = Values::default();
             AppGroup {
                 root,
                 members: Vec::new(),
             }
         });
-        group.root.values.add(process, &state.etw);
+        group.root.values.add(process, &state.etw, cpu_scale);
         group.members.push(index);
     }
 
@@ -636,7 +746,7 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
                 let mut children: Vec<_> = group
                     .members
                     .into_iter()
-                    .map(|index| Row::process(index, snapshot, group.root.key, &state.etw))
+                    .map(|index| Row::process(index, snapshot, group.root.key, state))
                     .collect();
                 sort_rows(&mut children, snapshot, state, |row| row);
                 rows.push(group.root);
@@ -1220,6 +1330,116 @@ pub(crate) mod tests {
         assert_eq!(rows.items[2].parent, rows.items[1].key);
         state.filter = "21".into();
         assert_eq!(pids(&build_rows(&snap, &state)), [12, 210]);
+    }
+
+    #[test]
+    fn the_filter_parser_splits_tokens_from_plain_text() {
+        let parse = ParsedFilter::parse;
+        assert_eq!(parse("  Chrome  ").text, "chrome");
+        assert!(parse("   ").is_empty());
+        let both = parse("session:1 Foo user:bob bar");
+        assert_eq!(both.sessions, [1]);
+        assert_eq!(both.users, ["bob"]);
+        assert_eq!(both.text, "foo bar");
+        let quoted = parse(r#"USER:"NT Authority\System" svc"#);
+        assert_eq!(quoted.users, [r"nt authority\system"]);
+        assert_eq!(quoted.text, "svc");
+        assert_eq!(parse("user:\"a b").users, ["a b"]);
+        // Several tokens of one kind are alternatives.
+        assert_eq!(parse("session:0 session:2").sessions, [0, 2]);
+        // An unfinished token constrains nothing; a bad session number is plain text.
+        assert!(parse("session: user:").is_empty());
+        let bad = parse("session:x");
+        assert!(bad.sessions.is_empty());
+        assert_eq!(bad.text, "session:x");
+        // Without a token the text is kept as typed, spaces inside included.
+        assert_eq!(parse("a  b").text, "a  b");
+        assert_eq!(user_token(r"PC\bob"), r"user:PC\bob");
+        assert_eq!(
+            user_token(r"NT AUTHORITY\SYSTEM"),
+            r#"user:"NT AUTHORITY\SYSTEM""#
+        );
+        assert_eq!(parse(&user_token(r"NT AUTHORITY\SYSTEM")).users.len(), 1);
+        assert_eq!(parse(&session_token(3)).sessions, [3]);
+    }
+
+    #[test]
+    fn session_and_user_filters_combine_with_plain_text() {
+        let mut a = process(10, "alpha.exe");
+        a.session_id = 0;
+        let mut b = process(20, "beta.exe");
+        b.session_id = 1;
+        let mut c = process(30, "alpha2.exe");
+        c.session_id = 1;
+        let mut users = UserMap::new();
+        users.insert(a.key, Arc::from(r"NT AUTHORITY\SYSTEM"));
+        users.insert(b.key, Arc::from(r"PC\bob"));
+        users.insert(c.key, Arc::from(r"PC\alice"));
+        let snap = snapshot(vec![a, b, c]);
+        let mut state = ViewState {
+            mode: Mode::List,
+            users: Arc::new(users),
+            ..ViewState::default()
+        };
+        let pids_for = |state: &ViewState| {
+            let mut found = pids(&build_rows(&snap, state));
+            found.sort_unstable();
+            found
+        };
+        state.filter = "session:1".into();
+        assert_eq!(pids_for(&state), [20, 30]);
+        state.filter = "session:0 session:1".into();
+        assert_eq!(pids_for(&state), [10, 20, 30]);
+        state.filter = "session:1 alpha".into();
+        assert_eq!(pids_for(&state), [30]);
+        state.filter = "user:bob".into();
+        assert_eq!(pids_for(&state), [20]);
+        state.filter = r#"user:"nt authority""#.into();
+        assert_eq!(pids_for(&state), [10]);
+        state.filter = "user:bob session:1 user:ali".into();
+        assert_eq!(pids_for(&state), [20, 30]);
+        state.filter = "user:ali session:0".into();
+        assert!(pids_for(&state).is_empty());
+        state.filter = "session:7".into();
+        assert!(pids_for(&state).is_empty());
+        // Plain search still matches the user name and the process name.
+        state.filter = "bob".into();
+        assert_eq!(pids_for(&state), [20]);
+        state.filter = "alpha".into();
+        assert_eq!(pids_for(&state), [10, 30]);
+        assert_eq!(build_rows(&snap, &state).matched_processes, 2);
+    }
+
+    #[test]
+    fn per_core_cpu_scales_the_displayed_value_but_not_the_heat_share() {
+        let mut busy = process(10, "busy.exe");
+        busy.cpu_percent = 12.5;
+        let mut idle = process(20, "idle.exe");
+        idle.cpu_percent = 1.0;
+        let mut snap = snapshot(vec![busy, idle]);
+        snap.system.cpu.per_core_percent = vec![0.0; 8].into_boxed_slice();
+        let mut state = ViewState {
+            mode: Mode::List,
+            sort: Sort {
+                column: Column::Cpu,
+                descending: true,
+            },
+            ..ViewState::default()
+        };
+        let total = build_rows(&snap, &state);
+        assert_eq!(pids(&total), [10, 20]);
+        assert_eq!(total.items[0].values.cpu, 12.5);
+        state.cpu_per_core = true;
+        let per_core = build_rows(&snap, &state);
+        assert_eq!(pids(&per_core), [10, 20]);
+        assert_eq!(per_core.items[0].values.cpu, 100.0);
+        assert_eq!(per_core.items[1].values.cpu, 8.0);
+        assert_eq!(per_core.items[0].values.cpu_share, 12.5);
+        // Groups sum the scaled values.
+        state.mode = Mode::App;
+        let apps = build_rows(&snap, &state);
+        let sum: f64 = apps.items.iter().map(|row| row.values.cpu).sum();
+        assert_eq!(sum, 108.0);
     }
 
     #[test]

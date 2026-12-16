@@ -167,6 +167,13 @@ pub struct MemoryStats {
     /// Pages read from disk per second to resolve page faults ("hard faults").
     /// `None` until a rate can be computed (first sample, or the counter is missing).
     pub hard_faults_per_sec: Option<f64>,
+    /// Paging file space in use, summed over all paging files. Zero with
+    /// `pagefile_total` when the system has no paging file or it cannot be read.
+    pub pagefile_used: u64,
+    /// Highest paging file use since boot, summed over all paging files.
+    pub pagefile_peak: u64,
+    /// Total size of all paging files.
+    pub pagefile_total: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -250,6 +257,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Number of logical processors (at least 1), as seen by the per-core CPU graphs.
+    pub fn logical_processors(&self) -> u32 {
+        u32::try_from(self.system.cpu.per_core_percent.len())
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+
+    /// Factor that turns `ProcessStats::cpu_percent` (share of the whole machine) into the
+    /// displayed value: 1 as Windows does, or the logical processor count when 100% means
+    /// one fully used logical core.
+    pub fn cpu_scale(&self, per_core: bool) -> f32 {
+        if per_core {
+            self.logical_processors() as f32
+        } else {
+            1.0
+        }
+    }
+
     /// Looks a process up by PID (binary search: `processes` is sorted by PID).
     pub fn process(&self, pid: u32) -> Option<&ProcessStats> {
         self.processes

@@ -274,6 +274,7 @@ const COMMANDS: &[(Command, Key)] = &[
     (Command::CopyCommandLine, Key::CopyCommandLine),
     (Command::CreateMemoryDump, Key::CreateMemoryDump),
     (Command::TogglePerCoreCpu, Key::PalettePerCore),
+    (Command::ToggleCpuPercentPerCore, Key::CpuPercentPerCore),
 ];
 
 fn search(query: &str, snapshot: Option<&Snapshot>, context: &PaintContext<'_>) -> Vec<Row> {

@@ -38,9 +38,9 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ### 0.2 Banco di misura
 
-- [x] Comando `cargo xtask bench` che misura il tempo fino al primo frame (dall'ora di creazione del processo al primo `Present`)
+- [x] Comando `cargo xtask bench` che misura il tempo fino al primo frame (dall'avvio del processo alla prima finestra visibile; il primo `Present` non è osservabile dall'esterno senza strumentare il programma)
 - [x] Misurare RAM privata e CPU media su 60 secondi di funzionamento
-- [x] Registrare gli stessi valori per `taskmgr.exe` come riferimento in `docs/bench.md` (42 ms, 40 MB privati, 0,57% CPU)
+- [x] Registrare gli stessi valori per `taskmgr.exe` come riferimento in `docs/bench.md` (misura del 2026-12-16: 42 ms, 40,7 MB privati, 0,25% CPU media; la prima misura della fase 0 dava 0,57%)
 
 ## Fase 1 — Motore di raccolta dati (`rtm-core`)
 

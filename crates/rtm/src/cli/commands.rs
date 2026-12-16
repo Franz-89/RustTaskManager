@@ -15,7 +15,7 @@ use rtm_core::{
     actions,
     apps::{assign_app_roots, main_windows},
     details::DetailsWorker,
-    export::{snapshot_to_json, snapshot_to_text, write_json_string},
+    export::{snapshot_to_json_with, snapshot_to_text_with, write_json_string},
     files::{FileUser, FileUserKind, file_users},
     model::{ProcessKey, ProcessStats, SamplingMode, Snapshot},
     ports::{PortOwner, Protocol, TcpState, port_owners},
@@ -173,7 +173,7 @@ pub fn is_confirmation_yes(input: &str) -> bool {
 }
 
 /// Formats `rtm list` output as a plain-text aligned table.
-pub fn format_list_text(rows: &[&ProcessStats]) -> String {
+pub fn format_list_text(rows: &[&ProcessStats], cpu_scale: f32) -> String {
     let mut out = String::with_capacity(128 + rows.len() * 80);
     let _ = writeln!(
         out,
@@ -185,7 +185,7 @@ pub fn format_list_text(rows: &[&ProcessStats]) -> String {
             out,
             "{:>7}  {:>5.1}%  {:>10}  {:>11}  {:>7}  {}",
             p.key.pid,
-            sanitize_f32(p.cpu_percent),
+            sanitize_f32(p.cpu_percent * cpu_scale),
             format_bytes(p.private_bytes),
             format_rate(total_io_rate(p)),
             p.thread_count,
@@ -201,6 +201,7 @@ pub fn format_list_json(
     total_processes: usize,
     sort: SortBy,
     elapsed: Duration,
+    cpu_scale: f32,
 ) -> String {
     let mut out = String::with_capacity(256 + rows.len() * 200);
     out.push_str("{\n  \"sort\": ");
@@ -225,7 +226,7 @@ pub fn format_list_json(
             let _ = write!(
                 out,
                 ", \"cpu_percent\": {:.2}, \"private_bytes\": {}, \"working_set_bytes\": {}, \"io_bytes_per_sec\": {:.2}, \"io_read_bytes_per_sec\": {:.2}, \"io_write_bytes_per_sec\": {:.2}, \"thread_count\": {}, \"handle_count\": {}, \"suspended\": {} }}",
-                sanitize_f32(p.cpu_percent),
+                sanitize_f32(p.cpu_percent * cpu_scale),
                 p.private_bytes,
                 p.working_set,
                 total_io_rate(p),
@@ -398,10 +399,11 @@ pub fn exec_list(args: &ListArgs, io: &mut impl CliIo) -> u8 {
     } else {
         snapshot.processes.iter().filter(|p| p.key.pid != 0).count()
     };
+    let cpu_scale = snapshot.cpu_scale(args.per_core);
     let output = if args.json {
-        format_list_json(&rows, total, args.sort, snapshot.elapsed)
+        format_list_json(&rows, total, args.sort, snapshot.elapsed, cpu_scale)
     } else {
-        format_list_text(&rows)
+        format_list_text(&rows, cpu_scale)
     };
     if let Err(err) = io.write_stdout(&output) {
         let _ = io.write_stderr(&format!("Write error: {err}\n"));
@@ -595,9 +597,9 @@ pub fn exec_export(args: &ExportArgs, io: &mut impl CliIo) -> u8 {
     };
     let lookup = |key: ProcessKey| details_worker.as_ref().and_then(|worker| worker.get(&key));
     let output = if args.json {
-        snapshot_to_json(&snapshot, lookup)
+        snapshot_to_json_with(&snapshot, lookup, args.per_core)
     } else {
-        snapshot_to_text(&snapshot, lookup)
+        snapshot_to_text_with(&snapshot, lookup, args.per_core)
     };
 
     if let Some(out_path) = &args.out {
@@ -1101,14 +1103,18 @@ mod tests {
     #[test]
     fn json_formatters_emit_expected_shape_and_escape_strings() {
         let p = make_proc(42, 4, 999, "weird\"app\\1.exe", 12.5, 4096, 128.0);
-        let list_json = format_list_json(&[&p], 10, SortBy::Cpu, Duration::from_millis(500));
+        let list_json = format_list_json(&[&p], 10, SortBy::Cpu, Duration::from_millis(500), 1.0);
         assert_valid_json(&list_json);
         assert!(list_json.contains("\"sort\": \"cpu\""));
         assert!(list_json.contains("\"total_processes\": 10"));
         assert!(list_json.contains("\"name\": \"weird\\\"app\\\\1.exe\""));
         assert!(list_json.contains("\"cpu_percent\": 12.50"));
+        let per_core = format_list_json(&[&p], 10, SortBy::Cpu, Duration::ZERO, 4.0);
+        assert!(per_core.contains("\"cpu_percent\": 50.00"));
+        assert!(format_list_text(&[&p], 4.0).contains(" 50.0%"));
+        assert!(format_list_text(&[&p], 1.0).contains(" 12.5%"));
 
-        let empty_list = format_list_json(&[], 0, SortBy::Pid, Duration::ZERO);
+        let empty_list = format_list_json(&[], 0, SortBy::Pid, Duration::ZERO, 1.0);
         assert_valid_json(&empty_list);
 
         let user = FileUser {

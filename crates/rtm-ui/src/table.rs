@@ -78,6 +78,8 @@ pub struct PaintContext<'a> {
     pub language: Language,
     pub numbers: &'a NumberFormat,
     pub dpi: Dpi,
+    /// Process CPU is shown as 100% = one logical core.
+    pub cpu_per_core: bool,
 }
 
 #[derive(Default)]
@@ -1092,7 +1094,7 @@ impl Table {
                 paint_name(gfx, context, rect, row, process)?;
             } else {
                 let heat = match cell.column {
-                    Column::Cpu => row.values.cpu / HEAT_CPU,
+                    Column::Cpu => row.values.cpu_share / HEAT_CPU,
                     Column::Memory if snapshot.system.memory.physical_total > 0 => {
                         row.values.memory as f64
                             / (snapshot.system.memory.physical_total as f64 * HEAT_MEMORY)

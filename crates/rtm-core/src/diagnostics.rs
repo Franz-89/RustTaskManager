@@ -57,6 +57,12 @@ pub const MEMORY_LOW_PERCENT: f32 = 10.0;
 pub const MEMORY_CRITICAL_PERCENT: f32 = 5.0;
 /// Hard faults (pages read from disk) per second at or above this rate.
 pub const HEAVY_PAGING_PER_SEC: f64 = 500.0;
+/// Paging file use at or above this share of its total size...
+pub const PAGEFILE_HIGH_PERCENT: f32 = 80.0;
+/// ...keeps an active finding alive down to this share (hysteresis).
+pub const PAGEFILE_KEEP_PERCENT: f32 = 70.0;
+/// ...and must hold this long, together with a high hard fault rate.
+pub const PAGEFILE_SUSTAIN: Duration = Duration::from_secs(60);
 /// Disk active time at or above this share.
 pub const DISK_BUSY_PERCENT: f32 = 95.0;
 /// GPU utilization at or above this share.
@@ -100,6 +106,13 @@ pub enum FindingKind {
     MemoryLow { available_percent: f32 },
     /// The system reads many pages from disk.
     HeavyPaging { faults_per_sec: f64 },
+    /// The paging file is nearly full while the system reads many pages from disk.
+    PagefilePressure {
+        used_percent: f32,
+        used: u64,
+        total: u64,
+        faults_per_sec: f64,
+    },
     /// A disk is busy almost all the time.
     DiskBusy { disk: Arc<str>, active_percent: f32 },
     /// A GPU is busy almost all the time.
@@ -390,6 +403,7 @@ pub struct DiagnosticsEngine {
     commit: Cond,
     memory_low: Cond,
     paging: Cond,
+    pagefile: Cond,
     disks: HashMap<Arc<str>, (Cond, u64)>,
     gpus: HashMap<Arc<str>, (Cond, u64)>,
     /// Engine time of the last growth sample.
@@ -427,6 +441,7 @@ impl DiagnosticsEngine {
             commit: Cond::default(),
             memory_low: Cond::default(),
             paging: Cond::default(),
+            pagefile: Cond::default(),
             disks: HashMap::new(),
             gpus: HashMap::new(),
             last_sample: None,
@@ -502,6 +517,40 @@ impl DiagnosticsEngine {
             _ => Obs::Clear,
         };
         book.drive(&mut self.paging, obs, SYSTEM_SUSTAIN);
+
+        // A nearly full paging file alone is harmless: it matters when the system
+        // is also reading pages back from disk. Once active, the finding is kept
+        // at lower levels so a value near a threshold does not make it flap.
+        let active = self.pagefile.active.is_some();
+        let (use_floor, fault_floor) = if active {
+            (PAGEFILE_KEEP_PERCENT, HEAVY_PAGING_PER_SEC / 2.0)
+        } else {
+            (PAGEFILE_HIGH_PERCENT, HEAVY_PAGING_PER_SEC)
+        };
+        let obs = match (memory.hard_faults_per_sec, memory.pagefile_total) {
+            (Some(faults_per_sec), total) if total > 0 => {
+                let used_percent = (memory.pagefile_used as f64 / total as f64 * 100.0) as f32;
+                if used_percent >= use_floor && faults_per_sec >= fault_floor {
+                    Obs::Holds(
+                        FindingKind::PagefilePressure {
+                            used_percent,
+                            used: memory.pagefile_used,
+                            total,
+                            faults_per_sec,
+                        },
+                        if used_percent >= COMMIT_CRITICAL_PERCENT {
+                            Severity::High
+                        } else {
+                            Severity::Warning
+                        },
+                    )
+                } else {
+                    Obs::Clear
+                }
+            }
+            _ => Obs::Clear,
+        };
+        book.drive(&mut self.pagefile, obs, PAGEFILE_SUSTAIN);
 
         let pass = self.pass;
         for disk in system.disks.iter() {
@@ -1158,6 +1207,79 @@ mod tests {
             h.engine.findings()[0].kind,
             FindingKind::HeavyPaging { faults_per_sec } if faults_per_sec == 800.0
         ));
+    }
+
+    fn pagefile(
+        used_percent: u64,
+        rate: Option<f64>,
+    ) -> impl FnMut(&mut SystemStats, u32) -> Vec<ProcessStats> {
+        move |s, _| {
+            s.memory.pagefile_total = 100 * 1024 * MB;
+            s.memory.pagefile_used = used_percent * 1024 * MB;
+            s.memory.hard_faults_per_sec = rate;
+            Vec::new()
+        }
+    }
+
+    /// The pagefile findings only: a high hard fault rate also raises HeavyPaging.
+    fn pressure(h: &Harness) -> Vec<&Finding> {
+        h.engine
+            .findings()
+            .iter()
+            .filter(|f| matches!(f.kind, FindingKind::PagefilePressure { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn pagefile_pressure_needs_both_signals_for_a_minute() {
+        let mut h = Harness::new();
+        // Full paging file but no reads, then reads but a roomy paging file.
+        h.run(90, pagefile(95, Some(10.0)));
+        h.run(90, pagefile(50, Some(900.0)));
+        h.run(90, pagefile(95, None));
+        assert!(pressure(&h).is_empty());
+        h.run(60, pagefile(85, Some(800.0)));
+        assert!(pressure(&h).is_empty(), "59 s are not enough");
+        h.run(2, pagefile(85, Some(800.0)));
+        let found = pressure(&h);
+        assert_eq!(found.len(), 1);
+        assert!(matches!(
+            found[0].kind,
+            FindingKind::PagefilePressure { used_percent, faults_per_sec, total, .. }
+                if (used_percent - 85.0).abs() < 0.01 && faults_per_sec == 800.0
+                    && total == 100 * 1024 * MB
+        ));
+        assert_eq!(found[0].severity, Severity::Warning);
+        h.run(1, pagefile(96, Some(800.0)));
+        assert_eq!(pressure(&h)[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn pagefile_pressure_has_hysteresis_and_resolves() {
+        let mut h = Harness::new();
+        h.run(62, pagefile(85, Some(800.0)));
+        assert_eq!(pressure(&h).len(), 1);
+        // Between the keep and enter levels the finding stays active.
+        h.run(60, pagefile(75, Some(300.0)));
+        assert!(pressure(&h)[0].ended.is_none());
+        // Below the keep level it resolves after the clear delay.
+        h.run(16, pagefile(60, Some(300.0)));
+        assert!(pressure(&h)[0].ended.is_some());
+        // The same middle values do not start a new finding.
+        h.run(120, pagefile(75, Some(300.0)));
+        assert_eq!(pressure(&h).len(), 1);
+    }
+
+    #[test]
+    fn no_pagefile_is_never_pressure() {
+        let mut h = Harness::new();
+        h.run(120, |s, _| {
+            s.memory.pagefile_total = 0;
+            s.memory.pagefile_used = 0;
+            s.memory.hard_faults_per_sec = Some(900.0);
+            Vec::new()
+        });
+        assert!(pressure(&h).is_empty());
     }
 
     fn busy_devices(s: &mut SystemStats, _: u32) -> Vec<ProcessStats> {
