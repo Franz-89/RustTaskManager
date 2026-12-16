@@ -6,9 +6,9 @@ PackageLocale: en-US
 Publisher: Franz-89
 PublisherUrl: https://github.com/Franz-89
 PackageName: RustTaskManager
-PackageUrl: https://github.com/Franz-89/RustTaskManager
+PackageUrl: https://github.com/Franz-89/RustTaskManager-releases
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/Franz-89/RustTaskManager/blob/main/LICENSE-MIT
+LicenseUrl: https://github.com/Franz-89/RustTaskManager-releases/blob/main/LICENSE-MIT
 ShortDescription: Lightweight native task manager for Windows, written in Rust.
 Description: A fast, low-memory task manager for Windows 10 and 11 with process, performance, diagnosis, startup and services views, a command palette and a command-line interface.
 Moniker: rtm

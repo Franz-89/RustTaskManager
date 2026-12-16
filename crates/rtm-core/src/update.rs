@@ -3,29 +3,37 @@
 //! The request goes to `api.github.com` only, with a generic `User-Agent`
 //! (`RustTaskManager/<version>`) and no other identifying data. Nothing is downloaded or
 //! installed: the answer is compared with the running version, and the caller shows a link to
-//! the release page. The repository may be private (then GitHub answers 404 to unauthenticated
-//! requests, reported as [`UpdateError::NotAvailable`]).
+//! the release page. The source repository is private: releases are published to a separate
+//! public repository that holds release assets only. While that repository has no release,
+//! GitHub answers 404, reported as [`UpdateError::NotAvailable`].
 
 use std::{fmt, io};
 
 use crate::{net::http_get, security::json::Json};
 
+/// The public repository that hosts the releases. Change the name here only.
+macro_rules! releases_repo {
+    () => {
+        "Franz-89/RustTaskManager-releases"
+    };
+}
+
 /// The API host.
 pub const HOST: &str = "api.github.com";
-/// The "latest release" endpoint of this project.
-pub const PATH: &str = "/repos/Franz-89/RustTaskManager/releases/latest";
+/// The "latest release" endpoint of the public releases repository.
+pub const PATH: &str = concat!("/repos/", releases_repo!(), "/releases/latest");
 /// The daily check is repeated at most this often (seconds).
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const MAX_BODY: usize = 1024 * 1024;
 /// The only place a release link may point to.
-const URL_PREFIX: &str = "https://github.com/";
+const URL_PREFIX: &str = concat!("https://github.com/", releases_repo!(), "/");
 
 /// The latest published release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     /// The tag without a leading `v` (for example `1.2.0`).
     pub version: String,
-    /// The release page (`html_url`), always under `https://github.com/`.
+    /// The release page (`html_url`), always under the releases repository.
     pub url: String,
 }
 
@@ -39,7 +47,7 @@ pub enum Outcome {
 /// Why a check produced no answer.
 #[derive(Debug)]
 pub enum UpdateError {
-    /// No release information is public (HTTP 404, for example a private repository).
+    /// No release information is public (HTTP 404, for example no release published yet).
     NotAvailable,
     /// Another HTTP status.
     Status(u16),
@@ -147,8 +155,8 @@ pub fn is_due(last_check_secs: u64, now_secs: u64) -> bool {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r#"{"url":"https://api.github.com/repos/Franz-89/RustTaskManager/releases/1",
-        "html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0",
+    const SAMPLE: &str = r#"{"url":"https://api.github.com/repos/Franz-89/RustTaskManager-releases/releases/1",
+        "html_url":"https://github.com/Franz-89/RustTaskManager-releases/releases/tag/v1.2.0",
         "tag_name":"v1.2.0","name":"1.2.0","draft":false,"prerelease":false,
         "assets":[{"name":"RustTaskManager-1.2.0-x64.zip","size":123}]}"#;
 
@@ -181,7 +189,7 @@ mod tests {
         assert_eq!(release.version, "1.2.0");
         assert_eq!(
             release.url,
-            "https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0"
+            "https://github.com/Franz-89/RustTaskManager-releases/releases/tag/v1.2.0"
         );
     }
 
@@ -189,12 +197,33 @@ mod tests {
     fn rejects_bad_documents_and_foreign_links() {
         assert!(parse_release("[]").is_err());
         assert!(parse_release(r#"{"tag_name":"v1"}"#).is_err());
-        assert!(parse_release(r#"{"html_url":"https://github.com/x"}"#).is_err());
+        assert!(
+            parse_release(
+                r#"{"html_url":"https://github.com/Franz-89/RustTaskManager-releases/x"}"#
+            )
+            .is_err()
+        );
         assert!(
             parse_release(r#"{"tag_name":"v1.0","html_url":"https://evil.example/x"}"#).is_err()
         );
         assert!(
-            parse_release(r#"{"tag_name":"latest","html_url":"https://github.com/x"}"#).is_err()
+            parse_release(
+                r#"{"tag_name":"latest","html_url":"https://github.com/Franz-89/RustTaskManager-releases/x"}"#
+            )
+            .is_err()
+        );
+        // The private source repository and look-alike prefixes are not accepted link targets.
+        assert!(
+            parse_release(
+                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.0"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_release(
+                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager-releases-evil/x"}"#
+            )
+            .is_err()
         );
         assert!(parse_release("not json").is_err());
     }
@@ -232,8 +261,8 @@ mod tests {
         assert!(is_due(5000, 100));
     }
 
-    /// One real request to api.github.com (run with `--ignored`). Today the repository is
-    /// private, so unauthenticated requests get 404.
+    /// One real request to api.github.com (run with `--ignored`). Until the first release is
+    /// published the endpoint answers 404.
     #[test]
     #[ignore = "contacts api.github.com"]
     fn live_check_reaches_github() {
