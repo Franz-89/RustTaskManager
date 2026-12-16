@@ -72,6 +72,11 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME } else { $version = $env:INPUT_VERSION }
           $version = $version -replace '^v', ''
           if ($version -notmatch '^[0-9][0-9A-Za-z.+-]*$') { throw "invalid version '$version'" }
+          # The binary reports CARGO_PKG_VERSION (About, update check): it must match the tag.
+          $cargo = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargo) { throw 'no version found in Cargo.toml' }
+          $crateVersion = $cargo.Matches[0].Groups[1].Value
+          if ($crateVersion -ne $version) { throw "release version $version does not match Cargo.toml version $crateVersion" }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Build rtm.exe (${{ matrix.triple }})
