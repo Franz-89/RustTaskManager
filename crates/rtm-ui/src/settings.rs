@@ -32,6 +32,8 @@ pub struct Settings {
     pub record_in_background: bool,
     /// Services tab: hide the services of Windows.
     pub services_non_microsoft: bool,
+    /// Height of the process details pane in DIPs; 0 is the default height.
+    pub details_height: u16,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             minimize_to_tray: false,
             record_in_background: false,
             services_non_microsoft: false,
+            details_height: 0,
         }
     }
 }
@@ -118,6 +121,11 @@ impl Settings {
                     }
                 }
                 ("view", "descending") => set_bool(&mut settings.sort.descending, value),
+                ("view", "details_height") => {
+                    if let Ok(height) = value.parse::<u16>() {
+                        settings.details_height = height.min(2000);
+                    }
+                }
                 ("view", "refresh_ms") => {
                     if let Some(refresh) = value.parse().ok().and_then(Refresh::from_millis) {
                         settings.refresh = refresh;
@@ -194,11 +202,12 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
             self.refresh.millis(),
+            self.details_height,
             u8::from(self.skip_end_task_confirmation),
             u8::from(self.always_on_top),
             u8::from(self.compact_mode),
@@ -294,6 +303,7 @@ mod tests {
             minimize_to_tray: true,
             record_in_background: true,
             services_non_microsoft: true,
+            details_height: 312,
             ..Settings::default()
         };
         settings.columns.swap(0, 3);

@@ -25,7 +25,7 @@ RustTaskManager (rtm) — lightweight Windows task manager
 
 USAGE:
     rtm                                          Launch the graphical interface
-    rtm list [--sort cpu|mem|io|name|pid] [--top N] [--json]
+    rtm list [--sort cpu|mem|io|name|pid] [--top N] [--all] [--json]
     rtm kill <name|pid> [--tree] [--force] [--yes]
     rtm who-uses <file> [--json]
     rtm port <number> [--json]
@@ -36,6 +36,7 @@ COMMANDS:
     list        Sample processes over 500 ms and print CPU, memory, and I/O usage.
                 --sort <col>  Sort by cpu (default), mem, io, name, or pid.
                 --top <N>     Show only the first N processes.
+                --all         Include the System Idle Process (pid 0), hidden by default.
                 --json        Emit JSON instead of a table.
 
     kill        Close or terminate processes matching a PID or image name
@@ -161,6 +162,15 @@ mod tests {
         );
         assert_eq!(code, EXIT_USAGE);
         assert!(io.stderr.contains("Usage error"));
+    }
+
+    #[test]
+    fn unknown_bare_word_is_a_usage_error_not_a_gui_launch() {
+        assert!(is_cli_invocation(Some(OsStr::new("lst"))));
+        let mut io = MockIo::default();
+        let code = dispatch(&[OsString::from("lst")], &mut io);
+        assert_eq!(code, EXIT_USAGE);
+        assert!(io.stderr.contains("unknown command"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use super::View;
 use crate::{
     commands::{Command, Navigation},
+    details_pane::DetailsPane,
     gfx::{Graphics, TextStyle},
     metrics::{self as m, Dpi, Point, Rect},
     table::{Modifiers, MouseEvent, PaintContext, Response, Table},
@@ -17,6 +18,8 @@ pub struct ProcessView {
     snapshot: Option<Arc<Snapshot>>,
     bounds: Rect,
     segment_widths: [f32; 3],
+    /// The details pane docked at the bottom (closed until asked for).
+    pub(crate) pane: DetailsPane,
 }
 
 impl ProcessView {
@@ -27,7 +30,14 @@ impl ProcessView {
             snapshot: None,
             bounds: Rect::default(),
             segment_widths: [64.0; 3],
+            pane: DetailsPane::new(0.0),
         }
+    }
+
+    /// Places the table again (after the details pane opened, closed or was resized).
+    pub(crate) fn relayout(&mut self) {
+        let bounds = self.bounds;
+        self.layout(bounds, Dpi::new(0));
     }
 
     pub fn measure_controls(
@@ -39,6 +49,7 @@ impl ProcessView {
             self.segment_widths[i] =
                 gfx.measure(language.get(mode.label()), TextStyle::Body)? + 2.0 * m::TAB_PAD;
         }
+        self.pane.measure_controls(gfx, language)?;
         Ok(())
     }
 
@@ -155,8 +166,14 @@ impl View for ProcessView {
     fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
         self.bounds = bounds;
         let top = bounds.top + m::MODE_HEIGHT + 2.0 * m::MODE_MARGIN;
+        let bottom = self.pane.layout(bounds);
         self.table.layout(
-            Rect::new(bounds.left, top, bounds.right, bounds.bottom.max(top)),
+            Rect::new(
+                bounds.left,
+                top,
+                bounds.right,
+                bottom.min(bounds.bottom).max(top),
+            ),
             &self.state,
             self.gpu_available(),
         );
@@ -190,10 +207,58 @@ impl View for ProcessView {
             )?;
         }
         self.table
-            .paint(gfx, context, self.snapshot.as_deref(), &self.state)
+            .paint(gfx, context, self.snapshot.as_deref(), &self.state)?;
+        self.pane.paint(gfx, context)
     }
 
     fn mouse(&mut self, event: MouseEvent) -> Response {
+        let height = self.pane.height();
+        if let Some(mut response) = self.pane.mouse(event, self.bounds.height()) {
+            if self.pane.height() != height {
+                self.relayout();
+            }
+            let outside = matches!(event, MouseEvent::Move(point) if !self.pane.contains(point));
+            if !outside {
+                // The pointer is in the pane: the table must not keep a stale hover.
+                if matches!(event, MouseEvent::Move(_)) {
+                    response.changed |=
+                        self.table.mouse(MouseEvent::Leave, &mut self.state).changed;
+                }
+                return response;
+            }
+            let table = self.mouse_below(event);
+            response.changed |= table.changed;
+            response.visible_changed |= table.visible_changed;
+            response.command = response.command.or(table.command);
+            return response;
+        }
+        self.mouse_below(event)
+    }
+
+    fn key(&mut self, key: Navigation, modifiers: Modifiers) -> Response {
+        let response = self.table.key(key, modifiers, &mut self.state);
+        self.finish_input(response)
+    }
+
+    fn on_snapshot(&mut self, snapshot: Arc<Snapshot>) {
+        if snapshot.mode != SamplingMode::Full {
+            return;
+        }
+        self.table.on_snapshot(&snapshot);
+        view_model::retain_live_keys(&mut self.state.expanded, &snapshot);
+        view_model::retain_live_keys(&mut self.state.filter_collapsed, &snapshot);
+        self.snapshot = Some(snapshot);
+        self.rebuild();
+    }
+
+    fn visible_process_keys(&self) -> Vec<ProcessKey> {
+        self.table.visible_process_keys()
+    }
+}
+
+impl ProcessView {
+    /// The mouse handling of the mode switch and the table.
+    fn mouse_below(&mut self, event: MouseEvent) -> Response {
         if let MouseEvent::Down(point, _) = event
             && let Some((mode, _)) = self.segments().find(|&(_, rect)| rect.contains(point))
         {
@@ -217,26 +282,6 @@ impl View for ProcessView {
             }
         }
         self.finish_input(response)
-    }
-
-    fn key(&mut self, key: Navigation, modifiers: Modifiers) -> Response {
-        let response = self.table.key(key, modifiers, &mut self.state);
-        self.finish_input(response)
-    }
-
-    fn on_snapshot(&mut self, snapshot: Arc<Snapshot>) {
-        if snapshot.mode != SamplingMode::Full {
-            return;
-        }
-        self.table.on_snapshot(&snapshot);
-        view_model::retain_live_keys(&mut self.state.expanded, &snapshot);
-        view_model::retain_live_keys(&mut self.state.filter_collapsed, &snapshot);
-        self.snapshot = Some(snapshot);
-        self.rebuild();
-    }
-
-    fn visible_process_keys(&self) -> Vec<ProcessKey> {
-        self.table.visible_process_keys()
     }
 }
 

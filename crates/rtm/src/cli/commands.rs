@@ -37,8 +37,12 @@ pub fn select_and_sort_processes(
     processes: &[ProcessStats],
     sort: SortBy,
     top: Option<usize>,
+    include_idle: bool,
 ) -> Vec<&ProcessStats> {
-    let mut rows: Vec<&ProcessStats> = processes.iter().collect();
+    let mut rows: Vec<&ProcessStats> = processes
+        .iter()
+        .filter(|p| include_idle || p.key.pid != 0)
+        .collect();
     rows.sort_by(|a, b| compare_processes(a, b, sort));
     if let Some(limit) = top {
         rows.truncate(limit);
@@ -369,9 +373,14 @@ pub fn exec_list(args: &ListArgs, io: &mut impl CliIo) -> u8 {
             return EXIT_ERROR;
         }
     };
-    let rows = select_and_sort_processes(&snapshot.processes, args.sort, args.top);
+    let rows = select_and_sort_processes(&snapshot.processes, args.sort, args.top, args.all);
+    let total = if args.all {
+        snapshot.processes.len()
+    } else {
+        snapshot.processes.iter().filter(|p| p.key.pid != 0).count()
+    };
     let output = if args.json {
-        format_list_json(&rows, snapshot.processes.len(), args.sort, snapshot.elapsed)
+        format_list_json(&rows, total, args.sort, snapshot.elapsed)
     } else {
         format_list_text(&rows)
     };
@@ -804,35 +813,53 @@ mod tests {
             make_proc(30, 4, 100, "Beta.exe", 15.0, 500, 200.0),
         ];
 
-        let by_cpu: Vec<u32> = select_and_sort_processes(&procs, SortBy::Cpu, Some(2))
+        let by_cpu: Vec<u32> = select_and_sort_processes(&procs, SortBy::Cpu, Some(2), true)
             .iter()
             .map(|p| p.key.pid)
             .collect();
         assert_eq!(by_cpu, vec![20, 30]);
 
-        let by_mem: Vec<u32> = select_and_sort_processes(&procs, SortBy::Mem, None)
+        let by_mem: Vec<u32> = select_and_sort_processes(&procs, SortBy::Mem, None, true)
             .iter()
             .map(|p| p.key.pid)
             .collect();
         assert_eq!(by_mem, vec![30, 10, 20]);
 
-        let by_io: Vec<u32> = select_and_sort_processes(&procs, SortBy::Io, None)
+        let by_io: Vec<u32> = select_and_sort_processes(&procs, SortBy::Io, None, true)
             .iter()
             .map(|p| p.key.pid)
             .collect();
         assert_eq!(by_io, vec![10, 30, 20]);
 
-        let by_name: Vec<u32> = select_and_sort_processes(&procs, SortBy::Name, None)
+        let by_name: Vec<u32> = select_and_sort_processes(&procs, SortBy::Name, None, true)
             .iter()
             .map(|p| p.key.pid)
             .collect();
         assert_eq!(by_name, vec![20, 30, 10]);
 
-        let by_pid: Vec<u32> = select_and_sort_processes(&procs, SortBy::Pid, Some(2))
+        let by_pid: Vec<u32> = select_and_sort_processes(&procs, SortBy::Pid, Some(2), true)
             .iter()
             .map(|p| p.key.pid)
             .collect();
         assert_eq!(by_pid, vec![10, 20]);
+    }
+
+    #[test]
+    fn idle_process_is_hidden_unless_all_is_requested() {
+        let procs = vec![
+            make_proc(0, 0, 100, "System Idle Process", 90.0, 0, 0.0),
+            make_proc(20, 4, 100, "alpha.exe", 25.0, 100, 50.0),
+        ];
+        let default: Vec<u32> = select_and_sort_processes(&procs, SortBy::Cpu, None, false)
+            .iter()
+            .map(|p| p.key.pid)
+            .collect();
+        assert_eq!(default, vec![20]);
+        let all: Vec<u32> = select_and_sort_processes(&procs, SortBy::Cpu, None, true)
+            .iter()
+            .map(|p| p.key.pid)
+            .collect();
+        assert_eq!(all, vec![0, 20]);
     }
 
     #[test]

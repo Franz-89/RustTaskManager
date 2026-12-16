@@ -62,3 +62,31 @@ jobs:
           cargo build --release -p rtm --quiet
           $size = (Get-Item target/release/rtm.exe).Length
           "rtm.exe: $([math]::Round($size / 1KB)) KB ($size bytes)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+  build-arm64:
+    name: Release build (ARM64, cross-compiled)
+    # The x64 runner cross-compiles for ARM64: its image ships the MSVC ARM64 build tools
+    # (VC.Tools.ARM64) and the Windows SDK. The exe cannot run here, so this only builds.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: install
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: aarch64-pc-windows-msvc
+          cache-key: arm64
+
+      - name: Release build (aarch64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          cargo build --release -p rtm --target aarch64-pc-windows-msvc --quiet
+          $exe = 'target/aarch64-pc-windows-msvc/release/rtm.exe'
+          $size = (Get-Item $exe).Length
+          "rtm.exe (ARM64): $([math]::Round($size / 1KB)) KB ($size bytes)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          # Machine type 0xAA64 in the PE header proves it is really an ARM64 binary.
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0xAA64) { throw ('unexpected PE machine type 0x{0:X4}' -f $machine) }

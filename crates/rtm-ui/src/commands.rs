@@ -150,6 +150,11 @@ pub enum Command {
     QueryPort,
     /// Close the "who uses" results.
     CloseWhoResults,
+    /// Search the handles of every process for the text typed in the Diagnosis tab (or run
+    /// the "who uses" query when the text is a file).
+    FindHandles,
+    /// Close this handle of this process, after a confirmation.
+    CloseHandle(ProcessKey, u64),
     /// Enable or disable the selected startup entry.
     StartupToggle,
     /// Jump from a startup entry that is a service to the Services tab.
@@ -171,6 +176,15 @@ pub enum Command {
     SessionLogoff(u32),
     RememberRule,
     ShowRules,
+    // Phase 5: details pane, VirusTotal and export.
+    /// Open the details pane for the focused process.
+    ShowDetails,
+    CloseDetails,
+    DetailsSubTab(crate::details_pane::SubTab),
+    CheckVirusTotal,
+    OpenVirusTotalReport,
+    VirusTotalSettings,
+    ExportSnapshot,
 }
 
 impl Command {

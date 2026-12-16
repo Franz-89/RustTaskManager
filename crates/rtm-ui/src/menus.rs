@@ -105,6 +105,12 @@ impl Menu {
             },
         );
         menu.push(lang.get(Key::RulesMenu), Command::ShowRules, 0);
+        menu.push(
+            lang.get(Key::VirusTotalMenu),
+            Command::VirusTotalSettings,
+            0,
+        );
+        menu.push(lang.get(Key::ExportMenu), Command::ExportSnapshot, 0);
         let listed: Vec<&SessionInfo> = state
             .sessions
             .iter()
@@ -224,6 +230,12 @@ impl Menu {
         let detail = single.and_then(|process| process.details.as_deref());
         let image = detail.is_some_and(|detail| detail.image_path.is_some());
         let enabled = |value| if value { 0 } else { MF_GRAYED };
+        menu.push(
+            lang.get(Key::DetailsMenu),
+            Command::ShowDetails,
+            enabled(single.is_some()),
+        );
+        menu.separator();
         menu.push(lang.get(Key::EndTask), Command::EndTask, 0);
         menu.push(lang.get(Key::EndTree), Command::EndTree, 0);
         let label = lang
@@ -307,6 +319,12 @@ impl Menu {
             lang.get(Key::CreateMemoryDump),
             Command::CreateMemoryDump,
             enabled(single.is_some()),
+        );
+        // Only a saved API key lets a hash be sent; nothing is sent without it.
+        menu.push(
+            lang.get(Key::CheckVirusTotal),
+            Command::CheckVirusTotal,
+            enabled(image && single.is_some() && crate::app::vt_key_saved()),
         );
         menu.separator();
         menu.push(lang.get(Key::PickWindow), Command::PickWindow, 0);

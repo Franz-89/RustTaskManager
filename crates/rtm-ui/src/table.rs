@@ -218,9 +218,15 @@ pub struct Table {
     drag: Option<(Axis, f32)>,
     header_drag: Option<HeaderDrag>,
     users: Arc<UserMap>,
+    security: Arc<crate::view_model::SecurityMap>,
 }
 
 impl Table {
+    /// The risky locations shown in the Security column.
+    pub fn set_security(&mut self, security: Arc<crate::view_model::SecurityMap>) {
+        self.security = security;
+    }
+
     /// The owners shown in the User column.
     pub fn set_users(&mut self, users: Arc<UserMap>) {
         self.users = users;
@@ -705,6 +711,15 @@ impl Table {
                 {
                     return self.toggle_at(index, state);
                 }
+                if let Some(index) = self.row_at(point)
+                    && matches!(self.rows()[index].kind, RowKind::Process)
+                {
+                    // A double-click on a process opens its details.
+                    return Response {
+                        command: Some(Command::ShowDetails),
+                        ..Response::default()
+                    };
+                }
                 Response::default()
             }
             MouseEvent::Up(point) => {
@@ -1084,6 +1099,8 @@ impl Table {
                     }
                     Column::Io => row.values.io() / HEAT_IO,
                     Column::Gpu => row.values.gpu.unwrap_or(0.0) / HEAT_GPU,
+                    Column::Network => row.values.net.unwrap_or(0.0) / HEAT_IO,
+                    Column::Disk => row.values.disk / HEAT_IO,
                     _ => 0.0,
                 }
                 .clamp(0.0, 1.0) as f32;
@@ -1093,6 +1110,13 @@ impl Table {
                 let (text, warning) = if cell.column == Column::User {
                     let user = self.users.get(&process.key);
                     (Cow::Borrowed(user.map_or("", |user| &**user)), false)
+                } else if cell.column == Column::Security {
+                    let text = crate::details_model::security_text(
+                        view_model::signature_of(process),
+                        self.security.get(&process.key).copied(),
+                        context.language,
+                    );
+                    (Cow::Owned(text), true)
                 } else {
                     cell_text(cell.column, row, process, context)
                 };
@@ -1263,6 +1287,16 @@ pub(crate) fn cell_text<'a>(
                 false,
             );
         }
+        Column::Network => {
+            return (
+                values.net.map_or_else(
+                    || lang.get(Key::Unavailable).into(),
+                    |net| format.rate(net).into(),
+                ),
+                false,
+            );
+        }
+        Column::Disk => format.rate(values.disk),
         Column::Pid => process.key.pid.to_string(),
         Column::ParentPid if process.parent_pid == 0 => return ("".into(), false),
         Column::ParentPid => process.parent_pid.to_string(),

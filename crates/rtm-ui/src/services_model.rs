@@ -202,6 +202,14 @@ impl ServicesModel {
         self.order.len()
     }
 
+    /// How many of the listed services are running.
+    pub fn running_count(&self) -> usize {
+        self.order
+            .iter()
+            .filter(|&&index| self.all[index].state == ServiceState::Running)
+            .count()
+    }
+
     pub fn non_microsoft(&self) -> bool {
         self.non_microsoft
     }

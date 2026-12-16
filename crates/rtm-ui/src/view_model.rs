@@ -3,6 +3,7 @@ use crate::{
     strings::{Key, Language},
     users::UserMap,
 };
+use rtm_core::etw::EtwRates;
 use rtm_core::model::{FileInfo, ProcessKey, ProcessStats, SamplingMode, Signature, Snapshot};
 use std::sync::Arc;
 use std::{
@@ -72,6 +73,8 @@ columns! {
     PeakWorkingSet => ("peak_working_set", 132, false, true), IoRead => ("io_read", 112, false, true),
     IoWrite => ("io_write", 112, false, true), CpuTime => ("cpu_time", 100, false, true),
     WindowTitle => ("window_title", 220, false, false), User => ("user", 150, false, false),
+    Security => ("security", 200, false, false),
+    Network => ("network", 96, false, true), Disk => ("disk", 96, false, true),
 }
 
 impl Column {
@@ -156,6 +159,23 @@ pub struct ViewState {
     pub windows_directory: String,
     /// Owner of each process, when it is known (see `users`).
     pub users: Arc<UserMap>,
+    /// Per-process network and disk traffic from ETW, when it is running.
+    pub etw: Arc<EtwTable>,
+    /// Processes that run from an unusual place (the Security column).
+    pub security: Arc<SecurityMap>,
+}
+
+/// The processes that run from a location any user-level program can write to.
+pub type SecurityMap = HashMap<ProcessKey, rtm_core::security::RiskReason>;
+
+/// Per-process ETW counters, by pid, for the Network and Disk columns.
+#[derive(Clone, Debug, Default)]
+pub struct EtwTable {
+    /// The network counters are being collected (the Network column has numbers).
+    pub network: bool,
+    /// The disk counters are being collected (otherwise Disk shows the I/O counters).
+    pub disk: bool,
+    pub rates: HashMap<u32, EtwRates>,
 }
 
 impl Default for ViewState {
@@ -170,6 +190,8 @@ impl Default for ViewState {
             language: Language::default(),
             windows_directory: DEFAULT_WINDOWS_DIRECTORY.into(),
             users: Arc::default(),
+            etw: Arc::default(),
+            security: Arc::default(),
         }
     }
 }
@@ -208,6 +230,10 @@ pub struct Values {
     pub io_write: f64,
     pub io_other: f64,
     pub gpu: Option<f64>,
+    /// Network bytes per second (sent plus received); `None` while ETW is not running.
+    pub net: Option<f64>,
+    /// File bytes per second from ETW, or the read and write rates of the I/O counters.
+    pub disk: f64,
     pub threads: u64,
     pub handles: u64,
     pub cpu_time: std::time::Duration,
@@ -215,7 +241,7 @@ pub struct Values {
 }
 
 impl Values {
-    fn add(&mut self, process: &ProcessStats) {
+    fn add(&mut self, process: &ProcessStats, etw: &EtwTable) {
         self.cpu += f64::from(process.cpu_percent);
         self.memory = self.memory.saturating_add(process.private_bytes);
         self.working_set = self.working_set.saturating_add(process.working_set);
@@ -228,6 +254,15 @@ impl Values {
         if let Some(gpu) = process.gpu {
             *self.gpu.get_or_insert(0.0) += f64::from(gpu.utilization_percent);
         }
+        let traffic = etw.rates.get(&process.key.pid).copied().unwrap_or_default();
+        if etw.network {
+            *self.net.get_or_insert(0.0) += (traffic.net_sent + traffic.net_recv) as f64;
+        }
+        self.disk += if etw.disk {
+            (traffic.disk_read + traffic.disk_written) as f64
+        } else {
+            process.io_rates.read_bytes_per_sec + process.io_rates.write_bytes_per_sec
+        };
         self.threads += u64::from(process.thread_count);
         self.handles += u64::from(process.handle_count);
         self.cpu_time = self.cpu_time.saturating_add(process.cpu_time);
@@ -262,10 +297,15 @@ pub struct Row {
 }
 
 impl Row {
-    fn process(index: usize, snapshot: &Snapshot, parent: Option<ProcessKey>) -> Self {
+    fn process(
+        index: usize,
+        snapshot: &Snapshot,
+        parent: Option<ProcessKey>,
+        etw: &EtwTable,
+    ) -> Self {
         let process = &snapshot.processes[index];
         let mut values = Values::default();
-        values.add(process);
+        values.add(process, etw);
         Self {
             kind: RowKind::Process,
             key: Some(process.key),
@@ -344,7 +384,7 @@ pub fn build_rows(snapshot: &Snapshot, state: &ViewState) -> Rows {
                 .iter()
                 .enumerate()
                 .filter(|&(_, matched)| *matched)
-                .map(|(index, _)| Row::process(index, snapshot, None))
+                .map(|(index, _)| Row::process(index, snapshot, None, &state.etw))
                 .collect();
             sort_rows(&mut rows, snapshot, state, |row| row);
             rows
@@ -463,7 +503,12 @@ fn tree_rows(
         .enumerate()
         .filter(|(i, _)| included[*i])
     {
-        let row = Row::process(index, snapshot, parent.map(|i| processes[i].key));
+        let row = Row::process(
+            index,
+            snapshot,
+            parent.map(|i| processes[i].key),
+            &state.etw,
+        );
         if let Some(parent) = parent {
             children[parent].push(row);
         } else {
@@ -532,14 +577,14 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
                 .processes
                 .binary_search_by_key(&key.pid, |p| p.key.pid)
                 .unwrap_or(index);
-            let mut root = Row::process(root_index, snapshot, None);
+            let mut root = Row::process(root_index, snapshot, None, &state.etw);
             root.values = Values::default();
             AppGroup {
                 root,
                 members: Vec::new(),
             }
         });
-        group.root.values.add(process);
+        group.root.values.add(process, &state.etw);
         group.members.push(index);
     }
 
@@ -591,7 +636,7 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
                 let mut children: Vec<_> = group
                     .members
                     .into_iter()
-                    .map(|index| Row::process(index, snapshot, group.root.key))
+                    .map(|index| Row::process(index, snapshot, group.root.key, &state.etw))
                     .collect();
                 sort_rows(&mut children, snapshot, state, |row| row);
                 rows.push(group.root);
@@ -618,6 +663,21 @@ fn sort_rows<T>(rows: &mut [T], snapshot: &Snapshot, state: &ViewState, row: imp
         return;
     }
     let sort = state.sort;
+    if sort.column == Column::Security {
+        rows.sort_by_cached_key(|item| {
+            let row = row(item);
+            let text = row.stats(snapshot).map_or_else(String::new, |process| {
+                crate::details_model::security_text(
+                    signature_of(process),
+                    state.security.get(&process.key).copied(),
+                    state.language,
+                )
+                .to_lowercase()
+            });
+            (SortText(text, sort.descending), row.key)
+        });
+        return;
+    }
     if !sort.column.numeric() {
         rows.sort_by_cached_key(|item| {
             let row = row(item);
@@ -688,6 +748,17 @@ fn compare_values(a: &Row, b: &Row, snapshot: &Snapshot, sort: Sort) -> Ordering
                 )
             });
         }
+        Column::Network => {
+            return missing_last(x.net.is_some(), y.net.is_some()).then_with(|| {
+                sorted(
+                    x.net
+                        .unwrap_or_default()
+                        .total_cmp(&y.net.unwrap_or_default()),
+                    sort.descending,
+                )
+            });
+        }
+        Column::Disk => x.disk.total_cmp(&y.disk),
         Column::Pid => ap.key.pid.cmp(&bp.key.pid),
         Column::ParentPid => {
             return missing_last(ap.parent_pid != 0, bp.parent_pid != 0)
@@ -706,11 +777,13 @@ fn compare_values(a: &Row, b: &Row, snapshot: &Snapshot, sort: Sort) -> Ordering
     sorted(order, sort.descending)
 }
 
+/// The signature check result of a process, once the details worker has produced one.
+pub fn signature_of(process: &ProcessStats) -> Option<&Signature> {
+    Some(&process.details.as_ref()?.file_info.as_ref()?.signature)
+}
+
 pub fn signature_text(p: &ProcessStats, language: Language) -> (&str, bool) {
-    fn signature(process: &ProcessStats) -> Option<&Signature> {
-        Some(&process.details.as_ref()?.file_info.as_ref()?.signature)
-    }
-    match signature(p) {
+    match signature_of(p) {
         None => ("", false),
         Some(Signature::Pending) => (language.get(Key::Pending), false),
         Some(Signature::Invalid) => (language.get(Key::InvalidSignature), true),
@@ -943,13 +1016,63 @@ pub(crate) mod tests {
             };
             assert_eq!(pids(&build_rows(&snap, &state)), [2, 10], "{column:?}");
             state.sort.descending = true;
-            let expected = if matches!(column, Column::Status | Column::User) {
+            let expected = if matches!(
+                column,
+                Column::Status | Column::User | Column::Network | Column::Security
+            ) {
                 [2, 10]
             } else {
                 [10, 2]
             };
             assert_eq!(pids(&build_rows(&snap, &state)), expected, "{column:?}");
         }
+    }
+
+    #[test]
+    fn network_and_disk_values_come_from_etw_or_from_the_io_counters() {
+        let mut busy = process(2, "busy");
+        busy.io_rates.read_bytes_per_sec = 7.0;
+        busy.io_rates.write_bytes_per_sec = 3.0;
+        let snap = snapshot(vec![process(1, "idle"), busy]);
+        let values = |state: &ViewState| {
+            build_rows(&snap, state)
+                .items
+                .iter()
+                .map(|row| (row.key.map(|key| key.pid), row.values.net, row.values.disk))
+                .collect::<Vec<_>>()
+        };
+        let mut state = ViewState {
+            mode: Mode::List,
+            sort: Sort {
+                column: Column::Network,
+                descending: true,
+            },
+            ..ViewState::default()
+        };
+        // No ETW: no network numbers, disk falls back to the read and write counters.
+        assert_eq!(
+            values(&state),
+            [(Some(1), None, 0.0), (Some(2), None, 10.0)]
+        );
+        let mut rates = HashMap::new();
+        rates.insert(
+            2,
+            EtwRates {
+                net_sent: 100,
+                net_recv: 50,
+                disk_read: 4,
+                disk_written: 1,
+            },
+        );
+        state.etw = Arc::new(EtwTable {
+            network: true,
+            disk: true,
+            rates,
+        });
+        assert_eq!(
+            values(&state),
+            [(Some(2), Some(150.0), 5.0), (Some(1), Some(0.0), 0.0)]
+        );
     }
 
     #[test]

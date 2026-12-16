@@ -60,6 +60,7 @@ const HIDE_TO_TRAY: u32 = WM_APP + 11;
 const SHOW_TRAY_MENU: u32 = WM_APP + 12;
 const RUN_DIALOG: u32 = WM_APP + 13;
 const WHO_RESULT: u32 = WM_APP + 14;
+const HANDLE_CLOSED: u32 = WM_APP + 15;
 /// Sent with `WM_DROPFILES` by Explorer; both must pass UIPI for an elevated window.
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
@@ -68,6 +69,8 @@ const SAVE_DELAY_MS: u32 = 600;
 const SEARCH_ID: usize = 1;
 const PALETTE_ID: usize = 2;
 const PORT_ID: usize = 3;
+const DETAILS_FILTER_ID: usize = 21;
+const FIELD_ID: usize = 20;
 const MAX_SEARCH: usize = 1024;
 /// Files taken from one drop.
 const MAX_DROPPED: usize = 32;
@@ -317,6 +320,28 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         app.execute(Command::OpenCommandPalette);
         return true;
     }
+    if app.who_field_has_focus() && !app.palette_is_open() {
+        // The text field of the "Who uses…" bar is a plain edit: only Enter, Esc and the
+        // tab keys are ours.
+        match key {
+            VK_RETURN => app.execute(Command::FindHandles),
+            VK_ESCAPE => app.execute(Command::FocusTable),
+            VK_TAB if ctrl => app.switch_tab(),
+            VK_TAB => app.execute(Command::FocusTable),
+            _ => return false,
+        }
+        return true;
+    }
+    if app.details_filter_has_focus() && !app.palette_is_open() {
+        // The module filter of the details pane is a plain edit: only Enter, Esc and the
+        // tab keys are ours.
+        match key {
+            VK_RETURN | VK_ESCAPE | VK_TAB if !ctrl => app.execute(Command::FocusTable),
+            VK_TAB => app.switch_tab(),
+            _ => return false,
+        }
+        return true;
+    }
     if app.port_has_focus() && !app.palette_is_open() {
         // The port field of the Diagnosis tab is a plain edit: only Enter, Esc and the
         // tab keys are ours.
@@ -361,6 +386,8 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         VK_OEM_2 if !searching && !ctrl && !shift && !alt_down() && slash_key() => {
             Command::FocusSearch
         }
+        VK_S if ctrl && !shift => Command::ExportSnapshot,
+        VK_RETURN if !searching && app.on_processes_tab() => Command::ShowDetails,
         VK_ESCAPE if !ctrl && !shift => Command::ClearSearch,
         VK_TAB if ctrl => {
             app.switch_tab();
@@ -504,6 +531,12 @@ extern "system" fn window_proc(
             post(hwnd, SEARCH_CHANGED);
             return 0;
         }
+        WM_COMMAND if wparam & 0xffff == DETAILS_FILTER_ID => {
+            if (wparam >> 16) as u32 == EN_CHANGE {
+                post(hwnd, crate::app::DETAILS_RESULT);
+            }
+            return 0;
+        }
         WM_COMMAND if wparam & 0xffff == PALETTE_ID => {
             match (wparam >> 16) as u32 {
                 EN_CHANGE => post(hwnd, PALETTE_CHANGED),
@@ -567,6 +600,12 @@ extern "system" fn window_proc(
         }
         WM_TIMER if wparam == background::TICK_TIMER => {
             with_app(hwnd, App::on_tick);
+            return 0;
+        }
+        crate::app::DETAILS_RESULT => {
+            if with_app(hwnd, App::on_details_result).is_none() {
+                post(hwnd, crate::app::DETAILS_RESULT);
+            }
             return 0;
         }
         background::BACKGROUND => {
@@ -642,6 +681,13 @@ extern "system" fn window_proc(
         }
         WHO_RESULT => {
             with_app(hwnd, App::on_who_result);
+            return 0;
+        }
+        HANDLE_CLOSED => {
+            // The report may open dialogs: it runs after the app was released.
+            if let Some((language, error)) = with_app(hwnd, App::on_handle_closed).flatten() {
+                crate::app::report_close_failure(hwnd, language, &error);
+            }
             return 0;
         }
         crate::app::STARTUP_RESULT => {
@@ -864,6 +910,22 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
         PendingDialog::NewTask => run_task::show_run_task_dialog(hwnd, language, theme),
         PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
         PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
+        PendingDialog::CloseHandle(key, handle) => {
+            let ui = actions_ui::Ui { hwnd, language };
+            if crate::app::confirm_close_handle(&ui) {
+                app.borrow_mut().start_close_handle(key, handle);
+            }
+        }
+        PendingDialog::Export => {
+            if let Some((path, format)) = App::p5_run_export_dialog(hwnd, language) {
+                app.borrow_mut().start_export(path, format);
+            }
+        }
+        PendingDialog::VirusTotal => {
+            let state = app.borrow().vt_dialog_state();
+            let action = App::p5_run_vt_dialog(hwnd, state);
+            app.borrow_mut().on_vt_action(action);
+        }
         PendingDialog::BrowseFile => {
             if let Some(path) = crate::who::pick_file(hwnd, language.get(Key::WhoBrowseTitle)) {
                 app.borrow_mut().on_files_dropped(vec![path]);
@@ -991,6 +1053,9 @@ pub fn post_dialog(hwnd: HWND) {
 }
 pub fn post_who_result(hwnd: isize) {
     post(hwnd as HWND, WHO_RESULT);
+}
+pub fn post_handle_closed(hwnd: isize) {
+    post(hwnd as HWND, HANDLE_CLOSED);
 }
 pub fn post_close(hwnd: HWND) {
     post(hwnd, WM_CLOSE);
@@ -1163,6 +1228,22 @@ impl SearchEdit {
 
     pub fn palette(parent: HWND, language: Language) -> Result<Self> {
         Self::with_cue(parent, PALETTE_ID, language.get(Key::PaletteCue))
+    }
+
+    /// The text field of the "Who uses…" bar: a file path or text to find in handle names.
+    pub fn free_text(parent: HWND, cue: &str) -> Result<Self> {
+        let edit = Self::with_cue(parent, FIELD_ID, cue)?;
+        // SAFETY: The edit was just created on this thread.
+        unsafe { ShowWindow(edit.hwnd, SW_HIDE) };
+        Ok(edit)
+    }
+
+    /// The module filter of the details pane (hidden until the Modules tab shows it).
+    pub fn details_filter(parent: HWND, language: Language) -> Result<Self> {
+        let edit = Self::with_cue(parent, DETAILS_FILTER_ID, language.get(Key::ModFilterCue))?;
+        // SAFETY: The edit was just created on this thread.
+        unsafe { ShowWindow(edit.hwnd, SW_HIDE) };
+        Ok(edit)
     }
 
     /// The port field of the Diagnosis tab: digits only, at most five.

@@ -327,6 +327,17 @@ impl ServicesView {
         self.grid.bounds()
     }
 
+    /// The text for the status bar: how many services are listed and how many run.
+    pub fn status_text(&self, numbers: &crate::format::NumberFormat, language: Language) -> String {
+        language
+            .get(Key::SvcSummary)
+            .replace("{count}", &numbers.integer(self.model.len() as u64))
+            .replace(
+                "{running}",
+                &numbers.integer(self.model.running_count() as u64),
+            )
+    }
+
     /// The text of the details area.
     pub fn details_text(&self) -> (String, String) {
         let Some(service) = self.model.selected() else {

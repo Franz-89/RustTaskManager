@@ -204,34 +204,34 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ### 5.1 Rete per processo
 
-- [ ] Elenco delle connessioni di ogni processo (IP remoti, porte, stato)
-- [ ] Traffico per processo via ETW (`Microsoft-Windows-Kernel-Network`), acceso solo con la vista aperta; senza privilegi solo l'elenco delle connessioni
+- [x] Elenco delle connessioni di ogni processo (IP remoti, porte, stato), nel pannello dei dettagli
+- [x] Traffico per processo via ETW (`Microsoft-Windows-Kernel-Network`), acceso solo con la colonna o la scheda visibile; senza privilegi solo l'elenco delle connessioni
 
 ### 5.2 Disco per processo
 
-- [ ] Letture e scritture su disco per processo via ETW con la vista aperta; senza privilegi, ripiego sui contatori I/O
+- [x] Letture e scritture per processo via ETW (`Microsoft-Windows-Kernel-File`, include la cache) con la colonna visibile; senza privilegi, ripiego sui contatori I/O
 
 ### 5.3 DLL e handle
 
-- [ ] Elenco dei moduli caricati da ogni processo
-- [ ] Ricerca di handle in tutti i processi (`SystemExtendedHandleInformation`), su un thread di lavoro con timeout contro i blocchi sulle named pipe
+- [x] Elenco dei moduli caricati da ogni processo
+- [x] Ricerca di handle in tutti i processi (`SystemExtendedHandleInformation`), su un thread di lavoro con timeout contro i blocchi sulle named pipe, con chiusura dell'handle
 
 ### 5.4 Sicurezza
 
-- [ ] Segnalare processi senza firma o avviati da percorsi insoliti (`%TEMP%`, `%APPDATA%`, Download)
-- [ ] Controllo dell'hash su VirusTotal, disattivato di serie, con chiave API dell'utente protetta da DPAPI
+- [x] Segnalare processi senza firma o avviati da percorsi insoliti (`%TEMP%`, `%APPDATA%`, Download), colonna Sicurezza
+- [ ] Controllo dell'hash su VirusTotal, disattivato di serie, con chiave API dell'utente protetta da DPAPI (implementato; mai provato contro VirusTotal perché manca una chiave)
 
 ### 5.5 Riga di comando ed esportazione
 
-- [ ] Comandi `rtm list --sort cpu --top 10`, `rtm kill <nome|pid> [--tree]`, `rtm who-uses <file>`, `rtm port <numero>`
-- [ ] Uscita in testo e in JSON
-- [ ] Esportare un'istantanea dall'interfaccia, da allegare alle richieste di assistenza
+- [x] Comandi `rtm list --sort cpu --top 10`, `rtm kill <nome|pid> [--tree]`, `rtm who-uses <file>`, `rtm port <numero>`
+- [x] Uscita in testo e in JSON
+- [x] Esportare un'istantanea dall'interfaccia (Ctrl+S), da allegare alle richieste di assistenza
 
 ## Fase 6 — Distribuzione
 
-- [ ] Build ARM64
+- [ ] Build ARM64 (compilazione incrociata sulla CI, da confermare al primo avvio della CI)
 - [ ] Firma del codice (scegliere il certificato) per evitare gli avvisi di SmartScreen
-- [ ] Pacchetto portabile `.zip` e manifest per winget
+- [x] Pacchetto portabile `.zip` (`cargo xtask package`, flusso di rilascio sui tag `v*`) e modelli di manifest per winget; l'invio a winget richiede un repository pubblico
 - [ ] Controllo degli aggiornamenti, solo se l'utente lo attiva
 - [ ] README con funzioni, requisiti e informativa sulla privacy
 

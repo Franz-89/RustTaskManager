@@ -11,15 +11,25 @@ use crate::{
 };
 use rtm_core::{
     files::{FileUser, FileUserKind, file_users},
+    handles::{self, HandleProgress, HandleSearch},
     model::{ProcessKey, Snapshot},
     ports::{Connection, Protocol, TcpState, port_owners},
 };
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
+    time::Duration,
 };
+
+/// The overall limit of one handle search; name queries that block are skipped sooner.
+const HANDLE_SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a running handle search asks the window to redraw its progress.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Rows kept for one query.
 pub(crate) const MAX_ROWS: usize = 200;
@@ -58,6 +68,7 @@ impl WhoQuery {
 pub(crate) enum WhoRaw {
     Files(io::Result<Vec<FileUser>>),
     Ports(io::Result<Vec<Connection>>),
+    Handles(HandleSearch),
 }
 
 /// One process in the results.
@@ -69,6 +80,8 @@ pub(crate) struct WhoRow {
     pub name: String,
     /// What it holds: the kind of program, or the socket.
     pub detail: String,
+    /// The handle value, for the rows of a handle search (they can be closed).
+    pub handle: Option<u64>,
 }
 
 /// What the view shows for a query.
@@ -77,11 +90,19 @@ pub(crate) enum WhoState {
     Searching {
         target: String,
     },
+    /// A handle search is running.
+    Scanning {
+        target: String,
+        scanned: u64,
+        total: u64,
+    },
     Rows {
         target: String,
         rows: Vec<WhoRow>,
         /// Shown instead of the rows when there are none.
         empty: Key,
+        /// A line above the rows (what could not be inspected).
+        note: Option<String>,
     },
     Message {
         target: String,
@@ -155,6 +176,135 @@ fn run(query: &WhoQuery) -> WhoRaw {
     }
 }
 
+/// Runs a handle search for `text` on its own thread. While it runs, a second thread asks
+/// the window (through the same message as a finished query, with an empty slot) to redraw
+/// the progress read from `progress`; `cancel` stops the search at the next handle.
+pub(crate) fn spawn_handles(
+    text: String,
+    id: u64,
+    hwnd: isize,
+    slot: Slot,
+    progress: Arc<HandleProgress>,
+    cancel: Arc<AtomicBool>,
+) {
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker_done = Arc::clone(&done);
+    let spawned = thread::Builder::new()
+        .name("rtm-handles".into())
+        .spawn(move || {
+            let ticker = thread::Builder::new()
+                .name("rtm-handles-progress".into())
+                .spawn(move || {
+                    while !ticker_done.load(Ordering::Acquire) {
+                        thread::sleep(PROGRESS_INTERVAL);
+                        window::post_who_result(hwnd);
+                    }
+                });
+            let search = handles::find_handles_with_progress(
+                &text,
+                HANDLE_SEARCH_TIMEOUT,
+                &cancel,
+                &progress,
+            );
+            done.store(true, Ordering::Release);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((id, WhoRaw::Handles(search)));
+            }
+            window::post_who_result(hwnd);
+            drop(ticker);
+        });
+    if spawned.is_err() {
+        eprintln!("could not start the handle search thread");
+    }
+}
+
+/// What the view shows for a finished handle search.
+pub(crate) fn handles_state(
+    target: String,
+    search: &HandleSearch,
+    snapshot: Option<&Snapshot>,
+    language: Language,
+    numbers: &NumberFormat,
+    elevated: bool,
+) -> WhoState {
+    if search.error.is_some() {
+        return WhoState::Message {
+            target,
+            message: Key::WhoError,
+        };
+    }
+    let (rows, note) = rows_for_handles(search, snapshot, language, numbers, elevated);
+    WhoState::Rows {
+        target,
+        rows,
+        empty: Key::HandlesNone,
+        note,
+    }
+}
+
+/// The rows of a handle search (sorted by process) and the line that says what is missing.
+pub(crate) fn rows_for_handles(
+    search: &HandleSearch,
+    snapshot: Option<&Snapshot>,
+    language: Language,
+    numbers: &NumberFormat,
+    elevated: bool,
+) -> (Vec<WhoRow>, Option<String>) {
+    let mut rows: Vec<WhoRow> = search
+        .matches
+        .iter()
+        .filter(|found| found.pid != 0)
+        .take(MAX_ROWS)
+        .map(|found| {
+            let key = running_key(snapshot, found.pid, Some(found.create_time));
+            let name = key.and_then(|key| snapshot?.process(key.pid)).map_or_else(
+                || {
+                    crate::diagnosis_text::fill(
+                        language.get(Key::PortProcessGone),
+                        &[("pid", &numbers.integer(u64::from(found.pid)))],
+                    )
+                },
+                |process| process.name.to_string(),
+            );
+            WhoRow {
+                key,
+                pid: found.pid,
+                name,
+                detail: format!("{} · {}", found.type_name, found.name),
+                handle: Some(found.handle),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.pid
+            .cmp(&b.pid)
+            .then_with(|| a.detail.cmp(&b.detail))
+            .then_with(|| a.handle.cmp(&b.handle))
+    });
+    let mut notes = Vec::new();
+    if search.inaccessible_processes > 0 {
+        let count = numbers.integer(u64::from(search.inaccessible_processes));
+        let key = if elevated {
+            Key::HandlesInaccessibleElevated
+        } else {
+            Key::HandlesInaccessible
+        };
+        notes.push(language.get(key).replace("{count}", &count));
+    }
+    if search.timed_out {
+        notes.push(language.get(Key::HandlesTimedOut).to_owned());
+    }
+    if search.matches.len() > MAX_ROWS {
+        notes.push(
+            language
+                .get(Key::HandlesTruncated)
+                .replace("{count}", &numbers.integer(MAX_ROWS as u64))
+                .replace("{total}", &numbers.integer(search.matches.len() as u64)),
+        );
+    }
+    (rows, (!notes.is_empty()).then(|| notes.join(" · ")))
+}
+
 /// Turns a raw answer into what the view shows.
 pub(crate) fn state_for(
     target: String,
@@ -164,10 +314,19 @@ pub(crate) fn state_for(
     numbers: &NumberFormat,
 ) -> WhoState {
     match raw {
+        WhoRaw::Handles(search) => handles_state(
+            target,
+            &search,
+            snapshot,
+            language,
+            numbers,
+            crate::integration::is_elevated(),
+        ),
         WhoRaw::Files(Ok(users)) => WhoState::Rows {
             target,
             rows: rows_for_files(&users, snapshot, language),
             empty: Key::WhoNoUsers,
+            note: None,
         },
         WhoRaw::Files(Err(error)) if error.kind() == io::ErrorKind::Unsupported => {
             WhoState::Message {
@@ -179,6 +338,7 @@ pub(crate) fn state_for(
             target,
             rows: rows_for_ports(&connections, snapshot, language, numbers),
             empty: Key::PaletteNoPortOwners,
+            note: None,
         },
         WhoRaw::Files(Err(_)) | WhoRaw::Ports(Err(_)) => WhoState::Message {
             target,
@@ -231,6 +391,7 @@ pub(crate) fn rows_for_files(
             pid: user.pid,
             name,
             detail,
+            handle: None,
         });
         if rows.len() == MAX_ROWS {
             break;
@@ -265,6 +426,7 @@ pub(crate) fn rows_for_ports(
             pid: connection.pid,
             name,
             detail: socket_text(connection, language),
+            handle: None,
         };
         if !rows.contains(&row) {
             rows.push(row);
@@ -394,6 +556,80 @@ mod tests {
             state(WhoRaw::Files(Ok(Vec::new()))),
             WhoState::Rows { rows, empty: Key::WhoNoUsers, .. } if rows.is_empty()
         ));
+    }
+
+    fn found(pid: u32, handle: u64, name: &str) -> rtm_core::handles::HandleMatch {
+        rtm_core::handles::HandleMatch {
+            pid,
+            create_time: 500 + u64::from(pid),
+            handle,
+            type_name: "File".into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn handle_rows_carry_the_handle_and_the_notes_say_what_is_missing() {
+        let numbers = NumberFormat::current(Language::English);
+        let search = HandleSearch {
+            matches: vec![
+                found(40, 0x20, r"C:\data\b.txt"),
+                found(30, 0x10, r"C:\data\a.txt"),
+                found(0, 0x08, r"C:\data\idle.txt"),
+            ],
+            inaccessible_processes: 54,
+            timed_out: true,
+            ..HandleSearch::default()
+        };
+        let (rows, note) = rows_for_handles(&search, None, Language::English, &numbers, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].pid, rows[0].handle), (30, Some(0x10)));
+        assert_eq!(rows[0].detail, r"File · C:\data\a.txt");
+        assert_eq!(rows[0].name, "Process 30 (not running)");
+        assert_eq!(rows[0].key, None);
+        let note = note.unwrap();
+        assert!(
+            note.contains("54 processes could not be inspected (run as administrator"),
+            "{note}"
+        );
+        assert!(note.contains("timed out"), "{note}");
+        let (_, elevated_note) = rows_for_handles(&search, None, Language::English, &numbers, true);
+        assert!(!elevated_note.unwrap().contains("run as administrator"));
+        let clean = HandleSearch::default();
+        assert_eq!(
+            rows_for_handles(&clean, None, Language::English, &numbers, false),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn a_failed_handle_search_is_a_message_and_a_long_one_is_truncated() {
+        let numbers = NumberFormat::current(Language::English);
+        let failed = HandleSearch {
+            error: Some("denied".into()),
+            ..HandleSearch::default()
+        };
+        assert!(matches!(
+            handles_state(
+                "x".into(),
+                &failed,
+                None,
+                Language::English,
+                &numbers,
+                false
+            ),
+            WhoState::Message {
+                message: Key::WhoError,
+                ..
+            }
+        ));
+        let many = HandleSearch {
+            matches: (0..250).map(|n| found(10 + n, 4, "x")).collect(),
+            ..HandleSearch::default()
+        };
+        let (rows, note) = rows_for_handles(&many, None, Language::English, &numbers, true);
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(note.as_deref(), Some("Showing 200 of 250 handles."));
     }
 
     #[test]

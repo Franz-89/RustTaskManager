@@ -564,6 +564,22 @@ impl App {
             });
     }
 
+    /// The status text a tab supplies in place of the process summary (Startup, Services).
+    pub(super) fn tab_status_text(&self, context: &PaintContext<'_>) -> Option<String> {
+        if self.compact_mode {
+            return None;
+        }
+        match self.tab {
+            Tab::Startup => Some(self.startup_status_text(context)),
+            Tab::Services => Some(
+                self.p4
+                    .services
+                    .status_text(context.numbers, context.language),
+            ),
+            _ => None,
+        }
+    }
+
     pub(super) fn startup_tab_visible(&self) -> bool {
         !self.compact_mode && self.tab == Tab::Startup
     }

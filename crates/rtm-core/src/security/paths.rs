@@ -244,6 +244,11 @@ pub fn path_risk(path: &Path) -> PathRisk {
     classify_path(path, &KnownFolders::current(), os_drive_kind)
 }
 
+/// Like [`path_risk`] with folders resolved once by the caller (for many paths).
+pub fn path_risk_in(path: &Path, folders: &KnownFolders) -> PathRisk {
+    classify_path(path, folders, os_drive_kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

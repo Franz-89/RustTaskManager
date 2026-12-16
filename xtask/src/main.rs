@@ -8,6 +8,7 @@ use std::{
     process::ExitCode,
 };
 
+mod package;
 #[cfg(any(windows, test))]
 mod report;
 #[cfg(any(windows, test))]
@@ -34,6 +35,8 @@ Builds and measures release rtm.exe by default.
   --real-settings  Use the real %APPDATA% instead of a fresh temporary one (not reproducible).
   --out <file>  Append the Markdown report to a file.
   -h, --help    Show this help.
+
+The package command is documented with: cargo xtask package --help
 
 The stress command launches rtm.exe, applies CPU and/or memory load for S seconds (default 20)
 and reports the window message-loop latency per phase (baseline, load, recovery).";
@@ -72,6 +75,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             raw.remove(0);
             return stress_command(raw);
         }
+        Some("package") => {
+            raw.remove(0);
+            return package_command(raw);
+        }
         // Hidden load generators, spawned by `stress` into a kill-on-close job object.
         Some("burn") => return child_load("burn", &raw[1..]),
         Some("hog") => return child_load("hog", &raw[1..]),
@@ -88,6 +95,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("could not append to {}: {error}", path.display()))?;
     }
     Ok(())
+}
+
+fn package_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    match package::parse_package_args(args)? {
+        Some(options) => package::run(&options),
+        None => {
+            println!("Usage:\n{}", package::PACKAGE_HELP);
+            Ok(())
+        }
+    }
 }
 
 fn stress_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {

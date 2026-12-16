@@ -43,6 +43,9 @@ const CARD_TEXT_LEFT: f32 = 30.0;
 const BUTTON_HEIGHT: f32 = 22.0;
 const BUTTON_GAP: f32 = 8.0;
 const RESULT_HEIGHT: f32 = 34.0;
+/// The line above handle results that says what could not be inspected.
+const NOTE_HEIGHT: f32 = 40.0;
+const PROGRESS_HEIGHT: f32 = 6.0;
 const BLOCK_ROWS: usize = 5;
 const BLOCK_HEADER: f32 = 24.0;
 const LINE_HEIGHT: f32 = 18.0;
@@ -316,6 +319,7 @@ enum Hit {
     CloseResults,
     Browse,
     Find,
+    FindHandles,
 }
 
 /// Rectangles of the view, in DIPs.
@@ -333,6 +337,7 @@ struct Layout {
     who_bar: Rect,
     who_label: Rect,
     drop_zone: Rect,
+    handles: Rect,
     browse: Rect,
     port_label: Rect,
     port: Rect,
@@ -344,6 +349,7 @@ struct Layout {
 #[derive(Clone, Copy, Debug)]
 struct Widths {
     who_label: f32,
+    handles: f32,
     browse: f32,
     port_label: f32,
     find: f32,
@@ -356,6 +362,7 @@ impl Default for Widths {
     fn default() -> Self {
         Self {
             who_label: 80.0,
+            handles: 96.0,
             browse: 84.0,
             port_label: 32.0,
             find: 56.0,
@@ -423,12 +430,13 @@ impl DiagnosisView {
             |key| -> Result<f32> { Ok(gfx.measure(language.get(key), TextStyle::Body)? + pad) };
         self.widths = Widths {
             who_label,
+            handles: button(Key::HandlesFind)?,
             browse: button(Key::Browse)?,
             port_label,
             find: button(Key::WhoFind)?,
             show: button(Key::DiagShow)?,
-            end: button(Key::DiagEndTask)?,
-            close: button(Key::WhoClose)?,
+            end: button(Key::DiagEndTask)?.max(button(Key::HandlesCloseAction)?),
+            close: button(Key::WhoClose)?.max(button(Key::Cancel)?),
         };
         Ok(())
     }
@@ -462,6 +470,32 @@ impl DiagnosisView {
     /// Where the port field goes.
     pub(crate) fn port_rect(&self) -> Rect {
         self.layout.port
+    }
+
+    /// Where the file / handle search text field goes.
+    pub(crate) fn drop_rect(&self) -> Rect {
+        self.layout.drop_zone
+    }
+
+    /// Takes a closed handle out of the results.
+    pub(crate) fn remove_handle_row(&mut self, key: ProcessKey, handle: u64) {
+        if let Some(WhoState::Rows { rows, .. }) = &mut self.who {
+            rows.retain(|row| !(row.key == Some(key) && row.handle == Some(handle)));
+        }
+        self.clamp_scrolls();
+    }
+
+    /// The results are a running handle search (the close button cancels it).
+    pub(crate) fn is_scanning(&self) -> bool {
+        matches!(self.who, Some(WhoState::Scanning { .. }))
+    }
+
+    /// The height of the note above the results.
+    fn note_height(&self) -> f32 {
+        match &self.who {
+            Some(WhoState::Rows { note: Some(_), .. }) => NOTE_HEIGHT,
+            _ => 0.0,
+        }
     }
 
     /// The process the selected finding is about.
@@ -580,7 +614,8 @@ impl DiagnosisView {
 
     fn result_rect(&self, index: usize) -> Rect {
         let body = self.layout.details_body;
-        let top = body.top + index as f32 * RESULT_HEIGHT - self.details_scroll;
+        let top =
+            body.top + self.note_height() + index as f32 * RESULT_HEIGHT - self.details_scroll;
         Rect::new(body.left, top, body.right, top + RESULT_HEIGHT)
     }
 
@@ -605,7 +640,9 @@ impl DiagnosisView {
 
     fn details_content_height(&self) -> f32 {
         match &self.who {
-            Some(WhoState::Rows { rows, .. }) => rows.len() as f32 * RESULT_HEIGHT,
+            Some(WhoState::Rows { rows, .. }) => {
+                self.note_height() + rows.len() as f32 * RESULT_HEIGHT
+            }
             _ => 0.0,
         }
     }
@@ -651,6 +688,9 @@ impl DiagnosisView {
         }
         if l.find.contains(point) {
             return Hit::Find;
+        }
+        if l.handles.contains(point) {
+            return Hit::FindHandles;
         }
         if self.who.is_some() && l.close.contains(point) {
             return Hit::CloseResults;
@@ -794,10 +834,14 @@ impl DiagnosisView {
     }
 
     fn result_command(&self, index: usize, kind: ButtonKind) -> Option<Command> {
-        let key = self.result_rows().get(index)?.key?;
+        let row = self.result_rows().get(index)?;
+        let key = row.key?;
         Some(match kind {
             ButtonKind::Show => Command::ShowProcess(key),
-            ButtonKind::End => Command::EndProcessTask(key),
+            ButtonKind::End => match row.handle {
+                Some(handle) => Command::CloseHandle(key, handle),
+                None => Command::EndProcessTask(key),
+            },
         })
     }
 
@@ -930,9 +974,20 @@ pub(crate) fn entry_value(metric: ProcessMetric, value: u32, numbers: &NumberFor
     }
 }
 
+/// The first word of `text` and what follows it.
+fn next_word(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    Some((&text[..end], &text[end..]))
+}
+
 fn who_header(state: &WhoState, language: Language) -> String {
     let target = match state {
         WhoState::Searching { target }
+        | WhoState::Scanning { target, .. }
         | WhoState::Rows { target, .. }
         | WhoState::Message { target, .. } => target,
     };
@@ -1458,7 +1513,11 @@ impl DiagnosisView {
                 gfx,
                 context,
                 l.close,
-                lang.get(Key::WhoClose),
+                lang.get(if self.is_scanning() {
+                    Key::Cancel
+                } else {
+                    Key::WhoClose
+                }),
                 self.hover == Hit::CloseResults,
                 false,
             )?;
@@ -1548,9 +1607,73 @@ impl DiagnosisView {
         };
         match state {
             WhoState::Searching { .. } => note(gfx, lang.get(Key::WhoSearching)),
+            WhoState::Scanning { scanned, total, .. } => {
+                if *total == 0 {
+                    return note(gfx, lang.get(Key::WhoSearching));
+                }
+                let numbers = context.numbers;
+                let text = lang
+                    .get(Key::HandlesScanning)
+                    .replace("{done}", &numbers.integer(*scanned))
+                    .replace("{total}", &numbers.integer(*total));
+                note(gfx, &text)?;
+                let track = Rect::new(
+                    body.left + PAD,
+                    body.top + 32.0,
+                    body.right - PAD,
+                    body.top + 32.0 + PROGRESS_HEIGHT,
+                );
+                gfx.fill(track, theme.border)?;
+                let fraction = (*scanned as f32 / *total as f32).clamp(0.0, 1.0);
+                gfx.fill(
+                    Rect::new(
+                        track.left,
+                        track.top,
+                        track.left + track.width() * fraction,
+                        track.bottom,
+                    ),
+                    theme.accent,
+                )
+            }
             WhoState::Message { message, .. } => note(gfx, lang.get(*message)),
             WhoState::Rows { rows, empty, .. } if rows.is_empty() => note(gfx, lang.get(*empty)),
-            WhoState::Rows { rows, .. } => gfx.clip(body, |gfx| {
+            WhoState::Rows {
+                rows, note: line, ..
+            } => gfx.clip(body, |gfx| {
+                if let Some(line) = line {
+                    // Two lines at most: the first takes the words that fit.
+                    let width = body.width() - 2.0 * PAD;
+                    let mut first = String::new();
+                    let mut rest = line.as_str();
+                    while let Some((word, tail)) = next_word(rest) {
+                        let candidate = if first.is_empty() {
+                            word.to_owned()
+                        } else {
+                            format!("{first} {word}")
+                        };
+                        if !first.is_empty() && gfx.measure(&candidate, TextStyle::Body)? > width {
+                            break;
+                        }
+                        first = candidate;
+                        rest = tail;
+                    }
+                    let top = body.top - self.details_scroll;
+                    for (index, text) in [first.as_str(), rest.trim_start()].into_iter().enumerate()
+                    {
+                        let line_top = top + index as f32 * LINE_HEIGHT + 2.0;
+                        gfx.text(
+                            text,
+                            Rect::new(
+                                body.left + PAD,
+                                line_top,
+                                body.right - PAD,
+                                line_top + LINE_HEIGHT,
+                            ),
+                            TextStyle::Body,
+                            theme.secondary,
+                        )?;
+                    }
+                }
                 for (index, row) in rows.iter().enumerate() {
                     let rect = self.result_rect(index);
                     if rect.bottom < body.top || rect.top > body.bottom {
@@ -1584,7 +1707,14 @@ impl DiagnosisView {
                     )?;
                     for (kind, key) in [
                         (ButtonKind::Show, Key::DiagShow),
-                        (ButtonKind::End, Key::DiagEndTask),
+                        (
+                            ButtonKind::End,
+                            if row.handle.is_some() {
+                                Key::HandlesCloseAction
+                            } else {
+                                Key::DiagEndTask
+                            },
+                        ),
                     ] {
                         if let Some(button_rect) = self.result_button(index, kind) {
                             let hovered = self.hover == Hit::ResultButton(index, kind);
@@ -1652,6 +1782,14 @@ impl DiagnosisView {
             ),
             TextStyle::Body,
             theme.secondary,
+        )?;
+        button(
+            gfx,
+            context,
+            l.handles,
+            lang.get(Key::HandlesFind),
+            self.hover == Hit::FindHandles,
+            false,
         )?;
         button(
             gfx,
@@ -1746,6 +1884,12 @@ impl View for DiagnosisView {
             port_label.left - 16.0,
             field_top + FIELD_HEIGHT,
         );
+        let handles = Rect::new(
+            browse.left - 8.0 - w.handles,
+            field_top,
+            browse.left - 8.0,
+            field_top + FIELD_HEIGHT,
+        );
         let who_label = Rect::new(
             left,
             field_top,
@@ -1755,7 +1899,7 @@ impl View for DiagnosisView {
         let drop_zone = Rect::new(
             who_label.right + 10.0,
             field_top,
-            (browse.left - 8.0).max(who_label.right + 10.0),
+            (handles.left - 8.0).max(who_label.right + 10.0),
             field_top + FIELD_HEIGHT,
         );
         let close_top = details_header.top + (PANE_HEADER - BUTTON_HEIGHT) / 2.0;
@@ -1778,6 +1922,7 @@ impl View for DiagnosisView {
             who_bar,
             who_label,
             drop_zone,
+            handles,
             browse,
             port_label,
             port,
@@ -1887,6 +2032,12 @@ impl View for DiagnosisView {
                     Hit::Find => {
                         return Response {
                             command: Some(Command::QueryPort),
+                            ..Response::default()
+                        };
+                    }
+                    Hit::FindHandles => {
+                        return Response {
+                            command: Some(Command::FindHandles),
                             ..Response::default()
                         };
                     }
@@ -2303,15 +2454,18 @@ mod tests {
                     pid: 5,
                     name: "five.exe".into(),
                     detail: "x".into(),
+                    handle: None,
                 },
                 WhoRow {
                     key: None,
                     pid: 6,
                     name: "six.exe".into(),
                     detail: "y".into(),
+                    handle: Some(0x44),
                 },
             ],
             empty: Key::WhoNoUsers,
+            note: None,
         }));
         assert!(view.has_who());
         assert!(view.result_button(0, ButtonKind::End).is_some());
@@ -2355,6 +2509,50 @@ mod tests {
         assert_eq!(click(&mut view, browse), Some(Command::BrowseFile));
         assert_eq!(click(&mut view, find), Some(Command::QueryPort));
         assert!(view.port_rect().width() > 0.0);
+        let handles = view.layout.handles;
+        assert_eq!(click(&mut view, handles), Some(Command::FindHandles));
+        let field = view.drop_rect();
+        assert!(field.width() > 0.0 && field.right <= handles.left);
+    }
+
+    #[test]
+    fn handle_results_close_handles_and_a_running_search_can_be_cancelled() {
+        let mut view = view(10);
+        let key = ProcessKey {
+            pid: 5,
+            create_time: 1,
+        };
+        view.set_who(Some(WhoState::Scanning {
+            target: "x".into(),
+            scanned: 10,
+            total: 100,
+        }));
+        assert!(view.is_scanning());
+        view.set_who(Some(WhoState::Rows {
+            target: "x".into(),
+            rows: vec![WhoRow {
+                key: Some(key),
+                pid: 5,
+                name: "five.exe".into(),
+                detail: "File · x".into(),
+                handle: Some(0x44),
+            }],
+            empty: Key::HandlesNone,
+            note: Some("3 processes could not be inspected".into()),
+        }));
+        assert!(!view.is_scanning());
+        assert_eq!(
+            view.result_command(0, ButtonKind::End),
+            Some(Command::CloseHandle(key, 0x44))
+        );
+        assert_eq!(
+            view.result_command(0, ButtonKind::Show),
+            Some(Command::ShowProcess(key))
+        );
+        // The note takes the first line of the results.
+        assert!(view.result_rect(0).top >= view.layout.details_body.top + NOTE_HEIGHT);
+        view.remove_handle_row(key, 0x44);
+        assert!(view.result_rows().is_empty());
     }
 
     #[test]

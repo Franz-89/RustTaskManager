@@ -44,6 +44,8 @@ pub struct ListArgs {
     pub sort: SortBy,
     pub top: Option<usize>,
     pub json: bool,
+    /// Include the "System Idle Process" (pid 0), hidden by default.
+    pub all: bool,
 }
 
 /// Target specification for `rtm kill`.
@@ -99,10 +101,21 @@ pub fn is_cli_verb(arg: &OsStr) -> bool {
     let Some(s) = arg.to_str() else {
         return false;
     };
-    matches!(
-        s.to_ascii_lowercase().as_str(),
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "list" | "kill" | "who-uses" | "port" | "export" | "help" | "--help" | "-h"
-    )
+    ) {
+        return true;
+    }
+    // An unknown bare word is a mistyped command: route it to the CLI so it
+    // reports a usage error instead of silently opening the window. Flags
+    // (`-x`, `--x`), switches (`/7`), the empty string and a path ending in
+    // `taskmgr.exe` (the Image File Execution Options hand-off) stay with the UI.
+    !(lower.is_empty()
+        || lower.starts_with('-')
+        || lower.starts_with('/')
+        || lower.ends_with("taskmgr.exe"))
 }
 
 /// Returns `true` when the first argument specifically asks for `help`.
@@ -151,6 +164,7 @@ fn parse_list(args: &[std::ffi::OsString]) -> Result<ListArgs, String> {
         let text = args[idx].to_string_lossy();
         match text.as_ref() {
             "--json" => parsed.json = true,
+            "--all" => parsed.all = true,
             "--sort" => {
                 idx += 1;
                 let value = args.get(idx).ok_or_else(|| {
@@ -356,9 +370,13 @@ mod tests {
             "/4",
             "/startup",
             r"C:\Windows\System32\taskmgr.exe",
+            "taskmgr.exe",
             "",
         ] {
             assert!(!is_cli_verb(OsStr::new(ui_arg)), "{ui_arg}");
+        }
+        for typo in ["lst", "kil", "processes", "Foo"] {
+            assert!(is_cli_verb(OsStr::new(typo)), "{typo}");
         }
         assert!(is_help_verb(OsStr::new("help")));
         assert!(is_help_verb(OsStr::new("--help")));
@@ -373,6 +391,7 @@ mod tests {
                 sort: SortBy::Cpu,
                 top: None,
                 json: false,
+                all: false,
             })
         );
         assert_eq!(
@@ -381,6 +400,7 @@ mod tests {
                 sort: SortBy::Mem,
                 top: Some(10),
                 json: true,
+                all: false,
             })
         );
         assert_eq!(
@@ -389,6 +409,7 @@ mod tests {
                 sort: SortBy::Io,
                 top: Some(3),
                 json: false,
+                all: false,
             })
         );
         assert_eq!(
@@ -397,6 +418,7 @@ mod tests {
                 sort: SortBy::Name,
                 top: None,
                 json: false,
+                all: false,
             })
         );
         assert_eq!(
@@ -405,6 +427,14 @@ mod tests {
                 sort: SortBy::Pid,
                 top: None,
                 json: false,
+                all: false,
+            })
+        );
+        assert_eq!(
+            parse_command(["list", "--all"]).unwrap(),
+            Command::List(ListArgs {
+                all: true,
+                ..ListArgs::default()
             })
         );
         assert!(parse_command(["list", "--sort", "bogus"]).is_err());

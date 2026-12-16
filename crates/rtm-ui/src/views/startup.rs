@@ -91,14 +91,33 @@ pub struct StartupItem {
     search: String,
 }
 
+/// The raw names behind an entry (Run value name, file name, task path, service name),
+/// so that a search finds an entry by the name it has on disk or in the registry.
+fn source_search_text(source: &StartupSource) -> String {
+    match source {
+        StartupSource::RunKey { value_name, .. } => value_name.to_string(),
+        StartupSource::StartupFolder { file, .. } => file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        StartupSource::PackagedApp {
+            package_family_name,
+            task_id,
+        } => format!("{package_family_name} {task_id}"),
+        StartupSource::ScheduledTask { path, .. } => path.to_string(),
+        StartupSource::Service { name } => name.to_string(),
+    }
+}
+
 impl StartupItem {
     pub fn new(entry: StartupEntry, icon: Option<Arc<Icon>>, language: Language) -> Self {
         let search = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             entry.name,
             entry.publisher.as_deref().unwrap_or(""),
             entry.command,
             language.get(source_key(&entry.source)),
+            source_search_text(&entry.source),
         )
         .to_lowercase();
         Self {
@@ -679,15 +698,15 @@ impl StartupView {
                 None => language.get(Key::StartupImpactNone).to_owned(),
             };
         }
-        let enabled = self
+        let disabled = self
             .items
             .iter()
-            .filter(|item| item.entry.state == StartupState::Enabled)
+            .filter(|item| item.entry.state != StartupState::Enabled)
             .count();
         language
             .get(Key::StartupSummary)
             .replace("{count}", &theme_numbers.integer(self.items.len() as u64))
-            .replace("{enabled}", &theme_numbers.integer(enabled as u64))
+            .replace("{disabled}", &theme_numbers.integer(disabled as u64))
     }
 
     fn button_at(&self, point: Point) -> Option<Button> {
@@ -1450,6 +1469,33 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_also_matches_the_run_value_name_and_the_file_name() {
+        let mut view = StartupView::new(Language::English, false);
+        let named = item(
+            "Friendly Name",
+            run("RawValueName", Hive::CurrentUser, false),
+            StartupState::Enabled,
+        );
+        let in_folder = item(
+            "Other",
+            StartupSource::StartupFolder {
+                common: false,
+                file: PathBuf::from(r"C:\Users\x\Startup\launcher.lnk"),
+            },
+            StartupState::Enabled,
+        );
+        view.set_listing(Listing {
+            items: vec![named, in_folder],
+            failures: Vec::new(),
+            impacts: HashMap::new(),
+        });
+        assert!(view.set_filter("rawvaluename"));
+        assert_eq!(view.order.len(), 1);
+        assert!(view.set_filter("launcher.lnk"));
+        assert_eq!(view.order.len(), 1);
+    }
+
+    #[test]
     fn space_and_primary_button_map_to_the_right_command() {
         let mut view = StartupView::new(Language::English, false);
         view.layout(Rect::new(0.0, 0.0, 900.0, 400.0), Dpi::new(96));
@@ -1511,7 +1557,7 @@ mod tests {
         });
         let summary = view.status_text(&numbers, Language::English);
         assert!(
-            summary.contains("2 startup entries") && summary.contains("1 enabled"),
+            summary.contains("2 entries") && summary.contains("1 disabled"),
             "{summary}"
         );
         view.layout(Rect::new(0.0, 0.0, 900.0, 400.0), Dpi::new(96));

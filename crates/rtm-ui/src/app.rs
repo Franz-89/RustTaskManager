@@ -1,3 +1,5 @@
+mod etw;
+mod handles;
 mod startup;
 
 use crate::{
@@ -45,6 +47,10 @@ const MINIMIZED_REFRESH: Duration = Duration::from_secs(5);
 
 #[path = "app_phase4.rs"]
 mod phase4;
+#[path = "app_phase5a.rs"]
+mod phase5a;
+
+pub(crate) use phase5a::{RESULT as DETAILS_RESULT, vt_key_saved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingDialog {
@@ -52,6 +58,9 @@ pub(crate) enum PendingDialog {
     ReplaceTaskManager,
     About,
     BrowseFile,
+    CloseHandle(rtm_core::model::ProcessKey, u64),
+    Export,
+    VirusTotal,
 }
 
 pub(crate) struct App {
@@ -68,9 +77,11 @@ pub(crate) struct App {
     /// Active warning or high findings, for the badge on the tab.
     badge: usize,
     port_edit: SearchEdit,
+    handles: handles::HandleHost,
     who_slot: who::Slot,
     who_id: u64,
     who_target: String,
+    etw: crate::etw_host::EtwHost,
     record_in_background: bool,
     compact: CompactView,
     chrome: Chrome,
@@ -97,8 +108,10 @@ pub(crate) struct App {
     requested_tab: Option<RequestedTab>,
     uia: uia::Controller,
     p4: phase4::State,
+    p5: phase5a::State,
 }
 
+pub(crate) use handles::{confirm_close as confirm_close_handle, report_close_failure};
 pub(crate) use startup::STARTUP_RESULT;
 
 pub(crate) struct PendingMenu {
@@ -140,6 +153,7 @@ impl App {
             search.set_visible(false);
         }
         let port_edit = SearchEdit::port(hwnd)?;
+        let handles = handles::HandleHost::new(hwnd, language)?;
         window::accept_file_drops(hwnd);
         let numbers = NumberFormat::current(language);
         let state = ViewState {
@@ -194,9 +208,11 @@ impl App {
             diagnostics: DiagnosticsEngine::new(),
             badge: 0,
             port_edit,
+            handles,
             who_slot: Arc::default(),
             who_id: 0,
             who_target: String::new(),
+            etw: crate::etw_host::EtwHost::new(crate::integration::is_elevated()),
             record_in_background: settings.record_in_background,
             compact: CompactView::default(),
             chrome: Chrome::default(),
@@ -223,7 +239,11 @@ impl App {
             requested_tab: args.requested_tab,
             uia: uia::Controller::default(),
             p4: phase4::State::new(hwnd, language, settings.services_non_microsoft),
+            p5: phase5a::State::new(hwnd, SearchEdit::details_filter(hwnd, language)?),
         };
+        app.processes
+            .pane
+            .set_height(f32::from(settings.details_height));
         app.performance.set_refresh(settings.refresh);
         app.measure_controls()?;
         app.layout();
@@ -249,6 +269,12 @@ impl App {
             self.search
                 .update_font(self.geometry.dpi, graphics.variable_font());
             self.port_edit
+                .update_font(self.geometry.dpi, graphics.variable_font());
+            self.p5
+                .filter_edit
+                .update_font(self.geometry.dpi, graphics.variable_font());
+            self.handles
+                .edit
                 .update_font(self.geometry.dpi, graphics.variable_font());
             if let Some(palette) = &mut self.palette {
                 palette
@@ -276,7 +302,12 @@ impl App {
             self.search.place(self.chrome.search, dpi);
         }
         self.port_edit.place(self.diagnosis.port_rect(), dpi);
+        self.p5_place_filter();
         self.port_edit
+            .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
+        self.handles.edit.place(self.diagnosis.drop_rect(), dpi);
+        self.handles
+            .edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         if let Some(palette) = &mut self.palette {
             palette.layout(width_dips, height_dips, dpi);
@@ -385,9 +416,7 @@ impl App {
             numbers: &self.numbers,
             dpi: self.geometry.dpi,
         };
-        let startup_text = self
-            .startup_tab_visible()
-            .then(|| self.startup_status_text(&context));
+        let startup_text = self.tab_status_text(&context);
         let status = Status {
             tab: self.tab,
             refresh: self.refresh,
@@ -398,7 +427,11 @@ impl App {
             hover_overflow: self.hover_overflow,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
-            note: self.p4.note(),
+            note: self
+                .p4
+                .note()
+                .or_else(|| self.etw_note())
+                .or_else(|| self.p5.note()),
         };
         let compact_mode = self.compact_mode;
         let view: &dyn View = if compact_mode {
@@ -511,6 +544,7 @@ impl App {
         self.diagnosis.on_snapshot(Arc::clone(&snapshot));
         self.update_findings();
         self.p4_on_snapshot(&snapshot);
+        self.update_etw(&snapshot);
         self.expire_startup_busy();
         if snapshot.mode == SamplingMode::Full {
             self.observe_impact(&snapshot);
@@ -528,7 +562,8 @@ impl App {
         }
         self.update_tray(&snapshot);
         let full = snapshot.mode == SamplingMode::Full;
-        self.snapshot = Some(snapshot);
+        self.snapshot = Some(Arc::clone(&snapshot));
+        self.p5_on_snapshot(&snapshot);
         if full && let Some(key) = self.actions.select.take() {
             self.select_key(key);
         }
@@ -593,7 +628,10 @@ impl App {
         let show_processes = !inactive && !self.compact_mode && self.tab == Tab::Processes;
         let show_diagnosis = !inactive && !self.compact_mode && self.tab == Tab::Diagnosis;
         self.sampler.set_signatures_enabled(
-            show_processes && self.processes.column_visible(Column::Signature),
+            show_processes
+                && (self.processes.column_visible(Column::Signature)
+                    || self.processes.column_visible(Column::Security)
+                    || self.processes.pane.is_open()),
         );
         // The GPU top list of the history needs per-process GPU use while it is on screen.
         self.sampler.set_process_gpu(
@@ -627,12 +665,14 @@ impl App {
         } else {
             interval
         });
+        self.update_etw_demand(show_processes);
+        self.p5_update_services();
         self.p4_update_timer();
     }
 
     fn prioritize_visible(&self) {
         let inactive = self.geometry.minimized || self.hidden_to_tray;
-        let keys = if inactive {
+        let mut keys = if inactive {
             Vec::new()
         } else if self.compact_mode {
             self.compact.visible_process_keys()
@@ -641,6 +681,13 @@ impl App {
         } else {
             Vec::new()
         };
+        if !inactive
+            && self.tab == Tab::Processes
+            && !self.compact_mode
+            && let Some(key) = self.p5_pane_key()
+        {
+            keys.insert(0, key);
+        }
         self.sampler.prioritize_details(&keys);
     }
 
@@ -667,6 +714,7 @@ impl App {
             minimize_to_tray: self.minimize_to_tray,
             record_in_background: self.record_in_background,
             services_non_microsoft: self.p4_non_microsoft(),
+            details_height: self.processes.pane.height().round() as u16,
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -986,6 +1034,7 @@ impl App {
             self.sync_uia(false);
         }
         self.p4_after_response();
+        self.p5_after_response();
         if let Some(command) = response.command {
             self.execute(command);
         }
@@ -1098,6 +1147,7 @@ impl App {
             window::enter_compact_size(self.hwnd);
             window::set_topmost(self.hwnd, true);
             self.port_edit.set_visible(false);
+            self.handles.edit.set_visible(false);
         } else {
             self.compact_mode = false;
             window::set_compact_flag(false);
@@ -1105,6 +1155,7 @@ impl App {
             window::exit_compact_size(self.hwnd, self.placement);
             self.search.set_visible(true);
             self.port_edit.set_visible(self.tab == Tab::Diagnosis);
+            self.handles.edit.set_visible(self.tab == Tab::Diagnosis);
         }
         self.geometry = window::geometry(self.hwnd);
         if let Some(graphics) = &mut self.graphics
@@ -1290,6 +1341,14 @@ impl App {
                 self.query_port_field();
                 return;
             }
+            Command::FindHandles => {
+                self.find_handles_field();
+                return;
+            }
+            Command::CloseHandle(key, handle) => {
+                self.queue_dialog(PendingDialog::CloseHandle(key, handle));
+                return;
+            }
             Command::StartupToggle => {
                 self.startup_toggle();
                 return;
@@ -1312,12 +1371,17 @@ impl App {
                 self.toggle_start_with_windows();
                 return;
             }
+            command if phase5a::handles(command) => {
+                self.p5_execute(command);
+                return;
+            }
             command if phase4::handles(command) => {
                 self.p4_execute(command);
                 return;
             }
             Command::CloseWhoResults => {
                 // An answer still on its way is dropped.
+                self.stop_handle_search();
                 self.who_id += 1;
                 self.diagnosis.set_who(None);
                 self.request_paint();
@@ -1368,6 +1432,10 @@ impl App {
                     window::focus(self.hwnd);
                 }
                 self.port_edit.set_visible(show_port);
+                if !show_port && self.handles.edit.has_focus() {
+                    window::focus(self.hwnd);
+                }
+                self.handles.edit.set_visible(show_port);
                 if tab == Tab::Startup {
                     self.apply_startup_filter();
                     self.refresh_startup();
@@ -1446,6 +1514,9 @@ impl App {
                 return;
             }
             Command::ClearSearch => {
+                if self.p5_escape() {
+                    return;
+                }
                 self.search.clear();
                 self.on_search_change();
                 window::focus(self.hwnd);
@@ -1540,6 +1611,7 @@ impl App {
             self.toggle_compact_mode();
         }
         self.execute(Command::SwitchTab(Tab::Diagnosis));
+        self.show_path_in_field(&paths);
         self.start_who(WhoQuery::Files(paths));
     }
 
@@ -1549,6 +1621,7 @@ impl App {
         match text.parse::<u16>().ok().filter(|&port| port != 0) {
             Some(port) => self.start_who(WhoQuery::Port(port)),
             None => {
+                self.stop_handle_search();
                 self.who_id += 1;
                 self.diagnosis.set_who(Some(WhoState::Message {
                     target: format!(":{text}"),
@@ -1561,6 +1634,7 @@ impl App {
     }
 
     fn start_who(&mut self, query: WhoQuery) {
+        self.stop_handle_search();
         self.who_id += 1;
         self.who_target = query.target();
         self.diagnosis.set_who(Some(WhoState::Searching {
@@ -1580,6 +1654,8 @@ impl App {
     pub fn on_who_result(&mut self) {
         let taken = self.who_slot.lock().ok().and_then(|mut slot| slot.take());
         let Some((id, raw)) = taken else {
+            // No answer yet: the tick of a running handle search.
+            self.on_handle_progress();
             return;
         };
         if id != self.who_id {
@@ -1750,9 +1826,7 @@ impl App {
 
     fn build_uia_tree(&self) -> UiaTree {
         let context = self.paint_context();
-        let startup_text = self
-            .startup_tab_visible()
-            .then(|| self.startup_status_text(&context));
+        let startup_text = self.tab_status_text(&context);
         let status = Status {
             tab: self.tab,
             refresh: self.refresh,
@@ -1763,7 +1837,11 @@ impl App {
             hover_overflow: self.hover_overflow,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
-            note: self.p4.note(),
+            note: self
+                .p4
+                .note()
+                .or_else(|| self.etw_note())
+                .or_else(|| self.p5.note()),
         };
         let base_status = crate::chrome::status_text(&status, &context);
         let refresh = crate::chrome::refresh_label(self.refresh, &context);

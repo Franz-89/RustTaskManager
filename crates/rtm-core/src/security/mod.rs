@@ -14,6 +14,6 @@ pub mod secret;
 pub mod virustotal;
 
 pub use hash::{sha256_file, sha256_hex};
-pub use paths::{KnownFolders, PathRisk, RiskReason, path_risk};
+pub use paths::{KnownFolders, PathRisk, RiskReason, path_risk, path_risk_in};
 pub use secret::{load_api_key, save_api_key};
 pub use virustotal::{VtClient, VtError, VtReport, VtStats};

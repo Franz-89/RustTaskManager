@@ -1,0 +1,7 @@
+# Template: filled by `cargo xtask package --winget` (see README.md in this folder).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+PackageIdentifier: Franz-89.RustTaskManager
+PackageVersion: __VERSION__
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

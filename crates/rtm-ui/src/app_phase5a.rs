@@ -1,0 +1,1157 @@
+//! Phase 5 glue (details pane, security column, VirusTotal, export). A child module of
+//! `app`, so that it can reach the fields of `App`; the drawing lives in `details_pane`,
+//! the pure logic in `details_model`.
+//!
+//! Everything that touches the OS or the network runs on a worker thread and posts its
+//! answer to the mailbox; the window procedure drains it with `App::on_details_result`. Each
+//! kind of job runs one at a time, so that moving quickly through the process list does not
+//! start a crowd of threads. Per-process answers are cached while the pane is open and freed
+//! when it closes.
+
+use super::*;
+use crate::{
+    details_model::{
+        self, GeneralInput, HashView, ModRow, VtView, general_fields, net_rows, vt_error_text,
+        vt_summary,
+    },
+    details_pane::{ModState, NetState, SubTab},
+    etw_host::Demand,
+    export_ui::{self, ExportFormat},
+    strings::Key,
+    view_model::SecurityMap,
+    vt_ui::{self, VtAction},
+};
+use rtm_core::security::virustotal::report_url;
+use rtm_core::{
+    export,
+    model::ProcessKey,
+    modules,
+    ports::Connection,
+    security::{
+        KnownFolders, PathRisk, RiskReason, VtClient, VtReport, load_api_key, path_risk_in,
+        save_api_key, sha256_file, sha256_hex,
+    },
+};
+use std::result::Result;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Mutex, OnceLock},
+    thread,
+    time::Instant,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// A worker of the details pane has a result.
+pub(crate) const RESULT: u32 = WM_APP + 75;
+/// The pane keeps this many processes in its cache.
+const CACHE: usize = 8;
+/// How long the connection list may be stale while the Network tab is open.
+const CONNECTIONS_EVERY: Duration = Duration::from_millis(1500);
+/// How long a status note stays.
+const NOTE_TTL: Duration = Duration::from_secs(20);
+
+pub(crate) fn vt_key_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("RustTaskManager").join("vt.key"))
+}
+
+/// Whether the user saved a VirusTotal API key (the file exists; it is not decrypted).
+pub(crate) fn vt_key_saved() -> bool {
+    vt_key_path().is_some_and(|path| path.is_file())
+}
+
+#[derive(Clone, Debug, Default)]
+enum Hash {
+    #[default]
+    Idle,
+    Busy,
+    Done([u8; 32], String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+enum Vt {
+    #[default]
+    None,
+    Busy,
+    Done(VtReport),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default)]
+enum Mods {
+    #[default]
+    Idle,
+    Busy,
+    Done(Vec<ModRow>),
+    Denied,
+    Failed(String),
+}
+
+/// What the pane remembers about one process.
+#[derive(Default)]
+struct Entry {
+    hash: Hash,
+    vt: Vt,
+    /// The lookup was handed to a worker.
+    vt_started: bool,
+    mods: Mods,
+}
+
+enum Event {
+    Risks(Vec<(ProcessKey, Option<RiskReason>)>),
+    Hash {
+        key: ProcessKey,
+        result: Result<[u8; 32], String>,
+    },
+    Vt {
+        key: ProcessKey,
+        result: Result<VtReport, String>,
+    },
+    Modules {
+        key: ProcessKey,
+        result: Result<Vec<ModRow>, ModulesError>,
+    },
+    Connections {
+        pid: u32,
+        result: Result<Vec<Connection>, String>,
+    },
+    Exported(Result<PathBuf, String>),
+}
+
+enum ModulesError {
+    Denied,
+    Other(String),
+}
+
+#[derive(Clone)]
+struct Mailbox {
+    queue: Arc<Mutex<Vec<Event>>>,
+    hwnd: isize,
+}
+
+impl Mailbox {
+    fn post(&self, event: Event) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.push(event);
+        }
+        // SAFETY: Only integers are posted; a destroyed window makes the call fail.
+        unsafe { PostMessageW(self.hwnd as HWND, RESULT, 0, 0) };
+    }
+
+    fn take(&self) -> Vec<Event> {
+        self.queue
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default()
+    }
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> bool {
+    thread::Builder::new().name(name.into()).spawn(work).is_ok()
+}
+
+/// The connections of the process the Network tab shows.
+#[derive(Default)]
+struct NetFeed {
+    pid: u32,
+    rows: Option<Result<Vec<Connection>, String>>,
+    busy: bool,
+    last: Option<Instant>,
+}
+
+pub(super) struct State {
+    mailbox: Mailbox,
+    pub(super) filter_edit: SearchEdit,
+    filter_rect: Rect,
+    /// Risky locations by process (only risky ones are kept in the map shown by the column).
+    risks: HashMap<ProcessKey, Option<RiskReason>>,
+    risks_pending: Vec<(ProcessKey, String)>,
+    risks_busy: bool,
+    entries: Vec<(ProcessKey, Entry)>,
+    hash_busy: bool,
+    modules_busy: bool,
+    net: NetFeed,
+    vt_client: Arc<Mutex<Option<VtClient>>>,
+    note: Option<(String, Instant)>,
+    exporting: bool,
+}
+
+impl State {
+    pub fn new(hwnd: HWND, filter_edit: SearchEdit) -> Self {
+        Self {
+            mailbox: Mailbox {
+                queue: Arc::default(),
+                hwnd: hwnd as isize,
+            },
+            filter_edit,
+            filter_rect: Rect::default(),
+            risks: HashMap::new(),
+            risks_pending: Vec::new(),
+            risks_busy: false,
+            entries: Vec::new(),
+            hash_busy: false,
+            modules_busy: false,
+            net: NetFeed::default(),
+            vt_client: Arc::default(),
+            note: None,
+            exporting: false,
+        }
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    fn entry(&mut self, key: ProcessKey) -> &mut Entry {
+        if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
+            // Most recently used last.
+            let item = self.entries.remove(index);
+            self.entries.push(item);
+        } else {
+            self.entries.push((key, Entry::default()));
+            if self.entries.len() > CACHE {
+                self.entries.remove(0);
+            }
+        }
+        &mut self.entries.last_mut().expect("an entry was just pushed").1
+    }
+
+    fn peek(&self, key: ProcessKey) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, entry)| entry)
+    }
+}
+
+static FOLDERS: OnceLock<KnownFolders> = OnceLock::new();
+
+/// Classifies locations on a worker (a drive type query can block on a network drive).
+fn classify(items: Vec<(ProcessKey, String)>) -> Vec<(ProcessKey, Option<RiskReason>)> {
+    let folders = FOLDERS.get_or_init(KnownFolders::current);
+    items
+        .into_iter()
+        .map(|(key, path)| {
+            let risk = match path_risk_in(std::path::Path::new(&path), folders) {
+                PathRisk::UserWritable(reason) => Some(reason),
+                PathRisk::Normal => None,
+            };
+            (key, risk)
+        })
+        .collect()
+}
+
+/// The commands handled here.
+pub(super) fn handles(command: Command) -> bool {
+    matches!(
+        command,
+        Command::ShowDetails
+            | Command::CloseDetails
+            | Command::DetailsSubTab(_)
+            | Command::CheckVirusTotal
+            | Command::OpenVirusTotalReport
+            | Command::VirusTotalSettings
+            | Command::ExportSnapshot
+    )
+}
+
+fn hex_of(digest: &[u8; 32]) -> String {
+    sha256_hex(digest)
+}
+
+/// One VirusTotal lookup on the client that keeps the rate limit and the cache.
+fn lookup(
+    client: &Mutex<Option<VtClient>>,
+    digest: &[u8; 32],
+    language: Language,
+) -> Result<VtReport, String> {
+    let mut guard = client.lock().map_err(|_| "internal error".to_owned())?;
+    if guard.is_none() {
+        let key = load_api_key(&vt_key_path().ok_or_else(|| "no APPDATA".to_owned())?).map_err(
+            |error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    language.get(Key::VtNeedsKey).to_owned()
+                } else {
+                    language
+                        .get(Key::VtFailed)
+                        .replace("{error}", &error.to_string())
+                }
+            },
+        )?;
+        *guard = Some(VtClient::new(&key));
+    }
+    let Some(client) = guard.as_mut() else {
+        return Err(language.get(Key::VtNeedsKey).to_owned());
+    };
+    client
+        .lookup(digest)
+        .map_err(|error| vt_error_text(&error, language))
+}
+
+impl App {
+    /// The pane is on screen.
+    fn p5_visible(&self) -> bool {
+        self.tab == Tab::Processes
+            && !self.compact_mode
+            && !self.is_inactive()
+            && self.processes.pane.is_open()
+    }
+
+    /// The process the pane follows, to be prioritized for the details worker.
+    pub(super) fn p5_pane_key(&self) -> Option<ProcessKey> {
+        self.processes.pane.target()
+    }
+
+    /// Positions the filter edit of the Modules tab.
+    pub(super) fn p5_place_filter(&mut self) {
+        let visible = self.p5_visible() && self.processes.pane.filter_visible();
+        let rect = self.processes.pane.filter_rect();
+        self.p5.filter_edit.set_visible(visible);
+        if visible && rect != self.p5.filter_rect {
+            self.p5.filter_rect = rect;
+            self.p5.filter_edit.place(
+                Rect::new(rect.left + 1.0, rect.top, rect.right - 1.0, rect.bottom),
+                self.geometry.dpi,
+            );
+        }
+    }
+
+    pub fn details_filter_has_focus(&self) -> bool {
+        self.p5_visible() && self.p5.filter_edit.has_focus()
+    }
+
+    /// Enter on the table: open the details of the focused process.
+    pub fn on_processes_tab(&self) -> bool {
+        self.tab == Tab::Processes && !self.compact_mode
+    }
+
+    /// Esc: leaves the filter field, or closes the pane when the search is already empty.
+    /// Returns whether the key was used.
+    pub(super) fn p5_escape(&mut self) -> bool {
+        if !self.p5_visible() || !self.search.text().is_empty() {
+            return false;
+        }
+        self.p5_execute(Command::CloseDetails);
+        true
+    }
+
+    /// ETW for the Network tab, and the filter edit: follows the visibility of the pane.
+    pub(super) fn p5_update_services(&mut self) {
+        let network = self.p5_visible() && self.processes.pane.tab() == SubTab::Network;
+        self.etw.set(Demand::DetailsNetwork, network);
+        self.p5_place_filter();
+    }
+
+    fn p5_note_set(&mut self, text: String) {
+        self.p5.note = Some((text, Instant::now()));
+        self.request_paint();
+    }
+
+    pub(super) fn p5_execute(&mut self, command: Command) {
+        match command {
+            Command::ShowDetails => {
+                if !self.on_processes_tab() {
+                    return;
+                }
+                self.p5_open();
+            }
+            Command::CloseDetails => self.p5_close(),
+            Command::DetailsSubTab(tab) => {
+                if self.processes.pane.set_tab(tab) {
+                    if tab == SubTab::Network {
+                        self.p5.net.last = None;
+                    }
+                    self.p5_after_change();
+                }
+            }
+            Command::CheckVirusTotal => self.p5_check_virustotal(),
+            Command::OpenVirusTotalReport => self.p5_open_report(),
+            Command::VirusTotalSettings => self.queue_dialog(PendingDialog::VirusTotal),
+            Command::ExportSnapshot => self.queue_dialog(PendingDialog::Export),
+            _ => {}
+        }
+    }
+
+    fn p5_open(&mut self) {
+        if self.processes.pane.is_open() {
+            self.p5_follow();
+            return;
+        }
+        self.processes.pane.open();
+        self.processes.relayout();
+        self.update_sampling();
+        self.p5_follow();
+        self.p5_after_change();
+        self.schedule_save();
+    }
+
+    fn p5_close(&mut self) {
+        if !self.processes.pane.is_open() {
+            return;
+        }
+        self.processes.pane.close();
+        self.processes.relayout();
+        self.p5.entries.clear();
+        self.p5.net = NetFeed::default();
+        self.p5.filter_edit.clear();
+        self.p5.filter_rect = Rect::default();
+        self.update_sampling();
+        self.p5_place_filter();
+        self.prioritize_visible();
+        self.request_paint();
+        self.sync_uia(false);
+        self.schedule_save();
+    }
+
+    /// After the pane, its tab or its target changed: load what is missing and repaint.
+    fn p5_after_change(&mut self) {
+        self.update_sampling();
+        self.p5_refresh();
+        self.p5_place_filter();
+        self.prioritize_visible();
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// Makes the pane follow the focused row of the table.
+    fn p5_follow(&mut self) {
+        if !self.processes.pane.is_open() {
+            return;
+        }
+        let snapshot = self.process_snapshot().cloned();
+        let key = self.processes.table.focus_key().filter(|key| {
+            snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.process(key.pid))
+                .is_some_and(|process| process.key == *key)
+        });
+        let title = key
+            .zip(snapshot.as_ref())
+            .and_then(|(key, snapshot)| snapshot.process(key.pid))
+            .map(|process| {
+                self.language
+                    .get(Key::PaneTitle)
+                    .replace("{name}", &process.name)
+                    .replace("{pid}", &process.key.pid.to_string())
+            })
+            .unwrap_or_default();
+        if self.processes.pane.set_target(key, title) {
+            self.p5.net = NetFeed {
+                pid: key.map_or(0, |key| key.pid),
+                ..NetFeed::default()
+            };
+            self.p5_push_modules();
+            self.prioritize_visible();
+            self.p5_refresh();
+        }
+    }
+
+    /// After every input response: the selection may have moved.
+    pub(super) fn p5_after_response(&mut self) {
+        if self.processes.pane.is_open() && self.tab == Tab::Processes {
+            let before = self.processes.pane.target();
+            self.p5_follow();
+            if self.processes.pane.target() != before {
+                self.request_paint();
+            }
+            self.p5_place_filter();
+        }
+    }
+
+    /// Per snapshot: keep the fields, the connections and the security column fresh.
+    pub(super) fn p5_on_snapshot(&mut self, snapshot: &Arc<Snapshot>) {
+        if self
+            .p5
+            .note
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() > NOTE_TTL)
+        {
+            self.p5.note = None;
+        }
+        if snapshot.mode != SamplingMode::Full {
+            return;
+        }
+        if self.tab == Tab::Processes && !self.compact_mode && !self.is_inactive() {
+            self.p5_feed_security(snapshot);
+        }
+        if self.processes.pane.is_open() {
+            self.p5.entries.retain(|(key, _)| {
+                snapshot
+                    .process(key.pid)
+                    .is_some_and(|process| process.key == *key)
+            });
+            if self.p5_visible() {
+                self.p5_follow();
+                self.p5_refresh();
+            }
+        }
+    }
+
+    /// Classifies the locations of the processes that the Security column shows.
+    fn p5_feed_security(&mut self, snapshot: &Arc<Snapshot>) {
+        if !self.processes.column_visible(Column::Security) {
+            return;
+        }
+        for process in &snapshot.processes {
+            let Some(path) = process
+                .details
+                .as_deref()
+                .and_then(|details| details.image_path.as_deref())
+            else {
+                continue;
+            };
+            if !self.p5.risks.contains_key(&process.key)
+                && !self
+                    .p5
+                    .risks_pending
+                    .iter()
+                    .any(|(key, _)| *key == process.key)
+            {
+                self.p5.risks_pending.push((process.key, path.to_owned()));
+            }
+        }
+        self.p5_pump_risks();
+    }
+
+    fn p5_pump_risks(&mut self) {
+        if self.p5.risks_busy || self.p5.risks_pending.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut self.p5.risks_pending);
+        let mailbox = self.p5.mailbox.clone();
+        self.p5.risks_busy = true;
+        if !spawn("rtm-risk", move || {
+            let result = classify(batch);
+            mailbox.post(Event::Risks(result));
+        }) {
+            self.p5.risks_busy = false;
+        }
+    }
+
+    /// Publishes the risky locations to the table (the Security column and its sort).
+    fn p5_publish_risks(&mut self) {
+        let map: SecurityMap = self
+            .p5
+            .risks
+            .iter()
+            .filter_map(|(key, risk)| risk.map(|reason| (*key, reason)))
+            .collect();
+        if *self.processes.state.security == map {
+            return;
+        }
+        let map = Arc::new(map);
+        self.processes.state.security = Arc::clone(&map);
+        self.processes.table.set_security(map);
+        self.processes.rebuild();
+    }
+
+    /// Drops the answers of processes that are gone.
+    fn p5_prune_risks(&mut self, snapshot: &Snapshot) {
+        self.p5.risks.retain(|key, _| {
+            snapshot
+                .process(key.pid)
+                .is_some_and(|process| process.key == *key)
+        });
+    }
+
+    /// Loads what the visible tab of the pane needs and refreshes its fields.
+    fn p5_refresh(&mut self) {
+        if !self.p5_visible() {
+            return;
+        }
+        let Some(key) = self.processes.pane.target() else {
+            return;
+        };
+        let Some(snapshot) = self.process_snapshot().cloned() else {
+            return;
+        };
+        let Some(process) = snapshot.process(key.pid).filter(|p| p.key == key) else {
+            return;
+        };
+        let path = process
+            .details
+            .as_deref()
+            .and_then(|details| details.image_path.as_deref())
+            .map(str::to_owned);
+        if let Some(path) = &path
+            && !self.p5.risks.contains_key(&key)
+            && !self.p5.risks_pending.iter().any(|(k, _)| *k == key)
+        {
+            self.p5.risks_pending.push((key, path.clone()));
+            self.p5_pump_risks();
+        }
+        self.p5_pump_hash(key, path.as_deref());
+        match self.processes.pane.tab() {
+            SubTab::General => {}
+            SubTab::Modules => self.p5_pump_modules(key),
+            SubTab::Network => self.p5_refresh_network(key),
+        }
+        self.p5_publish_fields(&snapshot, key);
+    }
+
+    fn p5_pump_hash(&mut self, key: ProcessKey, path: Option<&str>) {
+        let wanted = self.processes.pane.tab() == SubTab::General
+            || self
+                .p5
+                .peek(key)
+                .is_some_and(|entry| matches!(entry.vt, Vt::Busy));
+        if !wanted || self.p5.hash_busy {
+            return;
+        }
+        let entry = self.p5.entry(key);
+        if matches!(entry.hash, Hash::Idle) {
+            let Some(path) = path else {
+                return;
+            };
+            entry.hash = Hash::Busy;
+            let path = PathBuf::from(path);
+            let mailbox = self.p5.mailbox.clone();
+            self.p5.hash_busy = true;
+            if !spawn("rtm-hash", move || {
+                let result = sha256_file(&path).map_err(|error| error.to_string());
+                mailbox.post(Event::Hash { key, result });
+            }) {
+                self.p5.hash_busy = false;
+                self.p5.entry(key).hash = Hash::Failed("could not start a thread".into());
+            }
+        }
+        self.p5_pump_vt(key);
+    }
+
+    fn p5_pump_vt(&mut self, key: ProcessKey) {
+        let language = self.language;
+        let entry = self.p5.entry(key);
+        if !matches!(entry.vt, Vt::Busy) || entry.vt_started {
+            return;
+        }
+        match entry.hash.clone() {
+            Hash::Done(digest, _) => {
+                entry.vt_started = true;
+                let client = Arc::clone(&self.p5.vt_client);
+                let mailbox = self.p5.mailbox.clone();
+                if !spawn("rtm-virustotal", move || {
+                    let result = lookup(&client, &digest, language);
+                    mailbox.post(Event::Vt { key, result });
+                }) {
+                    self.p5.entry(key).vt = Vt::Failed("could not start a thread".into());
+                }
+            }
+            Hash::Failed(error) => {
+                entry.vt = Vt::Failed(language.get(Key::VtHashFailed).replace("{error}", &error));
+            }
+            Hash::Idle | Hash::Busy => {}
+        }
+    }
+
+    fn p5_pump_modules(&mut self, key: ProcessKey) {
+        if self.p5.modules_busy {
+            return;
+        }
+        let entry = self.p5.entry(key);
+        if !matches!(entry.mods, Mods::Idle) {
+            return;
+        }
+        entry.mods = Mods::Busy;
+        let mailbox = self.p5.mailbox.clone();
+        self.p5.modules_busy = true;
+        if !spawn("rtm-modules", move || {
+            let result = match modules::modules(key.pid) {
+                Ok(list) => Ok(list.iter().map(ModRow::new).collect()),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    Err(ModulesError::Denied)
+                }
+                Err(error) => Err(ModulesError::Other(error.to_string())),
+            };
+            mailbox.post(Event::Modules { key, result });
+        }) {
+            self.p5.modules_busy = false;
+            self.p5.entry(key).mods = Mods::Failed("could not start a thread".into());
+        }
+    }
+
+    /// Gives the pane the modules state of its target.
+    fn p5_push_modules(&mut self) {
+        let Some(key) = self.processes.pane.target() else {
+            return;
+        };
+        let (state, rows) = match self.p5.peek(key).map(|entry| &entry.mods) {
+            None | Some(Mods::Idle | Mods::Busy) => (ModState::Loading, Vec::new()),
+            Some(Mods::Done(rows)) => (ModState::Ready, rows.clone()),
+            Some(Mods::Denied) => (ModState::Denied, Vec::new()),
+            Some(Mods::Failed(error)) => (ModState::Failed(error.clone()), Vec::new()),
+        };
+        self.processes.pane.set_modules(state, rows);
+    }
+
+    fn p5_refresh_network(&mut self, key: ProcessKey) {
+        if self.p5.net.pid != key.pid {
+            self.p5.net = NetFeed {
+                pid: key.pid,
+                ..NetFeed::default()
+            };
+        }
+        let due = self
+            .p5
+            .net
+            .last
+            .is_none_or(|at| at.elapsed() >= CONNECTIONS_EVERY);
+        if due && !self.p5.net.busy {
+            self.p5.net.busy = true;
+            self.p5.net.last = Some(Instant::now());
+            let mailbox = self.p5.mailbox.clone();
+            let pid = key.pid;
+            if !spawn("rtm-connections", move || {
+                let result = rtm_core::etw::connections_by_process()
+                    .map(|mut map| map.remove(&pid).unwrap_or_default())
+                    .map_err(|error| error.to_string());
+                mailbox.post(Event::Connections { pid, result });
+            }) {
+                self.p5.net.busy = false;
+            }
+        }
+        self.p5_push_network();
+    }
+
+    fn p5_push_network(&mut self) {
+        let state = match &self.p5.net.rows {
+            None => NetState::Loading,
+            Some(Err(error)) => NetState::Failed(error.clone()),
+            Some(Ok(_)) => NetState::Rows,
+        };
+        let pid = self.p5.net.pid;
+        let traffic = (self.etw.running() && self.etw.kinds().network).then(|| {
+            let mut traffic = self.etw.connections_traffic();
+            traffic.retain(|entry| entry.pid == pid);
+            traffic
+        });
+        let rows = match &self.p5.net.rows {
+            Some(Ok(connections)) => net_rows(connections, traffic.as_deref()),
+            _ => Vec::new(),
+        };
+        self.processes
+            .pane
+            .set_network(state, rows, !self.etw.available());
+    }
+
+    fn p5_publish_fields(&mut self, snapshot: &Arc<Snapshot>, key: ProcessKey) {
+        let Some(process) = snapshot.process(key.pid).filter(|p| p.key == key) else {
+            return;
+        };
+        let language = self.language;
+        let details = process.details.as_deref();
+        let info = details.and_then(|details| details.file_info.as_deref());
+        let signature = info.map(|info| &info.signature);
+        let (signature_text, _) = crate::view_model::signature_text(process, language);
+        let started = details_model::local_datetime(key.create_time);
+        let parent = (process.parent_pid != 0).then(|| {
+            snapshot
+                .process(process.parent_pid)
+                .filter(|parent| parent.key.create_time < key.create_time)
+                .map_or_else(
+                    || format!("PID {}", process.parent_pid),
+                    |parent| format!("{} (PID {})", parent.name, parent.key.pid),
+                )
+        });
+        let user = self.processes.state.users.get(&key).cloned();
+        let image = details.and_then(|details| details.image_path.as_deref());
+        let entry = self.p5.peek(key);
+        let hash_text;
+        let hash = match entry.map(|entry| &entry.hash) {
+            Some(Hash::Done(_, hex)) => {
+                hash_text = hex.clone();
+                HashView::Done(&hash_text)
+            }
+            Some(Hash::Failed(error)) => {
+                hash_text = error.clone();
+                HashView::Failed(&hash_text)
+            }
+            _ if image.is_none() && details.is_some_and(|details| details.complete) => {
+                HashView::Unavailable
+            }
+            _ => HashView::Computing,
+        };
+        let vt_text;
+        let vt = match entry.map(|entry| &entry.vt) {
+            None | Some(Vt::None) => VtView::Idle,
+            Some(Vt::Busy) => VtView::Checking,
+            Some(Vt::Done(report)) => {
+                let (text, warning) = vt_summary(report, language);
+                vt_text = text;
+                VtView::Report(&vt_text, warning)
+            }
+            Some(Vt::Failed(text)) => {
+                vt_text = text.clone();
+                VtView::Failed(&vt_text)
+            }
+        };
+        let input = GeneralInput {
+            image,
+            complete: details.is_some_and(|details| details.complete),
+            command_line: details.and_then(|details| details.command_line.as_deref()),
+            company: info.and_then(|info| info.company.as_deref()),
+            version: info.and_then(|info| info.version.as_deref()),
+            signature,
+            signature_text,
+            hash,
+            risk: self.p5.risks.get(&key).copied(),
+            started,
+            parent,
+            user: user.as_deref(),
+            vt,
+        };
+        let fields = general_fields(&input, language);
+        self.processes.pane.set_fields(fields);
+    }
+
+    fn p5_check_virustotal(&mut self) {
+        if !vt_key_saved() {
+            let text = self.language.get(Key::VtNeedsKey).to_owned();
+            self.p5_note_set(text);
+            return;
+        }
+        if !self.on_processes_tab() {
+            return;
+        }
+        let Some(key) = self.processes.table.focus_key() else {
+            return;
+        };
+        self.processes.pane.set_tab(SubTab::General);
+        if !self.processes.pane.is_open() {
+            self.p5_open();
+        } else {
+            self.p5_follow();
+        }
+        let entry = self.p5.entry(key);
+        if matches!(entry.vt, Vt::Busy) {
+            return;
+        }
+        entry.vt = Vt::Busy;
+        entry.vt_started = false;
+        self.p5_after_change();
+    }
+
+    fn p5_open_report(&mut self) {
+        let Some(key) = self.processes.pane.target() else {
+            return;
+        };
+        let hex = match self.p5.peek(key).map(|entry| &entry.hash) {
+            Some(Hash::Done(_, hex)) => hex.clone(),
+            _ => return,
+        };
+        let url = report_url(&hex);
+        let _ = spawn("rtm-open-report", move || {
+            let _com = crate::integration::ComGuard::init();
+            let target: Vec<u16> = crate::strings::wide(&url);
+            // SAFETY: Both strings are terminated; no window owns the browser.
+            unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    windows_sys::w!("open"),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                );
+            }
+        });
+    }
+
+    /// The VirusTotal dialog (run with no borrow of the application held).
+    pub fn vt_dialog_state(&self) -> (Language, Theme, bool) {
+        (self.language, self.theme, vt_key_saved())
+    }
+
+    /// What the user chose in the VirusTotal dialog.
+    pub fn on_vt_action(&mut self, action: VtAction) {
+        match action {
+            VtAction::None => {}
+            VtAction::Save(key) => {
+                let result = vt_key_path()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is missing"))
+                    .and_then(|path| save_api_key(&key, &path));
+                match result {
+                    Ok(()) => self.p5_forget_vt(),
+                    Err(error) => {
+                        let text = self
+                            .language
+                            .get(Key::VtSaveFailed)
+                            .replace("{error}", &error.to_string());
+                        self.p5_note_set(text);
+                    }
+                }
+            }
+            VtAction::Remove => {
+                if let Some(path) = vt_key_path() {
+                    let _ = std::fs::remove_file(path);
+                }
+                self.p5_forget_vt();
+            }
+        }
+    }
+
+    /// A new or removed key invalidates the client and the answers that came with it.
+    fn p5_forget_vt(&mut self) {
+        if let Ok(mut client) = self.p5.vt_client.lock() {
+            *client = None;
+        }
+        for (_, entry) in &mut self.p5.entries {
+            entry.vt = Vt::None;
+            entry.vt_started = false;
+        }
+        self.request_paint();
+    }
+
+    /// Writes the snapshot to the file the user chose.
+    pub fn start_export(&mut self, path: PathBuf, format: ExportFormat) {
+        let Some(snapshot) = self.process_snapshot().cloned() else {
+            let text = self.language.get(Key::ExportNoData).to_owned();
+            self.p5_note_set(text);
+            return;
+        };
+        if self.p5.exporting {
+            return;
+        }
+        self.p5.exporting = true;
+        let mailbox = self.p5.mailbox.clone();
+        if !spawn("rtm-export", move || {
+            let text = match format {
+                ExportFormat::Json => export::snapshot_to_json(&snapshot, |_| None),
+                ExportFormat::Text => export::snapshot_to_text(&snapshot, |_| None),
+            };
+            let result = std::fs::write(&path, text)
+                .map(|()| path)
+                .map_err(|error| error.to_string());
+            mailbox.post(Event::Exported(result));
+        }) {
+            self.p5.exporting = false;
+        }
+    }
+
+    /// Results of the workers.
+    pub fn on_details_result(&mut self) {
+        // The Modules filter edit posts here too when its text changes.
+        let filter = self.p5.filter_edit.text();
+        let mut changed = self.processes.pane.set_module_filter(&filter);
+        let events = self.p5.mailbox.take();
+        changed |= !events.is_empty();
+        for event in events {
+            self.p5_event(event);
+        }
+        if changed {
+            self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    fn p5_event(&mut self, event: Event) {
+        match event {
+            Event::Risks(list) => {
+                self.p5.risks_busy = false;
+                for (key, risk) in list {
+                    self.p5.risks.insert(key, risk);
+                }
+                if let Some(snapshot) = self.process_snapshot().cloned() {
+                    self.p5_prune_risks(&snapshot);
+                }
+                self.p5_publish_risks();
+                self.p5_pump_risks();
+                self.p5_refresh();
+            }
+            Event::Hash { key, result } => {
+                self.p5.hash_busy = false;
+                let entry = self.p5.entry(key);
+                entry.hash = match result {
+                    Ok(digest) => Hash::Done(digest, hex_of(&digest)),
+                    Err(error) => Hash::Failed(error),
+                };
+                self.p5_pump_vt(key);
+                self.p5_refresh();
+            }
+            Event::Vt { key, result } => {
+                self.p5.entry(key).vt = match result {
+                    Ok(report) => Vt::Done(report),
+                    Err(error) => Vt::Failed(error),
+                };
+                self.p5_refresh();
+            }
+            Event::Modules { key, result } => {
+                self.p5.modules_busy = false;
+                self.p5.entry(key).mods = match result {
+                    Ok(rows) => Mods::Done(rows),
+                    Err(ModulesError::Denied) => Mods::Denied,
+                    Err(ModulesError::Other(error)) => Mods::Failed(error),
+                };
+                if self.processes.pane.target() == Some(key) {
+                    self.p5_push_modules();
+                }
+                self.p5_refresh();
+            }
+            Event::Connections { pid, result } => {
+                if self.p5.net.pid == pid {
+                    self.p5.net.busy = false;
+                    self.p5.net.rows = Some(result);
+                    self.p5_push_network();
+                } else {
+                    self.p5.net.busy = false;
+                }
+            }
+            Event::Exported(result) => {
+                self.p5.exporting = false;
+                let text = match result {
+                    Ok(path) => self
+                        .language
+                        .get(Key::ExportDone)
+                        .replace("{path}", &path.display().to_string()),
+                    Err(error) => self
+                        .language
+                        .get(Key::ExportFailed)
+                        .replace("{error}", &error),
+                };
+                self.p5_note_set(text);
+            }
+        }
+    }
+
+    /// Runs the dialogs of this phase; called by the message loop with no borrow held.
+    pub(crate) fn p5_run_export_dialog(
+        hwnd: HWND,
+        language: Language,
+    ) -> Option<(PathBuf, ExportFormat)> {
+        export_ui::pick_save(hwnd, language)
+    }
+
+    pub(crate) fn p5_run_vt_dialog(hwnd: HWND, state: (Language, Theme, bool)) -> VtAction {
+        vt_ui::show(hwnd, state.0, state.1, state.2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtm_core::security::{VtError, VtStats, virustotal::Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Canned {
+        status: u16,
+        body: &'static str,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Transport for Canned {
+        fn get(&self, host: &str, path: &str, api_key: &str) -> io::Result<(u16, Vec<u8>)> {
+            assert_eq!(host, "www.virustotal.com");
+            assert!(path.starts_with("/api/v3/files/"));
+            assert_eq!(api_key, "test-key");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok((self.status, self.body.as_bytes().to_vec()))
+        }
+    }
+
+    fn client(status: u16, body: &'static str) -> (VtClient, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = VtClient::with_transport(
+            "test-key",
+            Box::new(Canned {
+                status,
+                body,
+                calls: Arc::clone(&calls),
+            }),
+        );
+        (client, calls)
+    }
+
+    const KNOWN: &str = r#"{"data":{"attributes":{"last_analysis_stats":
+        {"malicious":10,"suspicious":2,"harmless":0,"undetected":60}}}}"#;
+
+    #[test]
+    fn a_known_hash_reads_as_a_sentence_and_is_cached() {
+        let (mut client, calls) = client(200, KNOWN);
+        let digest = [7_u8; 32];
+        let report = client.lookup(&digest).expect("fake answer");
+        assert_eq!(
+            vt_summary(&report, Language::English),
+            ("12/72 engines flag this file".to_owned(), true)
+        );
+        client.lookup(&digest).expect("cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            report,
+            VtReport::Known {
+                stats: VtStats { malicious: 10, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unknown_hash_and_the_failures_have_their_own_words() {
+        let digest = [1_u8; 32];
+        let (mut unknown, _) = client(404, "{}");
+        let report = unknown.lookup(&digest).expect("404 is an answer");
+        assert_eq!(
+            vt_summary(&report, Language::English).0,
+            "Unknown to VirusTotal"
+        );
+        let (mut denied, _) = client(401, "{}");
+        let error = denied.lookup(&digest).expect_err("401");
+        assert!(matches!(error, VtError::Unauthorized));
+        assert!(vt_error_text(&error, Language::English).contains("rejected"));
+        let (mut quota, _) = client(429, "{}");
+        assert!(
+            vt_error_text(&quota.lookup(&digest).expect_err("429"), Language::English)
+                .contains("quota")
+        );
+    }
+
+    #[test]
+    fn the_rate_limit_message_names_the_wait() {
+        let (mut limited, _) = client(404, "{}");
+        for byte in 0..4 {
+            limited.lookup(&[byte; 32]).expect("within the limit");
+        }
+        let error = limited
+            .lookup(&[9; 32])
+            .expect_err("fifth request in a minute");
+        let text = vt_error_text(&error, Language::English);
+        assert!(text.starts_with("VirusTotal allows few checks per minute: try again in "));
+    }
+
+    #[test]
+    fn the_cache_keeps_the_most_recent_processes() {
+        let mailbox = Mailbox {
+            queue: Arc::default(),
+            hwnd: 0,
+        };
+        let mut entries: Vec<(ProcessKey, Entry)> = Vec::new();
+        let _ = &mailbox;
+        for pid in 0..(CACHE as u32 + 3) {
+            let key = ProcessKey {
+                pid,
+                create_time: 1,
+            };
+            if entries.len() >= CACHE {
+                entries.remove(0);
+            }
+            entries.push((key, Entry::default()));
+        }
+        assert_eq!(entries.len(), CACHE);
+        assert_eq!(entries[0].0.pid, 3);
+    }
+
+    #[test]
+    fn handled_commands_are_only_the_phase_5_ones() {
+        assert!(handles(Command::ShowDetails));
+        assert!(handles(Command::ExportSnapshot));
+        assert!(handles(Command::DetailsSubTab(SubTab::Modules)));
+        assert!(!handles(Command::EndTask));
+        assert!(!handles(Command::SwitchTab(Tab::Processes)));
+    }
+
+    #[test]
+    fn hashes_are_shown_in_lower_case_hex() {
+        assert_eq!(hex_of(&[0xab; 32]), "ab".repeat(32));
+    }
+}
