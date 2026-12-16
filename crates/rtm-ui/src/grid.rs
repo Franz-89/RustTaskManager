@@ -495,7 +495,33 @@ impl Grid {
         use crate::strings::Key;
         let theme = context.theme;
         let header = self.header_rect();
-        gfx.fill(header, theme.surface)?;
+        let hovered = self
+            .pointer
+            .filter(|&point| !self.track().is_some_and(|(track, _)| track.contains(point)))
+            .and_then(|point| self.row_at(point));
+        let viewport = gfx.scroll_layer(self.body, true);
+        let visible = self.visible_rows();
+        let first = visible
+            .start
+            .saturating_sub(((self.body.top - viewport.top) / m::ROW).ceil() as usize);
+        let last = (visible.end + ((viewport.bottom - self.body.bottom) / m::ROW).ceil() as usize)
+            .min(self.len);
+        gfx.clip(viewport, |gfx| {
+            for index in first..last {
+                let rect = self.row_rect(index);
+                let selected = self.selected == Some(index);
+                if selected || hovered == Some(index) {
+                    gfx.highlight(rect, selected, selected);
+                }
+                paint_row(gfx, index, rect, &self.edges)?;
+            }
+            Ok(())
+        })?;
+        gfx.glass(
+            header.inset(m::PILL_INSET, 0.0),
+            8.0,
+            crate::gfx::Glass::Header,
+        );
         gfx.clip(header, |gfx| {
             for (index, &(left, right)) in self.edges.iter().enumerate() {
                 let rect = Rect::new(left, header.top, right, header.bottom);
@@ -513,7 +539,7 @@ impl Grid {
                         context.language.get(key),
                         Rect::new(text.right, header.top, rect.right, header.bottom),
                         TextStyle::Center,
-                        theme.accent,
+                        theme.accent_text,
                     )?;
                 }
                 let right_aligned = numeric.get(index).copied().unwrap_or(false);
@@ -544,48 +570,6 @@ impl Grid {
                     Rect::new(x - width / 2.0, header.top, x + width / 2.0, header.bottom),
                     theme.accent,
                 )?;
-            }
-            Ok(())
-        })?;
-        gfx.fill(
-            Rect::new(
-                header.left,
-                header.bottom - context.dpi.hairline(),
-                header.right,
-                header.bottom,
-            ),
-            theme.border,
-        )?;
-        let hovered = self
-            .pointer
-            .filter(|&point| !self.track().is_some_and(|(track, _)| track.contains(point)))
-            .and_then(|point| self.row_at(point));
-        gfx.clip(self.body, |gfx| {
-            for index in self.visible_rows() {
-                let rect = self.row_rect(index);
-                let selected = self.selected == Some(index);
-                if selected || hovered == Some(index) {
-                    gfx.fill(
-                        rect,
-                        if selected {
-                            theme.selected
-                        } else {
-                            theme.hover
-                        },
-                    )?;
-                }
-                paint_row(gfx, index, rect, &self.edges)?;
-                if selected {
-                    gfx.fill(
-                        Rect::new(
-                            rect.left,
-                            rect.top,
-                            rect.left + context.dpi.dips(m::SELECTION_BAR_PIXELS),
-                            rect.bottom,
-                        ),
-                        theme.accent,
-                    )?;
-                }
             }
             Ok(())
         })?;

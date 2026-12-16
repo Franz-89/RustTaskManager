@@ -97,13 +97,13 @@ Misurate con `cargo xtask bench` il 16/12/2026 su Ryzen 5 3600 (12 processori lo
 
 | Misura | RustTaskManager | Gestione attività |
 | --- | ---: | ---: |
-| Tempo fino alla finestra visibile (mediana) | 30,1 ms | 42,6 ms |
-| Memoria privata | 15,9 MiB | 40,5 MiB |
-| Set di lavoro | 29,6 MiB | 66,0 MiB |
-| CPU media (normalizzata sulla macchina) | 0,148% | 0,269% |
-| Dimensione dell'eseguibile | 2,00 MiB | 1,29 MiB |
+| Tempo fino alla finestra visibile (mediana) | 26,6 ms | 42,4 ms |
+| Memoria privata | 8,9 MiB | 40,7 MiB |
+| Set di lavoro | 23,9 MiB | 66,3 MiB |
+| CPU media (normalizzata sulla macchina) | 0,148% | 0,252% |
+| Dimensione dell'eseguibile | 2,19 MiB | 1,29 MiB |
 
-Sotto un carico di CPU e memoria generato da `cargo xtask stress` l'interfaccia ha risposto in meno di 4 ms al massimo e senza timeout.
+Sotto un carico di CPU e memoria generato da `cargo xtask stress` l'interfaccia ha risposto in meno di 11 ms al massimo e senza timeout.
 
 ## Requisiti
 

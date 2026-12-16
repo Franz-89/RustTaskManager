@@ -28,7 +28,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_SIZEWE, LoadCur
 
 /// Height of the description area under the table.
 const DETAILS_HEIGHT: f32 = 48.0;
-const BUTTON_PAD: f32 = 10.0;
+const BUTTON_PAD: f32 = 12.0;
+/// The smallest horizontal padding the buttons shrink to before the last one is cut.
+const BUTTON_PAD_MIN: f32 = 6.0;
+/// Space kept between the last button and the check box.
+const TOGGLE_CLEARANCE: f32 = 8.0;
+/// A cut-off last button narrower than this is not laid out at all.
+const BUTTON_MIN_WIDTH: f32 = 40.0;
+/// Label inset of a cut-off button, so the label ellipsizes inside the visible part.
+const CUT_LABEL_INSET: f32 = 6.0;
+/// Cards sit 12 DIP from the window edge, like the chrome capsules; the buttons sit 6 DIP
+/// inside the toolbar card.
+const CARD_EDGE: f32 = 12.0;
+const TOOLBAR_PAD: f32 = CARD_EDGE + 6.0;
 const BUTTON_GAP: f32 = 4.0;
 const CHECK_SIZE: f32 = 14.0;
 
@@ -105,7 +117,7 @@ pub(crate) struct ServicesView {
     bounds: Rect,
     toolbar: Rect,
     details: Rect,
-    button_widths: [f32; 6],
+    label_widths: [f32; 6],
     toggle_width: f32,
     hover: Option<Hover>,
     language: Language,
@@ -113,6 +125,50 @@ pub(crate) struct ServicesView {
     pub error: Option<String>,
     descriptions: HashMap<String, Option<Arc<str>>>,
     requested: Option<String>,
+}
+
+/// Where a toolbar button and its label sit. An empty rect means the button is not laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ButtonSlot {
+    rect: Rect,
+    label: Rect,
+}
+
+/// Lays the buttons out from `left`, keeping them left of `limit`. Past the limit the
+/// padding shrinks uniformly (12 down to 6 DIP); then the last button is cut at the limit
+/// with its label inset so it ellipsizes; below 40 DIP it is dropped (empty rects).
+fn fit_buttons(labels: &[f32; 6], left: f32, limit: f32, top: f32, bottom: f32) -> [ButtonSlot; 6] {
+    let count = labels.len() as f32;
+    let fixed = labels.iter().sum::<f32>() + (count - 1.0) * BUTTON_GAP;
+    let pad = if left + fixed + 2.0 * count * BUTTON_PAD <= limit {
+        BUTTON_PAD
+    } else {
+        ((limit - left - fixed) / (2.0 * count)).clamp(BUTTON_PAD_MIN, BUTTON_PAD)
+    };
+    let empty = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut slots = [ButtonSlot {
+        rect: empty,
+        label: empty,
+    }; 6];
+    let mut x = left;
+    for (index, label) in labels.iter().enumerate() {
+        let right = x + label + 2.0 * pad;
+        let last = index == labels.len() - 1;
+        let (right, inset) = if last && right > limit {
+            (limit, CUT_LABEL_INSET)
+        } else {
+            (right, 0.0)
+        };
+        if right - x >= BUTTON_MIN_WIDTH || (!last && right > x) {
+            let rect = Rect::new(x, top, right, bottom);
+            slots[index] = ButtonSlot {
+                rect,
+                label: Rect::new(rect.left + inset, top, rect.right - inset, bottom),
+            };
+        }
+        x = right + BUTTON_GAP;
+    }
+    slots
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +186,7 @@ impl ServicesView {
             bounds: Rect::default(),
             toolbar: Rect::default(),
             details: Rect::default(),
-            button_widths: [60.0; 6],
+            label_widths: [36.0; 6],
             toggle_width: 150.0,
             hover: None,
             language,
@@ -143,8 +199,14 @@ impl ServicesView {
     pub fn measure_controls(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
         self.language = language;
         self.model.set_language(language);
-        for (width, button) in self.button_widths.iter_mut().zip(ToolButton::ALL) {
-            *width = gfx.measure(language.get(button.label()), TextStyle::Body)? + 2.0 * BUTTON_PAD;
+        for (width, button) in self.label_widths.iter_mut().zip(ToolButton::ALL) {
+            // The drop-down button is painted with its arrow: measure what is painted.
+            let label = if button == ToolButton::StartType {
+                format!("{} ▾", language.get(button.label()))
+            } else {
+                language.get(button.label()).to_owned()
+            };
+            *width = gfx.measure(&label, TextStyle::Body)?;
         }
         self.toggle_width =
             gfx.measure(language.get(Key::SvcNonMicrosoft), TextStyle::Body)? + CHECK_SIZE + 12.0;
@@ -256,25 +318,32 @@ impl ServicesView {
 
     // --- layout --------------------------------------------------------------------
 
-    fn button_rect(&self, button: ToolButton) -> Rect {
+    /// The laid-out slot of a button: its rect and the rect of its label. Paint,
+    /// hit-testing and UI Automation all read this, so they always agree.
+    fn button_slot(&self, button: ToolButton) -> ButtonSlot {
         let index = ToolButton::ALL
             .iter()
             .position(|candidate| *candidate == button)
             .unwrap_or(0);
-        let left = self.toolbar.left
-            + m::TOP_PAD
-            + self.button_widths[..index].iter().sum::<f32>()
-            + index as f32 * BUTTON_GAP;
-        Rect::new(
-            left,
-            self.toolbar.top + m::MODE_MARGIN,
-            left + self.button_widths[index],
-            self.toolbar.top + m::MODE_MARGIN + m::MODE_HEIGHT,
-        )
+        let top = self.toolbar.top + m::MODE_MARGIN;
+        let bottom = top + m::MODE_HEIGHT;
+        let limit = self.toggle_rect().left - TOGGLE_CLEARANCE;
+        let slots = fit_buttons(
+            &self.label_widths,
+            self.toolbar.left + TOOLBAR_PAD,
+            limit,
+            top,
+            bottom,
+        );
+        slots[index]
+    }
+
+    fn button_rect(&self, button: ToolButton) -> Rect {
+        self.button_slot(button).rect
     }
 
     fn toggle_rect(&self) -> Rect {
-        let right = self.toolbar.right - m::TOP_PAD;
+        let right = self.toolbar.right - TOOLBAR_PAD;
         Rect::new(
             right - self.toggle_width,
             self.toolbar.top + m::MODE_MARGIN,
@@ -286,7 +355,10 @@ impl ServicesView {
     fn hover_at(&self, point: Point) -> Option<Hover> {
         ToolButton::ALL
             .into_iter()
-            .find(|button| self.button_rect(*button).contains(point))
+            .find(|button| {
+                let rect = self.button_rect(*button);
+                rect.width() > 0.0 && rect.contains(point)
+            })
             .map(Hover::Button)
             .or_else(|| self.toggle_rect().contains(point).then_some(Hover::Toggle))
     }
@@ -317,7 +389,7 @@ impl ServicesView {
             self.bounds.left,
             self.toolbar.bottom,
             self.bounds.right,
-            (self.bounds.bottom - DETAILS_HEIGHT).max(self.toolbar.bottom),
+            (self.bounds.bottom - 2.0 - DETAILS_HEIGHT).max(self.toolbar.bottom),
         )
     }
 
@@ -437,31 +509,19 @@ impl ServicesView {
         &self,
         gfx: &mut Graphics,
         context: &PaintContext<'_>,
-        rect: Rect,
+        slot: ButtonSlot,
         label: &str,
         enabled: bool,
         hovered: bool,
     ) -> Result<()> {
         let theme = context.theme;
-        let pixel = context.dpi.hairline();
-        gfx.fill(rect, theme.border)?;
-        let inner = Rect::new(
-            rect.left + pixel,
-            rect.top + pixel,
-            rect.right - pixel,
-            rect.bottom - pixel,
-        );
-        gfx.fill(
-            inner,
-            if hovered && enabled {
-                theme.hover
-            } else {
-                theme.background
-            },
-        )?;
+        if slot.rect.width() <= 0.0 {
+            return Ok(());
+        }
+        gfx.button(slot.rect, hovered && enabled);
         gfx.text(
             label,
-            rect,
+            slot.label,
             TextStyle::Center,
             if enabled { theme.text } else { theme.secondary },
         )
@@ -481,7 +541,7 @@ impl ServicesView {
             self.paint_button(
                 gfx,
                 context,
-                self.button_rect(button),
+                self.button_slot(button),
                 label,
                 self.can(button),
                 self.hover == Some(Hover::Button(button)),
@@ -489,7 +549,7 @@ impl ServicesView {
         }
         let toggle = self.toggle_rect();
         if self.hover == Some(Hover::Toggle) {
-            gfx.fill(toggle, theme.hover)?;
+            gfx.round(toggle, 8.0, theme.hover, 1.0);
         }
         let top = toggle.top + (toggle.height() - CHECK_SIZE) / 2.0;
         let boxed = Rect::new(
@@ -498,22 +558,13 @@ impl ServicesView {
             toggle.left + 4.0 + CHECK_SIZE,
             top + CHECK_SIZE,
         );
-        let pixel = context.dpi.hairline();
-        gfx.fill(boxed, theme.secondary)?;
         let checked = self.model.non_microsoft();
-        gfx.fill(
-            Rect::new(
-                boxed.left + pixel,
-                boxed.top + pixel,
-                boxed.right - pixel,
-                boxed.bottom - pixel,
-            ),
-            if checked {
-                theme.accent
-            } else {
-                theme.background
-            },
-        )?;
+        if checked {
+            gfx.round(boxed, 4.0, theme.accent, 1.0);
+        } else {
+            gfx.round(boxed, 4.0, theme.background, 1.0);
+            gfx.outline(boxed, 4.0, theme.secondary);
+        }
         if checked {
             gfx.text(
                 "✓",
@@ -544,11 +595,12 @@ impl View for ServicesView {
             bounds.right,
             bounds.top + m::MODE_HEIGHT + 2.0 * m::MODE_MARGIN,
         );
+        // The card ends 4 DIP above the view bottom (2 inset + 2 here): 8 DIP to the status capsule.
         self.details = Rect::new(
             bounds.left,
-            (bounds.bottom - DETAILS_HEIGHT).max(self.toolbar.bottom),
+            (bounds.bottom - 2.0 - DETAILS_HEIGHT).max(self.toolbar.bottom),
             bounds.right,
-            bounds.bottom,
+            bounds.bottom - 2.0,
         );
         self.grid.layout(self.grid_bounds(), &self.widths);
         self.grid.set_len(self.model.len());
@@ -557,7 +609,6 @@ impl View for ServicesView {
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         let theme = context.theme;
-        self.paint_toolbar(gfx, context)?;
         let titles: Vec<&str> = ServiceColumn::ALL
             .iter()
             .map(|column| context.language.get(column.title()))
@@ -594,6 +645,9 @@ impl View for ServicesView {
                 Ok(())
             },
         )?;
+        gfx.restore_ambient(self.toolbar);
+        gfx.card(self.toolbar.inset(CARD_EDGE, 3.0));
+        self.paint_toolbar(gfx, context)?;
         let body = self.grid.body();
         if let Some(error) = &self.error {
             gfx.text(
@@ -623,22 +677,14 @@ impl View for ServicesView {
                 theme.secondary,
             )?;
         }
-        let pixel = context.dpi.hairline();
-        gfx.fill(
-            Rect::new(
-                self.details.left,
-                self.details.top,
-                self.details.right,
-                self.details.top + pixel,
-            ),
-            theme.border,
-        )?;
+        gfx.restore_ambient(self.details);
+        gfx.card(self.details.inset(CARD_EDGE, 2.0));
         let (description, dependencies) = self.details_text();
         let line = (self.details.height() - 8.0) / 2.0;
         let first = Rect::new(
-            self.details.left + m::TOP_PAD,
+            self.details.left + TOOLBAR_PAD + 2.0,
             self.details.top + 4.0,
-            self.details.right - m::TOP_PAD,
+            self.details.right - TOOLBAR_PAD - 2.0,
             self.details.top + 4.0 + line,
         );
         gfx.text(&description, first, TextStyle::Body, theme.text)?;
@@ -741,6 +787,35 @@ mod tests {
             account: None,
             is_microsoft: false,
         }
+    }
+
+    #[test]
+    fn buttons_shrink_then_cut_then_drop() {
+        let labels = [40.0, 40.0, 50.0, 70.0, 80.0, 90.0];
+        let run = |limit: f32| fit_buttons(&labels, 18.0, limit, 0.0, 28.0);
+        // Fits: natural 12 DIP padding.
+        let wide = run(1000.0);
+        assert_eq!(wide[0].rect.width(), 40.0 + 24.0);
+        assert_eq!(wide[5].label, wide[5].rect);
+        // Natural: 18 + 370 + 20 + 144 = 552. Slightly less: padding shrinks uniformly.
+        let tight = run(530.0);
+        let pad = (tight[0].rect.width() - 40.0) / 2.0;
+        assert!((6.0..12.0).contains(&pad));
+        assert!((tight[3].rect.width() - 70.0 - 2.0 * pad).abs() < 1e-3);
+        assert!(tight[5].rect.right <= 530.0 + 1e-3);
+        assert_eq!(tight[5].label, tight[5].rect);
+        // Minimum padding still too wide: the last button is cut, label inset by 6.
+        let cut = run(450.0);
+        assert_eq!(cut[0].rect.width(), 40.0 + 12.0);
+        assert_eq!(cut[5].rect.right, 450.0);
+        assert!(cut[5].rect.width() >= BUTTON_MIN_WIDTH);
+        assert_eq!(cut[5].label.left, cut[5].rect.left + 6.0);
+        assert_eq!(cut[5].label.right, 444.0);
+        // Under 40 DIP left: dropped.
+        let dropped = run(cut[5].rect.left + 39.0);
+        assert!(dropped[5].rect.width() <= 0.0);
+        assert!(dropped[5].label.width() <= 0.0);
+        assert!(dropped[4].rect.width() > 0.0);
     }
 
     #[test]

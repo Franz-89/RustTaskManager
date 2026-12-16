@@ -1,9 +1,16 @@
-use std::{mem::size_of, ptr::null_mut};
+use std::{mem::size_of, ptr::null_mut, sync::OnceLock};
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND},
         Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SystemParametersInfoW,
+            },
+        },
     },
     core::PCWSTR,
     w,
@@ -26,6 +33,23 @@ impl Color {
         u32::from_le_bytes([red, green, blue, 0])
     }
 
+    pub fn luminance(self) -> f32 {
+        let [r, g, b, _] = self.channels().map(|c| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        r * 0.2126 + g * 0.7152 + b * 0.0722
+    }
+
+    pub fn contrast(self, other: Self) -> f32 {
+        let a = self.luminance() + 0.05;
+        let b = other.luminance() + 0.05;
+        a.max(b) / a.min(b)
+    }
+
     pub fn mix(self, overlay: Self, fraction: f32) -> Self {
         let base = self.0.to_be_bytes();
         let overlay = overlay.0.to_be_bytes();
@@ -39,6 +63,10 @@ impl Color {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     pub dark: bool,
+    pub transparent: bool,
+    pub motion: bool,
+    pub high_contrast: bool,
+    pub accent_text: Color,
     pub background: Color,
     pub surface: Color,
     pub border: Color,
@@ -55,26 +83,79 @@ pub struct Theme {
 
 impl Theme {
     pub fn current() -> Self {
-        let dark = registry_dword(
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("AppsUseLightTheme"),
-        ) == Some(0);
+        static OVERRIDES: OnceLock<(Option<bool>, bool)> = OnceLock::new();
+        let &(forced, opaque) = OVERRIDES.get_or_init(|| {
+            (
+                match std::env::var("RTM_THEME").as_deref() {
+                    Ok("light") => Some(false),
+                    Ok("dark") => Some(true),
+                    _ => None,
+                },
+                std::env::var("RTM_TRANSPARENCY").as_deref() == Ok("0"),
+            )
+        });
+        let personalize = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let dark = forced
+            .unwrap_or_else(|| registry_dword(personalize, w!("AppsUseLightTheme")) == Some(0));
         let accent = registry_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))
             .map_or(Color::rgb(0x0067c0), |abgr| {
                 let [r, g, b, _] = abgr.to_le_bytes();
                 Color(u32::from_be_bytes([r, g, b, 255]))
             });
-        Self::new(dark, accent)
+        let mut theme = Self::new(dark, accent);
+        theme.transparent =
+            !opaque && registry_dword(personalize, w!("EnableTransparency")) != Some(0);
+        let mut hc = HIGHCONTRASTW {
+            cbSize: size_of::<HIGHCONTRASTW>() as u32,
+            ..Default::default()
+        };
+        let mut motion = 1_i32;
+        // SAFETY: SPI writes the documented HIGHCONTRASTW and BOOL outputs synchronously.
+        unsafe {
+            SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0);
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
+        }
+        theme.motion = motion != 0;
+        if hc.dwFlags & HCF_HIGHCONTRASTON != 0 {
+            let system = |index| {
+                // SAFETY: GetSysColor takes a system color index and returns a COLORREF.
+                let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
+                Color(u32::from_be_bytes([r, g, b, 255]))
+            };
+            let bg = system(COLOR_WINDOW);
+            let fg = system(COLOR_WINDOWTEXT);
+            let highlight = system(COLOR_HIGHLIGHT);
+            theme = Self {
+                dark: bg.luminance() < fg.luminance(),
+                high_contrast: true,
+                transparent: false,
+                motion: false,
+                background: bg,
+                surface: bg,
+                text: fg,
+                secondary: fg,
+                border: fg,
+                warning: fg,
+                selected: bg,
+                hover: bg,
+                accent: highlight,
+                accent_text: fg,
+                graphs: [fg; 5],
+                heat_alpha: 0.0,
+                heat: bg,
+            };
+        }
+        theme
     }
 
     pub fn new(dark: bool, accent: Color) -> Self {
         let [background, surface, border, text, secondary, hover, warning] = if dark {
             [
-                0x1c1c1e, 0x232326, 0x34353a, 0xe8e8ea, 0x9a9ca3, 0x2a2b2f, 0xff99a4,
+                0x1b1c1f, 0x26282d, 0x3c3f46, 0xf3f4f6, 0xb9bec9, 0x34363b, 0xff99a4,
             ]
         } else {
             [
-                0xffffff, 0xf7f7f8, 0xe4e5e8, 0x1b1c1f, 0x5c5f66, 0xf0f2f5, 0xc42b1c,
+                0xf4f6fa, 0xffffff, 0xdce1e9, 0x191c23, 0x4c5360, 0xe9ecf1, 0xc42b1c,
             ]
         }
         .map(Color::rgb);
@@ -88,8 +169,16 @@ impl Theme {
         if dark {
             graphs = graphs.map(|color| color.mix(Color::rgb(0xffffff), 0.15));
         }
+        let mut accent_text = accent;
+        while accent_text.contrast(surface) < 4.5 {
+            accent_text = accent_text.mix(text, 0.15);
+        }
         Self {
             dark,
+            high_contrast: false,
+            transparent: true,
+            motion: true,
+            accent_text,
             background,
             surface,
             border,
@@ -98,9 +187,9 @@ impl Theme {
             hover,
             warning,
             accent,
-            selected: background.mix(accent, if dark { 0.28 } else { 0.16 }),
+            selected: background.mix(accent, if dark { 0.30 } else { 0.22 }),
             heat: Color::rgb(0xf5a623),
-            heat_alpha: if dark { 0.28 } else { 0.32 },
+            heat_alpha: if dark { 0.25 } else { 0.27 },
             graphs,
         }
     }

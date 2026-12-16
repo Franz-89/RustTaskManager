@@ -106,6 +106,7 @@ pub fn settings_ini(tab: Option<Tab>) -> String {
 pub struct IsolatedSettings {
     directory: PathBuf,
     previous: Option<OsString>,
+    previous_scope: Option<OsString>,
 }
 
 impl IsolatedSettings {
@@ -127,12 +128,17 @@ impl IsolatedSettings {
             return Err(error);
         }
         let previous = env::var_os("APPDATA");
+        let previous_scope = env::var_os("RTM_INSTANCE_SCOPE");
         // SAFETY: xtask is still single-threaded when the benchmark starts: no other thread
         // reads or writes the environment.
-        unsafe { env::set_var("APPDATA", &directory) };
+        unsafe {
+            env::set_var("APPDATA", &directory);
+            env::set_var("RTM_INSTANCE_SCOPE", format!("bench-{nanos}"));
+        }
         Ok(Some(Self {
             directory,
             previous,
+            previous_scope,
         }))
     }
 }
@@ -144,6 +150,10 @@ impl Drop for IsolatedSettings {
             match &self.previous {
                 Some(value) => env::set_var("APPDATA", value),
                 None => env::remove_var("APPDATA"),
+            }
+            match &self.previous_scope {
+                Some(value) => env::set_var("RTM_INSTANCE_SCOPE", value),
+                None => env::remove_var("RTM_INSTANCE_SCOPE"),
             }
         }
         let _ = fs::remove_dir_all(&self.directory);

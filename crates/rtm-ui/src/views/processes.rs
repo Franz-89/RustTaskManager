@@ -181,24 +181,20 @@ impl View for ProcessView {
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         let theme = context.theme;
-        for (mode, rect) in self.segments() {
-            let active = mode == self.state.mode;
-            gfx.fill(rect, theme.border)?;
-            let pixel = context.dpi.hairline();
-            let body = Rect::new(
-                rect.left + pixel,
-                rect.top + pixel,
-                rect.right - pixel,
-                rect.bottom - pixel,
-            );
-            gfx.fill(
-                body,
-                if active {
-                    theme.selected
-                } else {
-                    theme.background
-                },
-            )?;
+        self.table
+            .paint(gfx, context, self.snapshot.as_deref(), &self.state)?;
+        gfx.restore_ambient(Rect {
+            bottom: self.table.header_rect().top,
+            ..self.bounds
+        });
+        let segments = self.mode_segments();
+        let control = Rect {
+            right: segments[2].1.right,
+            ..segments[0].1
+        };
+        gfx.segmented(control.expand(crate::metrics::SEGMENT_PAD));
+        for (mode, body) in segments {
+            gfx.segment(body, mode == self.state.mode, false);
             gfx.text(
                 context.language.get(mode.label()),
                 body,
@@ -206,8 +202,6 @@ impl View for ProcessView {
                 theme.text,
             )?;
         }
-        self.table
-            .paint(gfx, context, self.snapshot.as_deref(), &self.state)?;
         self.pane.paint(gfx, context)
     }
 

@@ -20,18 +20,19 @@ Entrambi sulla scheda `Processi`, a riposo, con la velocità di aggiornamento pr
 
 | Misura | RustTaskManager | Gestione attività |
 | --- | ---: | ---: |
-| Tempo fino alla finestra visibile (mediana) | 30,1 ms | 42,6 ms |
-| Tempo fino alla finestra visibile (min / max) | 23,6 / 69,1 ms | 39,5 / 94,6 ms |
-| Memoria privata (media / picco) | 15,93 / 16,07 MiB | 40,52 / 40,65 MiB |
-| Set di lavoro (media / picco) | 29,58 / 29,69 MiB | 66,00 / 66,16 MiB |
-| CPU media (normalizzata sulla macchina) | 0,148% | 0,269% |
-| CPU di picco | 0,260% | 0,911% |
-| CPU nei 10 s di riscaldamento (media / picco) | 0,273% / 1,041% | 1,939% / 7,548% |
-| Dimensione dell'eseguibile | 2,00 MiB (2.098.176 byte) | 1,29 MiB (1.356.296 byte) |
+| Tempo fino alla finestra visibile (mediana) | 26,6 ms | 42,4 ms |
+| Tempo fino alla finestra visibile (min / max) | 23,8 / 60,3 ms | 41,2 / 130,9 ms |
+| Memoria privata (media / picco) | 8,92 / 9,11 MiB | 40,72 / 40,80 MiB |
+| Set di lavoro (media / picco) | 23,93 / 24,05 MiB | 66,25 / 66,34 MiB |
+| CPU media (normalizzata sulla macchina) | 0,148% | 0,252% |
+| CPU di picco | 0,260% | 0,521% |
+| CPU nei 10 s di riscaldamento (media / picco) | 0,221% / 1,042% | 2,070% / 8,072% |
+| Dimensione dell'eseguibile | 2,19 MiB (2.295.296 byte) | 1,29 MiB (1.356.296 byte) |
 
 Note:
 
-- RustTaskManager usa circa il 40% della memoria privata di Gestione attività e si avvia più in fretta, ma l'eseguibile è più grande (2,00 MiB contro 1,29 MiB): il confronto riguarda solo il file `.exe`.
+- RustTaskManager usa circa il 22% della memoria privata di Gestione attività e si avvia più in fretta, ma l'eseguibile è più grande (2,19 MiB contro 1,29 MiB): il confronto riguarda solo il file `.exe`.
+- Questa serie include il restyle con effetto vetro della fase 7; la memoria privata è scesa soprattutto perché la scheda Processi ora disegna le righe a bande.
 - Il tempo fino alla finestra visibile è la prima finestra mostrata, non il momento in cui l'elenco dei processi è completo.
 
 ### Altre schede di RustTaskManager
@@ -40,10 +41,10 @@ Stessa misura con `--tab performance` (grafici in tempo reale):
 
 | Misura | Scheda Prestazioni |
 | --- | ---: |
-| Tempo fino alla finestra visibile (mediana, min / max) | 24,3 ms (23,7 / 57,2 ms) |
-| Memoria privata (media / picco) | 14,60 / 14,74 MiB |
-| Set di lavoro (media / picco) | 28,93 / 29,02 MiB |
-| CPU media / di picco | 0,184% / 0,391% |
+| Tempo fino alla finestra visibile (mediana, min / max) | 24,6 ms (22,9 / 66,9 ms) |
+| Memoria privata (media / picco) | 13,83 / 13,98 MiB |
+| Set di lavoro (media / picco) | 28,95 / 29,01 MiB |
+| CPU media / di picco | 0,130% / 0,260% |
 
 ## Test di carico
 
@@ -51,11 +52,11 @@ Stessa misura con `--tab performance` (grafici in tempo reale):
 
 | Fase | Campioni | p50 | p95 | p99 | Max | Timeout | CPU di rtm (media / picco) | Memoria privata (picco) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prima del carico | 50 | 0,0 ms | 0,2 ms | 68,5 ms | 68,5 ms | 0 | 0,3% / 0,8% | 15,31 MiB |
-| Sotto carico | 200 | 0,1 ms | 0,3 ms | 2,1 ms | 3,6 ms | 0 | 0,1% / 0,3% | 15,66 MiB |
-| Dopo il carico | 36 | 0,0 ms | 0,2 ms | 0,3 ms | 0,3 ms | 0 | 0,1% / 0,3% | 15,80 MiB |
+| Prima del carico | 50 | 0,0 ms | 0,3 ms | 35,9 ms | 35,9 ms | 0 | 0,4% / 1,0% | 8,46 MiB |
+| Sotto carico | 200 | 0,1 ms | 0,7 ms | 3,8 ms | 10,1 ms | 0 | 0,2% / 0,3% | 9,05 MiB |
+| Dopo il carico | 39 | 0,1 ms | 0,1 ms | 0,3 ms | 0,3 ms | 0 | 0,2% / 0,3% | 8,87 MiB |
 
-L'interfaccia ha continuato a rispondere (nessun timeout su 2000 ms per sondaggio). Il massimo di 68,5 ms prima del carico è un episodio isolato: il p95 della stessa fase è di 0,2 ms.
+L'interfaccia ha continuato a rispondere (nessun timeout su 2000 ms per sondaggio). Il massimo di 35,9 ms prima del carico è un episodio isolato: il p95 della stessa fase è di 0,3 ms.
 
 ## Come ripetere le misure
 

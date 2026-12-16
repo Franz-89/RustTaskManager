@@ -22,8 +22,15 @@ const ITEM_PAD_Y: f32 = 8.0;
 const SPARKLINE_WIDTH: f32 = 72.0;
 const SPARKLINE_GAP: f32 = 10.0;
 
-const DETAIL_PAD_X: f32 = 16.0;
-const DETAIL_PAD_Y: f32 = 12.0;
+/// Cards sit 12 DIP from the window edge, like the chrome capsules; the sidebar item cards are
+/// drawn 5 DIP inside their rectangles.
+const SIDEBAR_INSET: f32 = 7.0;
+/// Detail card padding, and the distance of its content from the window edge (12 + 9).
+const DETAIL_PAD: f32 = 9.0;
+const DETAIL_PAD_X: f32 = 12.0 + DETAIL_PAD;
+const DETAIL_PAD_Y: f32 = 2.0 + DETAIL_PAD;
+/// Card gap: sidebar card edge (5 DIP inside the sidebar) to the detail card, 8 DIP.
+const DETAIL_GAP: f32 = 12.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const GRAPH_LABEL_HEIGHT: f32 = 18.0;
 const CORE_GAP: f32 = 6.0;
@@ -147,7 +154,7 @@ impl PerformanceView {
     }
 
     pub(crate) fn detail_bounds(&self) -> Rect {
-        self.detail_rect()
+        self.detail_rect().expand(DETAIL_PAD)
     }
 
     pub(crate) fn select_resource_index(&mut self, index: usize) -> bool {
@@ -474,20 +481,19 @@ impl PerformanceView {
     fn sidebar_rect(&self) -> Rect {
         let width = (self.bounds.width() * 0.4).min(SIDEBAR_WIDTH);
         Rect::new(
-            self.bounds.left,
+            self.bounds.left + SIDEBAR_INSET,
             self.bounds.top,
-            self.bounds.left + width,
+            self.bounds.left + SIDEBAR_INSET + width,
             self.bounds.bottom,
         )
     }
 
     fn detail_rect(&self) -> Rect {
         let sidebar = self.sidebar_rect();
-        let pixel = self.dpi.hairline();
         Rect::new(
-            (sidebar.right + pixel + DETAIL_PAD_X).min(self.bounds.right),
+            (sidebar.right + DETAIL_GAP).min(self.bounds.right),
             (self.bounds.top + DETAIL_PAD_Y).min(self.bounds.bottom),
-            (self.bounds.right - DETAIL_PAD_X).max(sidebar.right + pixel),
+            (self.bounds.right - DETAIL_PAD_X).max(sidebar.right),
             (self.bounds.bottom - DETAIL_PAD_Y).max(self.bounds.top),
         )
     }
@@ -600,28 +606,20 @@ impl PerformanceView {
     ) -> Result<()> {
         let sidebar = self.sidebar_rect();
         let theme = context.theme;
-        let pixel = context.dpi.hairline();
-        let bar_w = context.dpi.dips(m::SELECTION_BAR_PIXELS);
-
-        gfx.clip(sidebar, |gfx| {
+        let viewport = gfx.scroll_layer(sidebar, false);
+        gfx.clip(viewport, |gfx| {
             for (index, resource) in self.resources.iter().enumerate() {
                 let top = sidebar.top + index as f32 * ITEM_HEIGHT - self.scroll;
                 let bottom = top + ITEM_HEIGHT;
-                if bottom <= sidebar.top || top >= sidebar.bottom {
+                if bottom <= viewport.top || top >= viewport.bottom {
                     continue;
                 }
                 let item = Rect::new(sidebar.left, top, sidebar.right, bottom);
                 let is_selected = resource == &self.selected;
-                if is_selected {
-                    gfx.fill(item, theme.selected)?;
-                    gfx.fill(
-                        Rect::new(item.left, item.top, item.left + bar_w, item.bottom),
-                        theme.accent,
-                    )?;
-                } else if self.hovered_item == Some(index) {
-                    gfx.fill(item, theme.hover)?;
+                gfx.card(item.inset(5.0, 2.0));
+                if is_selected || self.hovered_item == Some(index) {
+                    gfx.highlight(item.inset(1.0, 1.0), is_selected, is_selected);
                 }
-
                 let spark = Rect::new(
                     item.left + ITEM_PAD_X,
                     item.top + ITEM_PAD_Y,
@@ -650,15 +648,7 @@ impl PerformanceView {
             Ok(())
         })?;
 
-        gfx.fill(
-            Rect::new(
-                sidebar.right,
-                sidebar.top,
-                sidebar.right + pixel,
-                sidebar.bottom,
-            ),
-            theme.border,
-        )
+        Ok(())
     }
 
     fn paint_sparkline(
@@ -670,7 +660,7 @@ impl PerformanceView {
         color: Color,
         theme: &Theme,
     ) -> Result<()> {
-        gfx.fill(rect, theme.background)?;
+        gfx.round(rect, 6.0, theme.background, 1.0);
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
@@ -733,11 +723,12 @@ impl PerformanceView {
         let inset = inner_rect(rect, 1.0);
         let count = map_points(inset, &values[..slots], range, max_value, &mut points);
         if count >= 2 {
-            let fill_alpha = if theme.dark { 0.24 } else { 0.20 };
+            let fill_alpha = 0.30;
             gfx.polyline_area(inset, &points[..count], inset.bottom, color, fill_alpha)?;
             gfx.polyline(inset, &points[..count], 1.0, color)?;
         }
-        gfx.stroke_rect(rect, theme.border)
+        gfx.outline(rect, 6.0, theme.border);
+        Ok(())
     }
 
     fn paint_detail(
@@ -805,7 +796,7 @@ impl PerformanceView {
                 title_right,
                 detail.top + HEADER_HEIGHT,
             ),
-            TextStyle::Large,
+            TextStyle::Section,
             theme.text,
         )?;
         self.paint_cpu_toggle(gfx, context, toggle)?;
@@ -914,29 +905,17 @@ impl PerformanceView {
     ) -> Result<()> {
         let theme = context.theme;
         let lang = context.language;
-        let pixel = context.dpi.hairline();
-        let outer = Rect::new(rects[0].left, rects[0].top, rects[1].right, rects[1].bottom);
-        gfx.fill(outer, theme.border)?;
-        let items = [
+        let outer = Rect {
+            right: rects[1].right,
+            ..rects[0]
+        };
+        gfx.segmented(outer.expand(m::SEGMENT_PAD));
+        for (is_per_core, inner, key) in [
             (false, rects[0], Key::Overall),
             (true, rects[1], Key::LogicalProcessors),
-        ];
-        for (idx, (is_per_core, rect, key)) in items.into_iter().enumerate() {
-            let inner = Rect::new(
-                rect.left + pixel,
-                rect.top + pixel,
-                rect.right - if idx == 1 { pixel } else { 0.0 },
-                rect.bottom - pixel,
-            );
+        ] {
             let active = self.per_core == is_per_core;
-            let bg = if active {
-                theme.selected
-            } else if self.hovered_toggle == Some(is_per_core) {
-                theme.hover
-            } else {
-                theme.surface
-            };
-            gfx.fill(inner, bg)?;
+            gfx.segment(inner, active, self.hovered_toggle == Some(is_per_core));
             gfx.text(
                 lang.get(key),
                 inner,
@@ -969,7 +948,7 @@ impl PerformanceView {
             ((plot.height() - CORE_GAP * (rows.saturating_sub(1)) as f32) / rows as f32).max(8.0);
 
         let theme = context.theme;
-        let fill_alpha = if theme.dark { 0.24 } else { 0.20 };
+        let fill_alpha = 0.30;
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
         let mut label_buf = String::with_capacity(8);
@@ -981,7 +960,7 @@ impl PerformanceView {
             let top = plot.top + row as f32 * (cell_h + CORE_GAP);
             let cell = Rect::new(left, top, left + cell_w, top + cell_h);
 
-            gfx.fill(cell, theme.surface)?;
+            gfx.round(cell, 8.0, theme.background, 1.0);
             gfx.horizontal_grid(cell, 2, theme.border, 0.7)?;
 
             let range = series.fill_window(total, &mut values[..slots], from_centi_percent);
@@ -991,7 +970,7 @@ impl PerformanceView {
                 gfx.polyline_area(inset, &points[..n], inset.bottom, color, fill_alpha)?;
                 gfx.polyline(inset, &points[..n], 1.0, color)?;
             }
-            gfx.stroke_rect(cell, theme.border)?;
+            gfx.outline(cell, 8.0, theme.border);
 
             if cell_w >= 28.0 && cell_h >= 22.0 {
                 use std::fmt::Write as _;
@@ -1497,6 +1476,7 @@ impl View for PerformanceView {
         };
         let system = &snapshot.system;
         self.paint_sidebar(gfx, context, system)?;
+        gfx.card(self.detail_bounds());
         self.paint_detail(gfx, context, system)
     }
 
@@ -1603,7 +1583,7 @@ fn paint_detail_header(
     gfx.text(
         title,
         Rect::new(detail.left, detail.top, split, detail.top + HEADER_HEIGHT),
-        TextStyle::Large,
+        TextStyle::Section,
         theme.text,
     )?;
     if !right_label.is_empty() {
@@ -1693,10 +1673,10 @@ fn paint_single_graph(
     theme: &Theme,
     points: &mut [Point],
 ) -> Result<()> {
-    gfx.fill(plot, theme.surface)?;
+    gfx.round(plot, 12.0, theme.background, 1.0);
     gfx.horizontal_grid(plot, 4, theme.border, 0.75)?;
     let inset = inner_rect(plot, 1.0);
-    let fill_alpha = if theme.dark { 0.24 } else { 0.18 };
+    let fill_alpha = 0.30;
 
     let n = map_points(inset, primary, primary_range, max_value, points);
     if n >= 2 {
@@ -1712,7 +1692,8 @@ fn paint_single_graph(
         }
     }
 
-    gfx.stroke_rect(plot, theme.border)
+    gfx.outline(plot, 12.0, theme.border);
+    Ok(())
 }
 
 fn paint_metric_row(

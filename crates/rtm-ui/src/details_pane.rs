@@ -25,7 +25,11 @@ const MIN_HEIGHT: f32 = 120.0;
 const MIN_TABLE: f32 = 144.0;
 /// The draggable edge at the top of the pane.
 const SPLITTER: f32 = 6.0;
-const STRIP: f32 = 32.0;
+const STRIP: f32 = 40.0;
+/// The strip card is inset this far from the pane edges.
+const CARD_INSET: f32 = 5.0;
+/// The ring of card left visible around the sub-tab track.
+const TRACK_INSET: f32 = 4.0;
 const FIELD_ROW: f32 = 22.0;
 const LABEL_WIDTH: f32 = 150.0;
 const CLOSE: f32 = 24.0;
@@ -118,6 +122,7 @@ enum Hover {
 #[derive(Default)]
 pub(crate) struct DetailsPane {
     open: bool,
+    pub(crate) reveal: f32,
     /// Requested height in DIPs (what the user dragged to, persisted).
     height: f32,
     tab: SubTab,
@@ -197,6 +202,7 @@ impl DetailsPane {
 
     pub fn open(&mut self) {
         self.open = true;
+        self.reveal = 1.0;
     }
 
     /// Closes the pane and frees everything it held.
@@ -285,12 +291,13 @@ impl DetailsPane {
 
     /// Where the Modules filter edit goes.
     pub fn filter_rect(&self) -> Rect {
-        let right = self.strip.right - CLOSE - 2.0 * m::CELL_PAD;
+        let right = self.close_rect().left - m::CELL_PAD;
+        let inset = (STRIP - m::MODE_HEIGHT) / 2.0;
         Rect::new(
             (right - FILTER_WIDTH).max(self.strip.left),
-            self.strip.top + 3.0,
+            self.strip.top + inset,
             right,
-            self.strip.bottom - 3.0,
+            self.strip.bottom - inset,
         )
     }
 
@@ -307,7 +314,7 @@ impl DetailsPane {
             self.bounds = Rect::new(view.left, view.bottom, view.right, view.bottom);
             return view.bottom;
         }
-        let height = clamp_height(self.height, view.height());
+        let height = clamp_height(self.height, view.height()) * self.reveal;
         let top = view.bottom - height;
         self.bounds = Rect::new(view.left, top, view.right, view.bottom);
         self.strip = Rect::new(
@@ -324,11 +331,12 @@ impl DetailsPane {
     }
 
     fn segments(&self) -> impl Iterator<Item = (SubTab, Rect)> + '_ {
-        let top = self.strip.top + (STRIP - m::MODE_HEIGHT) / 2.0;
+        let top = self.strip.top + TRACK_INSET + m::SEGMENT_PAD;
+        let bottom = self.strip.bottom - TRACK_INSET - m::SEGMENT_PAD;
         SubTab::ALL.into_iter().zip(self.segment_widths).scan(
-            self.strip.left + m::TOP_PAD,
+            self.strip.left + CARD_INSET + TRACK_INSET + m::SEGMENT_PAD,
             move |left, (tab, width)| {
-                let rect = Rect::new(*left, top, *left + width, top + m::MODE_HEIGHT);
+                let rect = Rect::new(*left, top, *left + width, bottom);
                 *left += width;
                 Some((tab, rect))
             },
@@ -337,9 +345,9 @@ impl DetailsPane {
 
     fn close_rect(&self) -> Rect {
         Rect::new(
-            self.strip.right - CLOSE - m::CELL_PAD,
+            self.strip.right - CARD_INSET - TRACK_INSET - CLOSE,
             self.strip.top + (STRIP - CLOSE) / 2.0,
-            self.strip.right - m::CELL_PAD,
+            self.strip.right - CARD_INSET - TRACK_INSET,
             self.strip.top + (STRIP + CLOSE) / 2.0,
         )
     }
@@ -583,44 +591,19 @@ impl DetailsPane {
             return Ok(());
         }
         let theme = context.theme;
-        let pixel = context.dpi.hairline();
-        gfx.fill(self.bounds, theme.background)?;
-        gfx.fill(
-            Rect::new(
-                self.bounds.left,
-                self.bounds.top,
-                self.bounds.right,
-                self.bounds.top + pixel,
-            ),
-            theme.border,
-        )?;
-        gfx.fill(self.strip, theme.surface)?;
-        gfx.fill(
-            Rect::new(
-                self.strip.left,
-                self.strip.bottom - pixel,
-                self.strip.right,
-                self.strip.bottom,
-            ),
-            theme.border,
-        )?;
-        for (tab, rect) in self.segments() {
-            let active = tab == self.tab;
-            gfx.fill(rect, theme.border)?;
-            let body = Rect::new(
-                rect.left + pixel,
-                rect.top + pixel,
-                rect.right - pixel,
-                rect.bottom - pixel,
-            );
-            gfx.fill(
-                body,
-                if active {
-                    theme.selected
-                } else {
-                    theme.background
-                },
-            )?;
+        gfx.restore_ambient(self.bounds);
+        gfx.card(self.strip.inset(CARD_INSET, 0.0));
+        let segments: Vec<_> = self.segments().collect();
+        if let (Some((_, first)), Some((_, last))) = (segments.first(), segments.last()) {
+            gfx.segmented(Rect::new(
+                first.left - m::SEGMENT_PAD,
+                first.top - m::SEGMENT_PAD,
+                last.right + m::SEGMENT_PAD,
+                first.bottom + m::SEGMENT_PAD,
+            ));
+        }
+        for (tab, body) in self.segments() {
+            gfx.segment(body, tab == self.tab, false);
             gfx.text(
                 context.language.get(tab.label()),
                 body,
@@ -662,11 +645,11 @@ impl DetailsPane {
             self.pointer.and_then(|point| self.hover_at(point)),
             Some(Hover::Close)
         ) {
-            gfx.fill(close, theme.hover)?;
+            gfx.round(close, 8.0, theme.hover, 1.0);
         }
         gfx.text("\u{2715}", close, TextStyle::Center, theme.secondary)?;
         if self.tab == SubTab::Modules {
-            gfx.stroke_rect(self.filter_rect(), theme.border)?;
+            gfx.button(self.filter_rect(), false);
         }
         gfx.clip(self.body, |gfx| match self.tab {
             _ if self.target.is_none() => self.paint_fields(gfx, context),

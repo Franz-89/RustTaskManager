@@ -63,7 +63,29 @@ pub(crate) enum PendingDialog {
     VirusTotal,
 }
 
+#[derive(Default)]
+struct Motion {
+    lens: Option<std::time::Instant>,
+    from: Rect,
+    sheet: Option<std::time::Instant>,
+    pane: Option<std::time::Instant>,
+}
+
+fn ease(start: &mut Option<std::time::Instant>, ms: f32, enabled: bool) -> f32 {
+    let Some(time) = *start else {
+        return 1.0;
+    };
+    let t = time.elapsed().as_secs_f32() * 1000.0 / ms;
+    if !enabled || t >= 1.0 {
+        *start = None;
+        return 1.0;
+    }
+    1.0 - (1.0 - t).powi(3)
+}
+
 pub(crate) struct App {
+    motion: Motion,
+    pub keyboard_focus: bool,
     hwnd: HWND,
     search: SearchEdit,
     palette: Option<Palette>,
@@ -200,6 +222,8 @@ impl App {
         let performance = PerformanceView::default();
         let diagnosis = DiagnosisView::new(performance.shared_history());
         let mut app = Self {
+            motion: Motion::default(),
+            keyboard_focus: false,
             hwnd,
             search,
             palette: None,
@@ -304,7 +328,7 @@ impl App {
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
         if !self.compact_mode {
-            self.search.place(self.chrome.search, dpi);
+            self.search.place(self.chrome.edit_rect(), dpi);
         }
         self.port_edit.place(self.diagnosis.port_rect(), dpi);
         self.p5_place_filter();
@@ -332,7 +356,65 @@ impl App {
         }
     }
 
-    fn request_paint(&mut self) {
+    /// Ends every running animation at its final state (the theme changed under it).
+    fn reset_motion(&mut self) {
+        self.motion = Motion::default();
+        self.chrome.lens = None;
+        if let Some(palette) = &mut self.palette {
+            palette.opacity = 1.0;
+            let dpi = self.geometry.dpi;
+            let (w, h) = self.geometry.size;
+            palette.layout(dpi.dips(w as i32), dpi.dips(h as i32), dpi);
+        }
+        self.processes.pane.reveal = 1.0;
+        self.processes.relayout();
+        window::animation_timer(self.hwnd, false);
+    }
+
+    pub fn animate(&mut self) {
+        let enabled = self.theme.motion && !self.geometry.minimized && !self.hidden_to_tray;
+        let m = &mut self.motion;
+        if m.lens.is_some() {
+            let t = ease(&mut m.lens, 180.0, enabled);
+            let dest = self.chrome.target(self.tab);
+            let mix = |a, b| a + (b - a) * t;
+            self.chrome.lens = m.lens.map(|_| Rect {
+                left: mix(m.from.left, dest.left),
+                right: mix(m.from.right, dest.right),
+                ..dest
+            });
+        }
+        if m.sheet.is_some() {
+            if let Some(palette) = &mut self.palette {
+                palette.opacity = ease(&mut m.sheet, 120.0, enabled);
+                let dpi = self.geometry.dpi;
+                let (w, h) = self.geometry.size;
+                palette.layout(dpi.dips(w as i32), dpi.dips(h as i32), dpi);
+            } else {
+                m.sheet = None;
+            }
+        }
+        let pane = m.pane.is_some();
+        if pane {
+            self.processes.pane.reveal =
+                ease(&mut m.pane, 160.0, enabled && self.processes.pane.is_open());
+            self.processes.relayout();
+        }
+        window::animation_timer(
+            self.hwnd,
+            m.lens.is_some() || m.sheet.is_some() || m.pane.is_some(),
+        );
+        if pane {
+            self.p5_place_filter();
+            self.sync_uia(false);
+            if self.motion.pane.is_none() {
+                self.prioritize_visible();
+            }
+        }
+        self.request_paint();
+    }
+
+    pub(crate) fn request_paint(&mut self) {
         self.dirty = true;
         if !self.geometry.minimized && !self.hidden_to_tray {
             window::invalidate(self.hwnd);
@@ -439,6 +521,9 @@ impl App {
                 .or_else(|| self.p5.note())
                 .or_else(|| self.p5.update_note()),
         };
+        self.chrome.search_focused = self.search_has_focus();
+        self.chrome.palette_search =
+            (self.palette.is_some() && !self.compact_mode).then(|| self.search.text());
         let compact_mode = self.compact_mode;
         let view: &dyn View = if compact_mode {
             &self.compact
@@ -452,11 +537,17 @@ impl App {
             }
         };
         if let Some(graphics) = &mut self.graphics {
-            graphics.frame(self.theme.background, |graphics| {
+            graphics.keyboard_focus =
+                self.keyboard_focus && !self.chrome.search_focused && self.palette.is_none();
+            let banded = !compact_mode
+                && self.tab == Tab::Processes
+                && !self.processes.pane.is_open()
+                && self.palette.is_none();
+            graphics.frame(&self.theme, banded, |graphics| {
+                view.paint(graphics, &context)?;
                 if !compact_mode {
                     self.chrome.paint(graphics, &context, &status)?;
                 }
-                view.paint(graphics, &context)?;
                 if let Some(palette) = &self.palette {
                     palette.paint(graphics, &context)?;
                 }
@@ -519,6 +610,7 @@ impl App {
         self.numbers = numbers;
         if self.theme != theme {
             self.theme = theme;
+            self.reset_motion();
             window::set_theme(theme);
             theme.apply_title_bar(self.hwnd);
             if let Some(graphics) = &mut self.graphics {
@@ -828,6 +920,15 @@ impl App {
             );
             palette.layout(dpi.dips(width as i32), dpi.dips(height as i32), dpi);
             self.palette = Some(palette);
+            // The native search edit would show through the dim layer: hide it while the
+            // palette is open (the chrome draws its text instead).
+            if !self.compact_mode {
+                self.search.set_visible(false);
+            }
+            if self.theme.motion {
+                self.motion.sheet = Some(std::time::Instant::now());
+                self.animate();
+            }
         }
         if let Some(palette) = &self.palette {
             if let Some(input) = input {
@@ -842,6 +943,9 @@ impl App {
         if let Some(palette) = self.palette.take() {
             let restore_search = palette.restore_search_focus && !self.compact_mode;
             drop(palette);
+            if !self.compact_mode {
+                self.search.show_no_activate();
+            }
             if restore_focus {
                 if restore_search {
                     self.search.focus();
@@ -873,6 +977,9 @@ impl App {
         if let Some(palette) = &mut self.palette
             && palette.refresh(self.processes.snapshot().map(Arc::as_ref), &context)
         {
+            let dpi = self.geometry.dpi;
+            let (w, h) = self.geometry.size;
+            palette.layout(dpi.dips(w as i32), dpi.dips(h as i32), dpi);
             self.request_paint();
         }
     }
@@ -981,6 +1088,10 @@ impl App {
         if self.actions.picking {
             return;
         }
+        if matches!(event, MouseEvent::Down(..)) && self.keyboard_focus {
+            self.keyboard_focus = false;
+            self.request_paint();
+        }
         if let Some(palette) = &mut self.palette {
             if let MouseEvent::Down(point, _) = event {
                 if let Some(action) = palette.take_clicked(point) {
@@ -1003,6 +1114,10 @@ impl App {
             window::focus(self.hwnd);
             if let Some(tab) = self.chrome.tab_at(point) {
                 self.execute(Command::SwitchTab(tab));
+                return;
+            }
+            if self.chrome.search.contains(point) {
+                self.search.focus();
                 return;
             }
             if self.chrome.overflow.contains(point) {
@@ -1432,7 +1547,18 @@ impl App {
                 {
                     window::release_capture(self.hwnd);
                 }
+                let slide = self.theme.motion && self.tab != tab && !self.compact_mode;
+                if slide {
+                    self.motion.from = self
+                        .chrome
+                        .lens
+                        .unwrap_or_else(|| self.chrome.target(self.tab));
+                    self.motion.lens = Some(std::time::Instant::now());
+                }
                 self.tab = tab;
+                if slide {
+                    self.animate();
+                }
                 let response = self.processes.mouse(MouseEvent::Leave);
                 self.apply_response(response);
                 let _ = self.performance.mouse(MouseEvent::Leave);

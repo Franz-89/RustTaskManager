@@ -231,7 +231,9 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 - [x] Build ARM64 (compilazione incrociata sulla CI, verde; non provata su un dispositivo ARM64)
 - Firma del codice rinviata per decisione del proprietario (2026-12-16): nessuna firma per ora, il passo nel flusso di rilascio resta disattivato; al primo avvio SmartScreen mostra un avviso
-- [ ] Repository pubblico solo per le release (`Franz-89/RustTaskManager-releases`): flusso di rilascio, controllo degli aggiornamenti e manifest winget puntano lì; il codice resta privato
+- [x] Repository pubblico solo per le release (`Franz-89/RustTaskManager-releases`, creato il 2026-12-16 con README e licenze): flusso di rilascio, controllo degli aggiornamenti e manifest winget puntano lì; il codice resta privato
+- [ ] Token `RELEASES_TOKEN` (fine-grained, solo Contents su quel repository) salvato nei secret del repository privato — lo crea il proprietario
+- [ ] Prima release: `CHANGELOG.md`, versione in `Cargo.toml`, tag `vX.Y.Z`
 - [x] Pacchetto portabile `.zip` (`cargo xtask package`, flusso di rilascio sui tag `v*`) e modelli di manifest per winget; l'invio a winget richiede un repository pubblico
 - [x] Controllo degli aggiornamenti, solo se l'utente lo attiva (una volta al giorno sull'API delle release di GitHub; con il repository privato risponde 404, verificato dal vivo)
 - [x] README con funzioni, requisiti e informativa sulla privacy
@@ -239,12 +241,15 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 ## Fase 7 — Aspetto ispirato al Liquid Glass
 
 - Richiesta del proprietario: rinnovare l'aspetto ispirandosi al Liquid Glass di Apple, con il lavoro affidato a GPT 6.3 Astra (Codex) dopo la chiusura di verifiche e integrazione.
-- Vincoli: stessi limiti di memoria, CPU e tempo per frame delle fasi precedenti; nessuna libreria nuova; il rasterizzatore resta software; su Windows 10 non esiste Mica, quindi il vetro si disegna dentro la finestra e lo sfondo di sistema (Mica/Acrylic) si usa solo su Windows 11 dove disponibile.
+- Vincoli: stessi limiti di memoria, CPU e tempo per frame delle fasi precedenti; nessuna libreria nuova; il rasterizzatore resta software; il vetro si disegna tutto dentro la finestra, senza Mica/Acrylic (non verificabili su questo PC con Windows 10).
+- Esecuzione: Astra (Codex) si è fermato a metà per la quota; poi Fable 5.2 ha rivisto, deciso e coordinato, e agenti Sonnet hanno scritto il codice (per decisione del proprietario).
+- Dettagli del sistema visivo in `docs/ui-design.md`, sezione "Visual system: glass".
 
 - [x] Brief di design: materiali (vetro traslucido con sfocatura dei contenuti sottostanti, riflessi sui bordi), barre flottanti a capsula, angoli concentrici, ombre morbide, animazioni brevi della selezione; tema chiaro e scuro; contrasto e accessibilità
-- [ ] Primitive grafiche nel rasterizzatore: rettangoli arrotondati con antialiasing, sfocatura a box di una regione, gradienti, ombre
-- [ ] Applicazione a schede, barra di ricerca, tabelle, grafici, pannello dei dettagli, finestre di dialogo disegnate, barra di stato
-- [ ] Verifica: screenshot chiaro/scuro e a 100%/150% DPI, banco di misura e tempo per frame entro i limiti
+- [x] Primitive grafiche nel rasterizzatore: rettangoli arrotondati con antialiasing, sfocatura a box di una regione, gradienti, ombre
+- [x] Applicazione a schede, barra di ricerca, tabelle, grafici, pannello dei dettagli, finestre di dialogo disegnate, barra di stato
+- [x] Verifica: screenshot chiaro/scuro a 150% DPI e alla finestra minima, banco di misura (8,9 MiB privati, 0,15% CPU, finestra in 27 ms) e tempo per frame (mediana 2,3–2,7 ms a 1100×720, 3,3–3,9 ms a 1650×1080) entro i limiti
+- Non provati dal vivo, solo letti nel codice: 100% DPI, animazioni ridotte e contrasto elevato (richiedono di cambiare le impostazioni di Windows)
 
 ## Rischi da tenere d'occhio
 

@@ -27,6 +27,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_SIZEWE, LoadCur
 
 /// Height of the secondary line under the table that names unreadable sources.
 const FAILURE_LINE: f32 = m::ROW;
+/// Cards sit 12 DIP from the window edge, like the chrome capsules; the buttons sit 6 DIP
+/// inside the toolbar card.
+const CARD_EDGE: f32 = 12.0;
+const TOOLBAR_PAD: f32 = CARD_EDGE + 6.0;
 const BUTTON_GAP: f32 = 8.0;
 const SHIELD_WIDTH: f32 = 12.0;
 const SHIELD_HEIGHT: f32 = 14.0;
@@ -594,7 +598,7 @@ impl StartupView {
 
     fn layout_buttons(&mut self) {
         let top = self.bounds.top + m::MODE_MARGIN;
-        let mut left = self.bounds.left + m::TOP_PAD;
+        let mut left = self.bounds.left + TOOLBAR_PAD;
         for (rect, width) in self.buttons.iter_mut().zip(self.button_widths) {
             *rect = Rect::new(left, top, left + width, top + m::MODE_HEIGHT);
             left += width + BUTTON_GAP;
@@ -882,22 +886,8 @@ impl StartupView {
             .position(|candidate| *candidate == button)
             .unwrap_or(0)];
         let enabled = self.button_enabled(button);
-        gfx.fill(rect, theme.border)?;
-        let pixel = context.dpi.hairline();
-        let body = Rect::new(
-            rect.left + pixel,
-            rect.top + pixel,
-            rect.right - pixel,
-            rect.bottom - pixel,
-        );
-        gfx.fill(
-            body,
-            if enabled && self.hover == Some(button) {
-                theme.hover
-            } else {
-                theme.background
-            },
-        )?;
+        gfx.button(rect, enabled && self.hover == Some(button));
+        let body = rect.expand(-context.dpi.hairline());
         let mut text_rect = body;
         if button == Button::Primary {
             // The shield sits in a fixed slot so the label does not jump.
@@ -1038,11 +1028,6 @@ impl View for StartupView {
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         let theme: &Theme = context.theme;
         let language = context.language;
-        let state = self.toolbar();
-        let labels = self.toolbar_labels(language);
-        for (button, label) in Button::ALL.into_iter().zip(labels) {
-            self.paint_button(gfx, context, button, label, &state)?;
-        }
         let titles = StartupColumn::ALL.map(|column| language.get(column.label()));
         self.grid.paint(
             gfx,
@@ -1052,6 +1037,17 @@ impl View for StartupView {
             Some((self.settings.sort.index(), self.settings.descending)),
             |gfx, row, rect, edges| self.paint_cells(gfx, context, row, rect, edges),
         )?;
+        let toolbar = Rect {
+            bottom: self.grid.header_rect().top,
+            ..self.bounds
+        };
+        gfx.restore_ambient(toolbar);
+        gfx.card(toolbar.inset(CARD_EDGE, 3.0));
+        let state = self.toolbar();
+        let labels = self.toolbar_labels(language);
+        for (button, label) in Button::ALL.into_iter().zip(labels) {
+            self.paint_button(gfx, context, button, label, &state)?;
+        }
         let body = self.grid.body();
         if self.order.is_empty() {
             let key = if !self.loaded {
@@ -1074,6 +1070,10 @@ impl View for StartupView {
             )?;
         }
         if self.failure_line() {
+            gfx.restore_ambient(Rect {
+                top: body.bottom,
+                ..self.bounds
+            });
             let line = Rect::new(
                 self.bounds.left + m::TOP_PAD,
                 self.bounds.bottom - FAILURE_LINE,

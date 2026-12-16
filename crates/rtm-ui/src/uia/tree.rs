@@ -1055,6 +1055,7 @@ impl UiaTree {
                 .iter()
                 .map(|&(_, rect)| rect)
                 .reduce(union_rect)
+                .map(|r| r.expand(crate::metrics::LENS_PAD))
                 .unwrap_or_default(),
             NodeId::ListView => self.list_rect,
             NodeId::PaneGroup => self.pane.as_ref().map_or(Rect::default(), |pane| pane.rect),
@@ -1100,7 +1101,8 @@ impl UiaTree {
             NodeId::ModeSwitch => union_rect(
                 union_rect(self.mode_segments[0].1, self.mode_segments[1].1),
                 self.mode_segments[2].1,
-            ),
+            )
+            .expand(crate::metrics::SEGMENT_PAD),
             NodeId::ModeItem(mode) => self
                 .mode_segments
                 .iter()

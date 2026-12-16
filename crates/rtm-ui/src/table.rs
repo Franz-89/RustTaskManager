@@ -938,7 +938,34 @@ impl Table {
     ) -> Result<()> {
         let theme = context.theme;
         let header = self.header();
-        gfx.fill(header, theme.surface)?;
+        if let Some(snapshot) = snapshot {
+            let hovered = self
+                .pointer
+                .filter(|&pt| self.hovered_bar(pt).is_none())
+                .and_then(|pt| self.row_at(pt));
+            let viewport = gfx.scroll_layer(self.body, true);
+            let visible = self.visible_rows();
+            let first = visible
+                .start
+                .saturating_sub(((self.body.top - viewport.top) / m::ROW).ceil() as usize);
+            let last = (visible.end
+                + ((viewport.bottom - self.body.bottom) / m::ROW).ceil() as usize)
+                .min(self.rows().len());
+            gfx.clip(viewport, |gfx| {
+                for index in first..last {
+                    if !gfx.intersects(self.row_rect(index)) {
+                        continue;
+                    }
+                    self.paint_row(gfx, context, snapshot, index, hovered == Some(index))?;
+                }
+                Ok(())
+            })?;
+        }
+        gfx.glass(
+            header.inset(m::PILL_INSET, 0.0),
+            8.0,
+            crate::gfx::Glass::Header,
+        );
         gfx.clip(header, |gfx| {
             for cell in self.visible_cells() {
                 let column = cell.column;
@@ -961,7 +988,7 @@ impl Table {
                         context.language.get(indicator),
                         Rect::new(text_rect.right, header.top, rect.right, header.bottom),
                         TextStyle::Center,
-                        theme.accent,
+                        theme.accent_text,
                     )?;
                 }
                 gfx.text(
@@ -988,27 +1015,6 @@ impl Table {
             }
             Ok(())
         })?;
-        gfx.fill(
-            Rect::new(
-                header.left,
-                header.bottom - context.dpi.hairline(),
-                header.right,
-                header.bottom,
-            ),
-            theme.border,
-        )?;
-        if let Some(snapshot) = snapshot {
-            gfx.clip(self.body, |gfx| {
-                let hovered = self
-                    .pointer
-                    .filter(|&pt| self.hovered_bar(pt).is_none())
-                    .and_then(|pt| self.row_at(pt));
-                for index in self.visible_rows() {
-                    self.paint_row(gfx, context, snapshot, index, hovered == Some(index))?;
-                }
-                Ok(())
-            })?;
-        }
         for axis in [Axis::Vertical, Axis::Horizontal] {
             if let Some(bar) = self.scrollbar(axis) {
                 let active = self.pointer.is_some_and(|point| bar.track.contains(point))
@@ -1057,6 +1063,7 @@ impl Table {
         let row = &self.rows()[index];
         let top = self.body.top + index as f32 * m::ROW - self.scroll_y;
         let rect = Rect::new(self.body.left, top, self.body.right, top + m::ROW);
+        let row_rect = rect;
         let theme = context.theme;
         if let RowKind::Section(section) = row.kind {
             let label = match section {
@@ -1077,14 +1084,7 @@ impl Table {
             .key
             .is_some_and(|key| self.selection.keys.contains(&key));
         if selected || hovered {
-            gfx.fill(
-                rect,
-                if selected {
-                    theme.selected
-                } else {
-                    theme.hover
-                },
-            )?;
+            gfx.highlight(rect, selected, row.key == self.selection.focus);
         }
         for cell in self.visible_cells() {
             let rect = self.cell_rect(cell, rect);
@@ -1105,7 +1105,11 @@ impl Table {
                 }
                 .clamp(0.0, 1.0) as f32;
                 if heat > 0.0 {
-                    gfx.tint(rect, theme.heat, heat * theme.heat_alpha)?;
+                    // Stay inside the selection pill and its hairline.
+                    let mut pill = rect.inset(3.0, 2.0);
+                    pill.left = pill.left.max(row_rect.left + m::PILL_INSET + 1.0);
+                    pill.right = pill.right.min(row_rect.right - m::PILL_INSET - 1.0);
+                    gfx.round(pill, 5.0, theme.heat, heat * theme.heat_alpha);
                 }
                 let (text, warning) = if cell.column == Column::User {
                     let user = self.users.get(&process.key);
@@ -1132,17 +1136,6 @@ impl Table {
                     if warning { theme.warning } else { theme.text },
                 )?;
             }
-        }
-        if selected {
-            gfx.fill(
-                Rect::new(
-                    rect.left,
-                    rect.top,
-                    rect.left + context.dpi.dips(m::SELECTION_BAR_PIXELS),
-                    rect.bottom,
-                ),
-                theme.accent,
-            )?;
         }
         Ok(())
     }

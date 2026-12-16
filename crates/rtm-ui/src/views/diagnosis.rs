@@ -32,12 +32,24 @@ use windows_sys::Win32::{
 };
 
 const PAD: f32 = 12.0;
+/// The cards sit 12 DIP from the window edge, like the chrome; they are drawn 5 DIP inside the
+/// layout rectangles, so the layout is inset by the difference.
+const EDGE_INSET: f32 = 7.0;
 const TITLE_HEIGHT: f32 = 22.0;
+/// The tallest timeline row; the layout derives the real height from the view height.
 const ROW_HEIGHT: f32 = 36.0;
+const MIN_ROW_HEIGHT: f32 = 22.0;
+/// Below this row height the label and the value share one line.
+const COMPACT_ROW: f32 = 34.0;
 const GUTTER: f32 = 96.0;
+/// The gutter of the compact rows, which put the label and the value side by side.
+const COMPACT_GUTTER: f32 = 156.0;
+const COMPACT_LABEL: f32 = 62.0;
 const AXIS_HEIGHT: f32 = 20.0;
 const WHO_HEIGHT: f32 = 44.0;
 const PANE_HEADER: f32 = 28.0;
+const COMPACT_PANE_HEADER: f32 = 24.0;
+const COMPACT_AXIS_HEIGHT: f32 = 18.0;
 const CARD_HEIGHT: f32 = 80.0;
 const CARD_TEXT_LEFT: f32 = 30.0;
 const BUTTON_HEIGHT: f32 = 22.0;
@@ -426,7 +438,7 @@ impl DiagnosisView {
 
     pub fn measure_controls(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
         let pad = 24.0;
-        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)?;
+        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)? + 8.0;
         let port_label = gfx.measure(language.get(Key::WhoPort), TextStyle::Body)?;
         let mut button =
             |key| -> Result<f32> { Ok(gfx.measure(language.get(key), TextStyle::Body)? + pad) };
@@ -547,7 +559,12 @@ impl DiagnosisView {
 
     pub(crate) fn timeline_rect(&self) -> Rect {
         let l = &self.layout;
-        Rect::new(l.title.left, l.title.top, l.axis.right, l.axis.bottom)
+        Rect::new(
+            self.bounds.left + 5.0,
+            self.bounds.top + 2.0,
+            self.bounds.right - 5.0,
+            l.axis.bottom + 2.0,
+        )
     }
 
     pub(crate) fn findings_rect(&self) -> Rect {
@@ -563,10 +580,32 @@ impl DiagnosisView {
     pub(crate) fn details_rect(&self) -> Rect {
         let l = &self.layout;
         Rect::new(
-            l.details_header.left,
+            l.details_header.left + 3.0,
             l.details_header.top,
-            l.details_body.right,
-            l.details_body.bottom,
+            l.details_body.right - 5.0,
+            l.details_body.bottom - 6.0,
+        )
+    }
+
+    /// The part of the details card that content may fill: the card inset by 8 DIP at the bottom.
+    fn details_view(&self) -> Rect {
+        let body = self.layout.details_body;
+        Rect::new(
+            body.left,
+            body.top,
+            body.right,
+            (self.details_rect().bottom - 8.0).max(body.top),
+        )
+    }
+
+    /// The part of the findings list that cards may fill: it ends with the details card.
+    fn findings_view(&self) -> Rect {
+        let body = self.layout.findings_body;
+        Rect::new(
+            body.left,
+            body.top,
+            body.right,
+            (self.details_rect().bottom).max(body.top),
         )
     }
 
@@ -657,20 +696,17 @@ impl DiagnosisView {
             0.0,
             max(
                 self.findings_content_height(),
-                self.layout.findings_body.height(),
+                self.findings_view().height(),
             ),
         );
         self.details_scroll = self.details_scroll.clamp(
             0.0,
-            max(
-                self.details_content_height(),
-                self.layout.details_body.height(),
-            ),
+            max(self.details_content_height(), self.details_view().height()),
         );
     }
 
     fn ensure_card_visible(&mut self, index: usize) {
-        let body = self.layout.findings_body;
+        let body = self.findings_view();
         let top = index as f32 * CARD_HEIGHT;
         if top < self.findings_scroll {
             self.findings_scroll = top;
@@ -875,7 +911,7 @@ impl DiagnosisView {
 
     pub(crate) fn uia_findings(&self, context: &PaintContext<'_>) -> Vec<UiaDiagItem> {
         let now = SystemTime::now();
-        let body = self.layout.findings_body;
+        let body = self.findings_view();
         self.findings
             .iter()
             .enumerate()
@@ -902,7 +938,7 @@ impl DiagnosisView {
     }
 
     pub(crate) fn uia_results(&self) -> Vec<UiaDiagItem> {
-        let body = self.layout.details_body;
+        let body = self.details_view();
         self.result_rows()
             .iter()
             .enumerate()
@@ -1083,23 +1119,10 @@ fn button(
     accent: bool,
 ) -> Result<()> {
     let theme = context.theme;
-    let border = if accent { theme.accent } else { theme.border };
-    gfx.fill(rect, border)?;
-    let pixel = context.dpi.hairline();
-    let inner = Rect::new(
-        rect.left + pixel,
-        rect.top + pixel,
-        rect.right - pixel,
-        rect.bottom - pixel,
-    );
-    gfx.fill(
-        inner,
-        if hovered {
-            theme.hover
-        } else {
-            theme.background
-        },
-    )?;
+    gfx.button(rect, hovered);
+    if accent {
+        gfx.outline(rect, 8.0, theme.accent);
+    }
     gfx.text(label, rect, TextStyle::Center, theme.text)
 }
 
@@ -1112,14 +1135,10 @@ fn dot(
     background: Color,
     hollow: bool,
 ) -> Result<()> {
-    let plus = |gfx: &mut Graphics, inset: f32, color: Color| -> Result<()> {
-        let (a, b) = (inset, 8.0 - inset);
-        gfx.fill(Rect::new(x + a + 2.0, y + a, x + b - 2.0, y + b), color)?;
-        gfx.fill(Rect::new(x + a, y + a + 2.0, x + b, y + b - 2.0), color)
-    };
-    plus(gfx, 0.0, color)?;
+    let circle = Rect::new(x, y, x + 8.0, y + 8.0);
+    gfx.round(circle, 4.0, color, 1.0);
     if hollow {
-        plus(gfx, 1.5, background)?;
+        gfx.round(circle.expand(-1.5), 2.5, background, 1.0);
     }
     Ok(())
 }
@@ -1147,7 +1166,7 @@ impl DiagnosisView {
                 &[("count", &span_minutes.to_string())]
             )
         );
-        gfx.text(&title, l.title, TextStyle::Header, theme.text)?;
+        gfx.text(&title, l.title, TextStyle::Section, theme.text)?;
         let Some((axis, seq)) = axis.zip(seq) else {
             return gfx.text(
                 lang.get(Key::DiagWaiting),
@@ -1203,18 +1222,32 @@ impl DiagnosisView {
                 theme.border,
             )?;
             // Label and value at the cursor.
-            let label_rect = Rect::new(
-                rect.left,
-                rect.top + 2.0,
-                l.graph_left - 8.0,
-                rect.top + 18.0,
-            );
-            let value_rect = Rect::new(
-                rect.left,
-                rect.top + 18.0,
-                l.graph_left - 8.0,
-                rect.bottom - 2.0,
-            );
+            let (label_rect, value_rect) = if rect.height() < COMPACT_ROW {
+                (
+                    Rect::new(rect.left, rect.top, rect.left + COMPACT_LABEL, rect.bottom),
+                    Rect::new(
+                        rect.left + COMPACT_LABEL,
+                        rect.top,
+                        l.graph_left - 8.0,
+                        rect.bottom,
+                    ),
+                )
+            } else {
+                (
+                    Rect::new(
+                        rect.left,
+                        rect.top + 2.0,
+                        l.graph_left - 8.0,
+                        rect.top + 18.0,
+                    ),
+                    Rect::new(
+                        rect.left,
+                        rect.top + 18.0,
+                        l.graph_left - 8.0,
+                        rect.bottom - 2.0,
+                    ),
+                )
+            };
             gfx.text(
                 lang.get(row.label()),
                 label_rect,
@@ -1261,7 +1294,7 @@ impl DiagnosisView {
                     });
                 }
                 if points.len() >= 2 {
-                    gfx.polyline_area(inner, &points, inner.bottom, color, 0.28)?;
+                    gfx.polyline_area(inner, &points, inner.bottom, color, 0.30)?;
                     gfx.polyline(inner, &points, 1.0, color)?;
                 } else if let Some(point) = points.first() {
                     gfx.fill(
@@ -1317,7 +1350,7 @@ impl DiagnosisView {
                 l.findings_header.right,
                 l.findings_header.bottom,
             ),
-            TextStyle::Header,
+            TextStyle::Section,
             theme.text,
         )?;
         let body = l.findings_body;
@@ -1328,26 +1361,27 @@ impl DiagnosisView {
                     body.left + PAD,
                     body.top,
                     body.right - PAD,
-                    body.top + CARD_HEIGHT,
+                    (body.top + CARD_HEIGHT).min(self.findings_view().bottom),
                 ),
                 TextStyle::Body,
                 theme.secondary,
             );
         }
         let now = SystemTime::now();
-        gfx.clip(body, |gfx| {
+        let view = self.findings_view();
+        gfx.clip(view, |gfx| {
             for (index, finding) in self.findings.iter().enumerate() {
                 let card = self.card_rect(index);
-                if card.bottom < body.top || card.top > body.bottom {
+                // Only the cards that fit completely above the bottom edge are drawn.
+                if card.bottom < view.top || card.bottom > view.bottom {
                     continue;
                 }
                 let selected = self.selected == Some(finding.id);
                 let hovered =
                     matches!(self.hover, Hit::Card(i) | Hit::CardButton(i, _) if i == index);
-                if selected {
-                    gfx.fill(card, theme.selected)?;
-                } else if hovered {
-                    gfx.fill(card, theme.hover)?;
+                gfx.card(card.inset(5.0, 2.0));
+                if selected || hovered {
+                    gfx.highlight(card.inset(1.0, 1.0), selected, selected);
                 }
                 let FindingCopy { title, help } =
                     diagnosis_text::finding_copy(finding, now, lang, context.numbers);
@@ -1425,15 +1459,6 @@ impl DiagnosisView {
                         button(gfx, context, rect, lang.get(key), hovered, false)?;
                     }
                 }
-                gfx.fill(
-                    Rect::new(
-                        card.left + PAD,
-                        card.bottom - context.dpi.hairline(),
-                        card.right - PAD,
-                        card.bottom,
-                    ),
-                    theme.border,
-                )?;
             }
             Ok(())
         })
@@ -1444,16 +1469,20 @@ impl DiagnosisView {
         gfx: &mut Graphics,
         context: &PaintContext<'_>,
         rect: Rect,
-        metric: ProcessMetric,
         system_value: Option<String>,
-        entries: &[TopEntry],
+        (metric, entries): (ProcessMetric, &[TopEntry]),
+        limit: f32,
     ) -> Result<()> {
         let theme = context.theme;
         let header = Rect::new(rect.left, rect.top, rect.right, rect.top + BLOCK_HEADER);
+        // Every line that fits completely above `limit` is drawn; the others are dropped.
+        if header.bottom > limit {
+            return Ok(());
+        }
         gfx.text(
             context.language.get(metric_label(metric)),
             header,
-            TextStyle::Header,
+            TextStyle::Section,
             theme.text,
         )?;
         if let Some(value) = system_value {
@@ -1471,6 +1500,9 @@ impl DiagnosisView {
         for (index, entry) in entries.iter().take(BLOCK_ROWS).enumerate() {
             let top = header.bottom + 2.0 + index as f32 * LINE_HEIGHT;
             let line = Rect::new(rect.left, top, rect.right, top + LINE_HEIGHT);
+            if line.bottom > limit {
+                break;
+            }
             let value = entry_value(metric, entry.value, context.numbers);
             gfx.text(
                 &entry.name,
@@ -1538,7 +1570,7 @@ impl DiagnosisView {
         gfx.text(
             &diagnosis_text::fill(lang.get(Key::DiagAtTime), &[("time", &at)]),
             header,
-            TextStyle::Header,
+            TextStyle::Section,
             theme.text,
         )?;
         let body = l.details_body;
@@ -1561,7 +1593,8 @@ impl DiagnosisView {
             .is_none_or(|s| !s.system.gpus.is_empty());
         let width = (body.width() - 3.0 * PAD) / 2.0;
         let block_height = BLOCK_HEADER + 2.0 + BLOCK_ROWS as f32 * LINE_HEIGHT;
-        gfx.clip(body, |gfx| {
+        let view = self.details_view();
+        gfx.clip(view, |gfx| {
             let mut slot = 0;
             for (metric, entries) in &lists {
                 if *metric == ProcessMetric::Gpu && !show_gpu {
@@ -1570,7 +1603,15 @@ impl DiagnosisView {
                 let (column, line) = (slot % 2, slot / 2);
                 slot += 1;
                 let left = body.left + PAD + column as f32 * (width + PAD);
-                let top = body.top + 4.0 + line as f32 * (block_height + PAD);
+                let inset = if l.rows[0].height() < COMPACT_ROW {
+                    2.0
+                } else {
+                    4.0
+                };
+                let top = body.top + inset + line as f32 * (block_height + PAD);
+                if top >= view.bottom {
+                    continue;
+                }
                 let row = match metric {
                     ProcessMetric::Cpu => Some(TimelineRow::Cpu),
                     ProcessMetric::Memory => Some(TimelineRow::Memory),
@@ -1585,9 +1626,9 @@ impl DiagnosisView {
                     gfx,
                     context,
                     Rect::new(left, top, left + width, top + block_height),
-                    *metric,
                     system_value,
-                    entries,
+                    (*metric, entries),
+                    view.bottom,
                 )?;
             }
             Ok(())
@@ -1645,7 +1686,8 @@ impl DiagnosisView {
             WhoState::Rows { rows, empty, .. } if rows.is_empty() => note(gfx, lang.get(*empty)),
             WhoState::Rows {
                 rows, note: line, ..
-            } => gfx.clip(body, |gfx| {
+            } => gfx.clip(self.details_view(), |gfx| {
+                let view = self.details_view();
                 if let Some(line) = line {
                     // Two lines at most: the first takes the words that fit.
                     let width = body.width() - 2.0 * PAD;
@@ -1667,6 +1709,9 @@ impl DiagnosisView {
                     for (index, text) in [first.as_str(), rest.trim_start()].into_iter().enumerate()
                     {
                         let line_top = top + index as f32 * LINE_HEIGHT + 2.0;
+                        if line_top < view.top || line_top + LINE_HEIGHT > view.bottom {
+                            continue;
+                        }
                         gfx.text(
                             text,
                             Rect::new(
@@ -1682,35 +1727,33 @@ impl DiagnosisView {
                 }
                 for (index, row) in rows.iter().enumerate() {
                     let rect = self.result_rect(index);
-                    if rect.bottom < body.top || rect.top > body.bottom {
+                    if rect.bottom < view.top || rect.top >= view.bottom {
                         continue;
                     }
+                    // Every line that fits completely inside the view is drawn.
+                    let fits = |r: Rect| r.top >= view.top && r.bottom <= view.bottom;
                     let buttons_left = self
                         .result_button(index, ButtonKind::Show)
                         .map_or(rect.right - PAD, |r| r.left - BUTTON_GAP);
                     let name = format!("{}  ({})", row.name, row.pid);
-                    gfx.text(
-                        &name,
-                        Rect::new(
-                            rect.left + PAD,
-                            rect.top + 2.0,
-                            buttons_left,
-                            rect.top + 17.0,
-                        ),
-                        TextStyle::Header,
-                        theme.text,
-                    )?;
-                    gfx.text(
-                        &row.detail,
-                        Rect::new(
-                            rect.left + PAD,
-                            rect.top + 17.0,
-                            buttons_left,
-                            rect.bottom - 1.0,
-                        ),
-                        TextStyle::Body,
-                        theme.secondary,
-                    )?;
+                    let name_rect = Rect::new(
+                        rect.left + PAD,
+                        rect.top + 2.0,
+                        buttons_left,
+                        rect.top + 17.0,
+                    );
+                    if fits(name_rect) {
+                        gfx.text(&name, name_rect, TextStyle::Header, theme.text)?;
+                    }
+                    let detail_rect = Rect::new(
+                        rect.left + PAD,
+                        rect.top + 17.0,
+                        buttons_left,
+                        rect.bottom - 1.0,
+                    );
+                    if fits(detail_rect) {
+                        gfx.text(&row.detail, detail_rect, TextStyle::Body, theme.secondary)?;
+                    }
                     for (kind, key) in [
                         (ButtonKind::Show, Key::DiagShow),
                         (
@@ -1722,20 +1765,24 @@ impl DiagnosisView {
                             },
                         ),
                     ] {
-                        if let Some(button_rect) = self.result_button(index, kind) {
+                        if let Some(button_rect) =
+                            self.result_button(index, kind).filter(|r| fits(*r))
+                        {
                             let hovered = self.hover == Hit::ResultButton(index, kind);
                             button(gfx, context, button_rect, lang.get(key), hovered, false)?;
                         }
                     }
-                    gfx.fill(
-                        Rect::new(
-                            rect.left + PAD,
-                            rect.bottom - context.dpi.hairline(),
-                            rect.right - PAD,
-                            rect.bottom,
-                        ),
-                        theme.border,
-                    )?;
+                    if fits(rect) {
+                        gfx.fill(
+                            Rect::new(
+                                rect.left + PAD,
+                                rect.bottom - context.dpi.hairline(),
+                                rect.right - PAD,
+                                rect.bottom,
+                            ),
+                            theme.border,
+                        )?;
+                    }
                 }
                 Ok(())
             }),
@@ -1746,33 +1793,14 @@ impl DiagnosisView {
         let theme = context.theme;
         let lang = context.language;
         let l = &self.layout;
-        gfx.fill(l.who_bar, theme.surface)?;
-        gfx.fill(
-            Rect::new(
-                l.who_bar.left,
-                l.who_bar.top,
-                l.who_bar.right,
-                l.who_bar.top + context.dpi.hairline(),
-            ),
-            theme.border,
-        )?;
+        gfx.card(l.who_bar.inset(5.0, 2.0));
         gfx.text(
             lang.get(Key::WhoUses),
             l.who_label,
             TextStyle::Header,
             theme.text,
         )?;
-        let pixel = context.dpi.hairline();
-        gfx.fill(l.drop_zone, theme.border)?;
-        gfx.fill(
-            Rect::new(
-                l.drop_zone.left + pixel,
-                l.drop_zone.top + pixel,
-                l.drop_zone.right - pixel,
-                l.drop_zone.bottom - pixel,
-            ),
-            theme.background,
-        )?;
+        gfx.button(l.drop_zone, false);
         let hint = if matches!(self.who, Some(WhoState::Searching { .. })) {
             lang.get(Key::WhoSearching)
         } else {
@@ -1780,12 +1808,7 @@ impl DiagnosisView {
         };
         gfx.text(
             hint,
-            Rect::new(
-                l.drop_zone.left + 10.0,
-                l.drop_zone.top,
-                l.drop_zone.right - 6.0,
-                l.drop_zone.bottom,
-            ),
+            l.drop_zone.inset(10.0, 0.0),
             TextStyle::Body,
             theme.secondary,
         )?;
@@ -1811,16 +1834,7 @@ impl DiagnosisView {
             TextStyle::Body,
             theme.text,
         )?;
-        gfx.fill(l.port, theme.border)?;
-        gfx.fill(
-            Rect::new(
-                l.port.left + pixel,
-                l.port.top + pixel,
-                l.port.right - pixel,
-                l.port.bottom - pixel,
-            ),
-            theme.background,
-        )?;
+        gfx.button(l.port, false);
         button(
             gfx,
             context,
@@ -1834,6 +1848,7 @@ impl DiagnosisView {
 
 impl View for DiagnosisView {
     fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
+        let bounds = bounds.inset(EDGE_INSET, 0.0);
         self.bounds = bounds;
         let w = self.widths;
         let left = bounds.left + PAD;
@@ -1845,28 +1860,40 @@ impl View for DiagnosisView {
             bounds.top + 8.0 + TITLE_HEIGHT,
         );
         let rows_top = title.bottom + 2.0;
+        // The rows shrink from 36 to 22 DIP when the view is short, which leaves the details
+        // card room for its blocks.
+        let row_h = ((bounds.height() - 248.0) / 5.0).clamp(MIN_ROW_HEIGHT, ROW_HEIGHT);
         let rows = std::array::from_fn(|i| {
-            let top = rows_top + i as f32 * ROW_HEIGHT;
-            Rect::new(left, top, right, top + ROW_HEIGHT)
+            let top = rows_top + i as f32 * row_h;
+            Rect::new(left, top, right, top + row_h)
         });
-        let graph_left = (left + GUTTER).min(right);
+        // A compact view also trims the axis and the pane headers so the details card keeps
+        // room for a block of four lines.
+        let (gutter, axis_height, pane_header) = if row_h < COMPACT_ROW {
+            (COMPACT_GUTTER, COMPACT_AXIS_HEIGHT, COMPACT_PANE_HEADER)
+        } else {
+            (GUTTER, AXIS_HEIGHT, PANE_HEADER)
+        };
+        let graph_left = (left + gutter).min(right);
         let axis = Rect::new(
             graph_left,
             rows[4].bottom,
             right,
-            rows[4].bottom + AXIS_HEIGHT,
+            rows[4].bottom + axis_height,
         );
 
-        let who_top = (bounds.bottom - WHO_HEIGHT).max(axis.bottom + 8.0);
+        // The card is the bar inset by 2 DIP, and it ends 4 DIP above the view bottom, which
+        // leaves 8 DIP to the status capsule.
+        let who_top = (bounds.bottom - WHO_HEIGHT - 2.0).max(axis.bottom + 8.0);
         let who_bar = Rect::new(bounds.left, who_top, bounds.right, who_top + WHO_HEIGHT);
-        let body_top = axis.bottom + 6.0;
+        let body_top = axis.bottom + 10.0;
         let body_bottom = who_top.max(body_top);
         let split = (bounds.left + bounds.width() * SPLIT_FRACTION)
             .min(bounds.right - MIN_DETAILS_WIDTH)
             .max(bounds.left + MIN_FINDINGS_WIDTH.min(bounds.width() / 2.0));
-        let findings_header = Rect::new(bounds.left, body_top, split, body_top + PANE_HEADER);
+        let findings_header = Rect::new(bounds.left, body_top, split, body_top + pane_header);
         let findings_body = Rect::new(bounds.left, findings_header.bottom, split, body_bottom);
-        let details_header = Rect::new(split, body_top, bounds.right, body_top + PANE_HEADER);
+        let details_header = Rect::new(split, body_top, bounds.right, body_top + pane_header);
         let details_body = Rect::new(split, details_header.bottom, bounds.right, body_bottom);
 
         let centered = |height: f32| who_bar.top + (WHO_HEIGHT - height) / 2.0;
@@ -1908,7 +1935,7 @@ impl View for DiagnosisView {
             (handles.left - 8.0).max(who_label.right + 10.0),
             field_top + FIELD_HEIGHT,
         );
-        let close_top = details_header.top + (PANE_HEADER - BUTTON_HEIGHT) / 2.0;
+        let close_top = details_header.top + (pane_header - BUTTON_HEIGHT) / 2.0;
         let close = Rect::new(
             details_header.right - PAD - w.close,
             close_top,
@@ -1939,31 +1966,10 @@ impl View for DiagnosisView {
     }
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
-        let theme = context.theme;
-        let l = &self.layout;
-        gfx.fill(self.bounds, theme.background)?;
+        gfx.card(self.timeline_rect());
+        gfx.card(self.details_rect());
         let history = self.history.borrow();
         self.paint_timeline(gfx, context, &history)?;
-        // Separators of the two panes.
-        let pixel = context.dpi.hairline();
-        gfx.fill(
-            Rect::new(
-                l.findings_header.left,
-                l.findings_header.top - 3.0,
-                l.details_header.right,
-                l.findings_header.top - 3.0 + pixel,
-            ),
-            theme.border,
-        )?;
-        gfx.fill(
-            Rect::new(
-                l.details_header.left - pixel,
-                l.findings_header.top,
-                l.details_header.left,
-                l.who_bar.top,
-            ),
-            theme.border,
-        )?;
         self.paint_findings(gfx, context)?;
         self.paint_details(gfx, context, &history)?;
         drop(history);
@@ -2432,7 +2438,7 @@ mod tests {
         for _ in 0..200 {
             view.mouse(wheel(-120));
         }
-        let max = view.findings_content_height() - body.height();
+        let max = view.findings_content_height() - view.findings_view().height();
         assert!((view.findings_scroll - max).abs() < 0.01);
         for _ in 0..200 {
             view.mouse(wheel(120));
@@ -2442,7 +2448,7 @@ mod tests {
         for _ in 0..30 {
             view.key(Navigation::Down, Modifiers::default());
         }
-        assert!(view.card_rect(29).bottom <= body.bottom + 0.01);
+        assert!(view.card_rect(29).bottom <= view.findings_view().bottom + 0.01);
     }
 
     #[test]

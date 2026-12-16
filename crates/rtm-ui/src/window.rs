@@ -63,6 +63,8 @@ const HANDLE_CLOSED: u32 = WM_APP + 15;
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
 const SAVE_TIMER: usize = 1;
+const MOTION_TIMER: usize = 8;
+const SEARCH_FOCUS: u32 = WM_APP + 31;
 const SAVE_DELAY_MS: u32 = 600;
 const SEARCH_ID: usize = 1;
 const PALETTE_ID: usize = 2;
@@ -307,6 +309,7 @@ fn message_loop(hwnd: HWND, app: &RefCell<App>) -> Result<()> {
 
 fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     let mut app = cell.borrow_mut();
+    app.keyboard_focus = true;
     let searching = app.search_has_focus();
     let Modifiers { ctrl, shift } = modifiers();
     let key = message.wParam as u16;
@@ -522,13 +525,26 @@ extern "system" fn window_proc(
             post(hwnd, GEOMETRY);
             return 0;
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
             post(hwnd, SETTING_CHANGED)
         }
         WM_CTLCOLOREDIT => {
             if let Some(theme) = WINDOW_THEME.get() {
-                return search_colors(wparam as HDC, theme);
+                // SAFETY: lparam is the edit control that sent this message.
+                let search = unsafe { GetDlgCtrlID(lparam as HWND) } as usize == SEARCH_ID;
+                return search_colors(wparam as HDC, theme, search);
             }
+        }
+        WM_COMMAND
+            if wparam & 0xffff == SEARCH_ID
+                && matches!((wparam >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) =>
+        {
+            post(hwnd, SEARCH_FOCUS);
+            return 0;
+        }
+        SEARCH_FOCUS => {
+            with_app(hwnd, App::request_paint);
+            return 0;
         }
         WM_COMMAND if wparam & 0xffff == SEARCH_ID && (wparam >> 16) as u32 == EN_CHANGE => {
             post(hwnd, SEARCH_CHANGED);
@@ -615,6 +631,10 @@ extern "system" fn window_proc(
             if with_app(hwnd, App::on_background).is_none() {
                 post(hwnd, background::BACKGROUND);
             }
+            return 0;
+        }
+        WM_TIMER if wparam == MOTION_TIMER => {
+            with_app(hwnd, App::animate);
             return 0;
         }
         WM_TIMER if wparam == SAVE_TIMER => {
@@ -768,6 +788,17 @@ extern "system" fn window_proc(
     }
     // SAFETY: All arguments are provided by Windows for this callback.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+pub fn animation_timer(hwnd: HWND, active: bool) {
+    // SAFETY: This UI thread owns hwnd and the timer uses WM_TIMER, no callback.
+    unsafe {
+        if active {
+            SetTimer(hwnd, MOTION_TIMER, 15, None);
+        } else {
+            KillTimer(hwnd, MOTION_TIMER);
+        }
+    }
 }
 
 fn paint(hwnd: HWND) {
@@ -943,13 +974,19 @@ fn background_color() -> u32 {
         .map_or(0xffffff, |theme| theme.background.colorref())
 }
 
-fn search_colors(dc: HDC, theme: Theme) -> LRESULT {
+/// The top-bar search sits on a solid `surface` field; the palette edit sits on `background`.
+fn search_colors(dc: HDC, theme: Theme, search: bool) -> LRESULT {
+    let fill = if search {
+        theme.surface
+    } else {
+        theme.background
+    };
     // SAFETY: WM_CTLCOLOREDIT supplies the edit control's live paint DC. A stock
     // DC_BRUSH remains valid after this message and requires no deletion.
     unsafe {
         SetTextColor(dc, theme.text.colorref());
-        SetBkColor(dc, theme.background.colorref());
-        SetDCBrushColor(dc, theme.background.colorref());
+        SetBkColor(dc, fill.colorref());
+        SetDCBrushColor(dc, fill.colorref());
         GetStockObject(DC_BRUSH) as LRESULT
     }
 }
@@ -1375,6 +1412,11 @@ impl SearchEdit {
     pub fn set_visible(&self, visible: bool) {
         // SAFETY: The child edit control HWND is live on this UI thread.
         unsafe { ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE }) };
+    }
+    /// Shows the edit again without activating or moving focus.
+    pub fn show_no_activate(&self) {
+        // SAFETY: The child edit control HWND is live on this UI thread.
+        unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
     }
     pub fn focus(&self) {
         focus(self.hwnd);

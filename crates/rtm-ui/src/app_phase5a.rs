@@ -562,6 +562,10 @@ impl App {
             return;
         }
         self.processes.pane.open();
+        if self.theme.motion {
+            self.motion.pane = Some(std::time::Instant::now());
+            self.animate();
+        }
         self.processes.relayout();
         self.update_sampling();
         self.p5_follow();

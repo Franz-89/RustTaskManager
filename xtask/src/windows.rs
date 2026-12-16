@@ -45,8 +45,8 @@ use windows_sys::{
                 ShellExecuteExW,
             },
             WindowsAndMessaging::{
-                EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-                SW_SHOWNORMAL, WM_CLOSE,
+                EnumWindows, FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+                PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
             },
         },
     },
@@ -93,10 +93,6 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
         Target::TaskManager => None,
         _ => Some(options.settings),
     };
-    let _isolated = settings_mode
-        .map(IsolatedSettings::create)
-        .transpose()?
-        .flatten();
     let machine = read_machine()?;
     let _com = ComApartment::initialize()?;
     let clock = Clock::new()?;
@@ -104,6 +100,10 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
     let mut resources = ResourceStats::default();
 
     for run in 1..=options.runs {
+        let _isolated = settings_mode
+            .map(IsolatedSettings::create)
+            .transpose()?
+            .flatten();
         let run_result = measure_launch(&exe, &clock, |process| {
             if run == options.runs {
                 resources = sample_resources(
@@ -280,6 +280,22 @@ struct WindowSearch {
 }
 
 fn find_window(pid: u32) -> io::Result<Option<HWND>> {
+    // IME overlays can be visible top-level windows of the measured process.
+    // Only the scoped main class represents the first visible frame.
+    if let Ok(scope) = env::var("RTM_INSTANCE_SCOPE")
+        && scope.starts_with("bench-")
+    {
+        let class: Vec<_> = format!("RustTaskManagerWindow.{scope}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: class is terminated, and the handle is revalidated before use.
+        let window = unsafe { FindWindowW(class.as_ptr(), null()) };
+        // SAFETY: The visibility query accepts a potentially stale handle.
+        return Ok((!window.is_null()
+            && window_pid(window) == pid
+            && unsafe { IsWindowVisible(window) } != 0)
+            .then_some(window));
+    }
     let mut search = WindowSearch {
         pid,
         window: null_mut(),
@@ -323,7 +339,8 @@ fn close_process(handle: HANDLE, window: Option<(HWND, u32)>) -> io::Result<()> 
         return Ok(());
     }
     if let Some((window, pid)) = window {
-        if window_pid(window) == pid {
+        // SAFETY: IsWindow accepts a possibly stale HWND. Recheck ownership before posting.
+        if unsafe { IsWindow(window) } != 0 && window_pid(window) == pid {
             // SAFETY: The window still belongs to the measured process and WM_CLOSE takes no pointers.
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
         }

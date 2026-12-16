@@ -42,6 +42,7 @@ pub(crate) struct Palette {
     input_rect: Rect,
     panel: Rect,
     row_limit: usize,
+    pub opacity: f32,
 }
 
 impl Palette {
@@ -56,13 +57,18 @@ impl Palette {
             input_rect: Rect::default(),
             panel: Rect::default(),
             row_limit: MAX_ROWS,
+            opacity: 1.0,
         })
     }
 
     pub fn layout(&mut self, width: f32, height: f32, dpi: Dpi) {
         let panel_width = WIDTH.min((width - 2.0 * m::TOP_PAD).max(0.0));
         let left = (width - panel_width) / 2.0;
-        let top = m::TOP + m::MODE_MARGIN;
+        let fixed = 3.0 * m::CELL_PAD + m::SEARCH_HEIGHT;
+        self.row_limit =
+            (((height - fixed - 2.0 * m::TOP_PAD) / m::ROW) as usize).clamp(1, MAX_ROWS);
+        let panel_height = fixed + self.row_count().max(1) as f32 * m::ROW;
+        let top = (height - panel_height) / 2.0 + 4.0 * (1.0 - self.opacity);
         self.input_rect = Rect::new(
             left + m::CELL_PAD,
             top + m::CELL_PAD,
@@ -70,9 +76,7 @@ impl Palette {
             top + m::CELL_PAD + m::SEARCH_HEIGHT,
         );
         self.panel = Rect::new(left, top, left + panel_width, top);
-        self.row_limit =
-            (((height - self.rows_top() - m::CELL_PAD) / m::ROW) as usize).clamp(1, MAX_ROWS);
-        self.edit.place(self.input_rect, dpi);
+        self.edit.place(self.input_rect.inset(8.0, 0.0), dpi);
     }
 
     pub fn refresh(&mut self, snapshot: Option<&Snapshot>, context: &PaintContext<'_>) -> bool {
@@ -152,12 +156,15 @@ impl Palette {
     }
 
     pub fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+        gfx.sheet(self.panel_bounds(), self.opacity, |gfx| {
+            self.paint_results(gfx, context)
+        })
+    }
+
+    fn paint_results(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         let theme = context.theme;
-        let panel = self.panel_bounds();
-        gfx.fill(panel, theme.surface)?;
-        gfx.stroke_rect(panel, theme.border)?;
-        gfx.fill(self.input_rect, theme.background)?;
-        gfx.stroke_rect(self.input_rect, theme.accent)?;
+        gfx.round(self.input_rect, 8.0, theme.background, 1.0);
+        gfx.focus_ring(self.input_rect, 8.0);
 
         if self.rows.is_empty() {
             let mut row = self.row_rect(0);
@@ -179,14 +186,7 @@ impl Palette {
         {
             let bounds = self.row_rect(index);
             if first + index == self.selected {
-                gfx.fill(bounds, theme.selected)?;
-                gfx.fill(
-                    Rect {
-                        right: bounds.left + context.dpi.dips(m::SELECTION_BAR_PIXELS),
-                        ..bounds
-                    },
-                    theme.accent,
-                )?;
+                gfx.highlight(bounds, true, false);
             }
             let mut label = Rect::new(
                 bounds.left + m::CELL_PAD,
@@ -200,7 +200,16 @@ impl Palette {
                     left: label.right - detail_width - m::CELL_PAD,
                     ..label
                 };
-                gfx.text(&row.detail, detail, TextStyle::Numeric, theme.secondary)?;
+                gfx.text(
+                    &row.detail,
+                    detail,
+                    TextStyle::Numeric,
+                    if first + index == self.selected {
+                        theme.text
+                    } else {
+                        theme.secondary
+                    },
+                )?;
                 label.right = detail.left;
             }
             gfx.text(&row.label, label, TextStyle::Body, theme.text)?;

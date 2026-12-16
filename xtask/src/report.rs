@@ -45,6 +45,7 @@ impl WarmupStats {
 
 #[derive(Default)]
 pub struct ResourceStats {
+    cpu_samples: Vec<f64>,
     warmup: Option<WarmupStats>,
     samples: u32,
     private_total: u128,
@@ -63,6 +64,7 @@ impl ResourceStats {
     pub fn record(&mut self, private_bytes: u64, working_set: u64, cpu: f64) {
         self.samples += 1;
         self.private_total += u128::from(private_bytes);
+        self.cpu_samples.push(cpu);
         self.private_peak = self.private_peak.max(private_bytes);
         self.working_set_total += u128::from(working_set);
         self.working_set_peak = self.working_set_peak.max(working_set);
@@ -87,6 +89,16 @@ pub fn render_markdown(
     settings: &str,
 ) -> String {
     let samples = f64::from(resources.samples);
+    let mut cpu = resources.cpu_samples.clone();
+    cpu.sort_unstable_by(f64::total_cmp);
+    let middle = cpu.len() / 2;
+    let cpu_median = if cpu.is_empty() {
+        0.0
+    } else if cpu.len().is_multiple_of(2) {
+        f64::midpoint(cpu[middle - 1], cpu[middle])
+    } else {
+        cpu[middle]
+    };
     let warmup = resources
         .warmup
         .as_ref()
@@ -122,6 +134,7 @@ pub fn render_markdown(
 | Private bytes | {private_avg} | — | {private_peak} |
 | Working set | {working_set_avg} | — | {working_set_peak} |
 | CPU (machine-normalized) | {cpu_avg:.3}% | — | {cpu_peak:.3}% |
+| Median CPU (machine-normalized) | {cpu_median:.3}% | — | — |
 {warmup}
 Launches are warm starts. A true cold start requires a reboot.
 ",
@@ -243,6 +256,7 @@ mod tests {
 | Private bytes | 2.00 KiB | — | 3.00 KiB |
 | Working set | 6.00 KiB | — | 8.00 KiB |
 | CPU (machine-normalized) | 0.750% | — | 1.500% |
+| Median CPU (machine-normalized) | 0.750% | — | — |
 
 Launches are warm starts. A true cold start requires a reboot.
 "

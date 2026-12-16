@@ -1,7 +1,9 @@
 use crate::{
     metrics::{self, Dpi, Point, Rect},
-    theme::Color,
+    theme::{Color, Theme},
 };
+mod glass;
+pub(crate) use glass::Glass;
 use rtm_core::model::Icon;
 use std::{
     collections::HashMap,
@@ -41,10 +43,11 @@ pub enum TextStyle {
     Tab,
     Center,
     Large,
+    Section,
 }
 
 impl TextStyle {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Body,
         Self::Numeric,
         Self::Header,
@@ -53,6 +56,7 @@ impl TextStyle {
         Self::Tab,
         Self::Center,
         Self::Large,
+        Self::Section,
     ];
 
     fn numeric(self) -> bool {
@@ -315,7 +319,8 @@ impl Text {
                         (metrics::BODY_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD)
                     }
                     TextStyle::Large => (metrics::LARGE_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
-                    TextStyle::Tab => (metrics::TAB_TEXT, DWRITE_FONT_WEIGHT_NORMAL),
+                    TextStyle::Tab => (metrics::TAB_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                    TextStyle::Section => (15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                     _ => (metrics::BODY_TEXT, DWRITE_FONT_WEIGHT_NORMAL),
                 };
                 let alignment = if matches!(style, TextStyle::Numeric | TextStyle::NumericHeader) {
@@ -706,11 +711,14 @@ impl Canvas<'_> {
         }
 
         let (sr, sg, sb) = unpack_rgb(color);
-        let pre_r = sr * alpha + 128;
-        let pre_g = sg * alpha + 128;
-        let pre_b = sb * alpha + 128;
-        let inv_a = 255 - alpha;
         for y in y_start..y_end {
+            let alpha = (alpha as f32
+                * ((baseline_y - y as f32) / (baseline_y - min_y)).clamp(0.0, 1.0))
+            .round() as u32;
+            let pre_r = sr * alpha + 128;
+            let pre_g = sg * alpha + 128;
+            let pre_b = sb * alpha + 128;
+            let inv_a = 255 - alpha;
             let yf = y as f32;
             let y1f = (y + 1) as f32;
             let row_bottom = y1f.min(baseline_y);
@@ -894,6 +902,15 @@ pub struct Graphics {
     text: Text,
     graph_y: Vec<f32>,
     graph_pts: Vec<Point>,
+    material: glass::Material,
+    origin: i32,
+    pub keyboard_focus: bool,
+}
+
+// A band holds the complete top chrome and header, with space for row content.
+// The last band always holds the entire status capsule and its shadow.
+fn band_height(height: u32, dpi: Dpi) -> u32 {
+    height.max(1).min(dpi.pixels(144.0).max(1) as u32)
 }
 
 impl Graphics {
@@ -903,7 +920,8 @@ impl Graphics {
         // and the rendering parameters are system defaults.
         let (target, params) = unsafe {
             let interop = text.factory.GetGdiInterop()?;
-            let target = interop.CreateBitmapRenderTarget(None, size.0.max(1), size.1.max(1))?;
+            let target =
+                interop.CreateBitmapRenderTarget(None, size.0.max(1), band_height(size.1, dpi))?;
             target.SetPixelsPerDip(dpi.scale())?;
             (target, text.factory.CreateRenderingParams()?)
         };
@@ -923,6 +941,9 @@ impl Graphics {
             text,
             graph_y: Vec::new(),
             graph_pts: Vec::new(),
+            material: glass::Material::default(),
+            origin: 0,
+            keyboard_focus: false,
         })
     }
 
@@ -962,12 +983,8 @@ impl Graphics {
         if size == self.size && dpi == self.dpi {
             return Ok(());
         }
-        if size != self.size {
-            // SAFETY: No pixel slice outlives a frame, and the surface is re-read afterwards.
-            unsafe { self.target.Resize(size.0.max(1), size.1.max(1))? };
-            self.surface = Self::read_surface(self.dc)?;
-            self.size = size;
-        }
+        self.clear_theme_cache();
+        self.size = size;
         if dpi != self.dpi {
             self.dpi = dpi;
             // SAFETY: The target is live.
@@ -979,7 +996,21 @@ impl Graphics {
         Ok(())
     }
 
-    pub(crate) fn clear_theme_cache(&mut self) {}
+    pub(crate) fn clear_theme_cache(&mut self) {
+        self.material = glass::Material::default();
+    }
+
+    pub(crate) fn glass(&mut self, rect: Rect, radius: f32, style: Glass) {
+        let area = self.to_pixels(rect);
+        self.material.draw(
+            &mut self.surface,
+            area,
+            self.clip,
+            self.dpi.pixels(radius),
+            style,
+            self.dpi,
+        );
+    }
 
     pub(crate) fn variable_font(&self) -> bool {
         self.text.family == VARIABLE_FONT
@@ -987,44 +1018,81 @@ impl Graphics {
 
     pub(crate) fn frame(
         &mut self,
-        background: Color,
-        paint: impl FnOnce(&mut Self) -> Result<()>,
+        theme: &Theme,
+        banded: bool,
+        mut paint: impl FnMut(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        self.clip = self.surface.bounds();
-        let fill = pixel(background);
-        self.surface.fill(fill);
-        paint(self)?;
-        self.text.evict();
-        // SAFETY: The window belongs to this thread; the window DC is released after the copy
-        // and the memory DC stays valid while the target lives.
-        unsafe {
-            let window_dc = GetDC(Some(self.window));
-            if window_dc.is_invalid() {
-                return Err(E_FAIL.into());
-            }
-            let copied = BitBlt(
-                window_dc,
-                0,
-                0,
-                self.surface.width,
-                self.surface.height,
-                Some(self.dc),
-                0,
-                0,
-                SRCCOPY,
-            );
-            ReleaseDC(Some(self.window), window_dc);
-            copied
+        let (width, height) = (self.size.0.max(1), self.size.1.max(1));
+        let band = if banded {
+            band_height(height, self.dpi)
+        } else {
+            height
+        };
+        if (width, band) != (self.surface.width as u32, self.surface.height as u32) {
+            // SAFETY: No DIB slice survives Resize. Refresh the surface before drawing.
+            unsafe { self.target.Resize(width, band)? };
+            self.surface = Self::read_surface(self.dc)?;
         }
+        self.material.begin(width, height, *theme);
+        // SAFETY: This UI thread owns the live window. ReleaseDC below also runs on errors.
+        let dc = unsafe { GetDC(Some(self.window)) };
+        if dc.is_invalid() {
+            return Err(E_FAIL.into());
+        }
+        let result = (|| {
+            let mut y = 0;
+            while y < height {
+                let remaining = height - y;
+                let rows = if remaining <= band {
+                    remaining
+                } else {
+                    band.min(remaining - self.dpi.pixels(52.0) as u32)
+                };
+                self.origin = y as i32;
+                self.clip = Px {
+                    bottom: rows as i32,
+                    ..self.surface.bounds()
+                };
+                self.material
+                    .clear_band(&mut self.surface, self.clip, self.origin);
+                paint(self)?;
+                // SAFETY: Both DCs are live. The source rectangle fits the DIB.
+                unsafe {
+                    BitBlt(
+                        dc,
+                        0,
+                        self.origin,
+                        width as i32,
+                        rows as i32,
+                        Some(self.dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    )?
+                };
+                y += rows;
+            }
+            Ok(())
+        })();
+        // SAFETY: Balances GetDC above, including failed paint and copy paths.
+        unsafe { ReleaseDC(Some(self.window), dc) };
+        self.origin = 0;
+        self.material.finish();
+        self.text.evict();
+        result
+    }
+
+    pub fn intersects(&self, rect: Rect) -> bool {
+        !self.to_pixels(rect).intersect(self.clip).is_empty()
     }
 
     fn to_pixels(&self, rect: Rect) -> Px {
         let scale = self.dpi.scale();
         Px {
             left: (rect.left * scale).round() as i32,
-            top: (rect.top * scale).round() as i32,
+            top: (rect.top * scale).round() as i32 - self.origin,
             right: (rect.right * scale).round() as i32,
-            bottom: (rect.bottom * scale).round() as i32,
+            bottom: (rect.bottom * scale).round() as i32 - self.origin,
         }
     }
 
@@ -1105,7 +1173,7 @@ impl Graphics {
         color: Color,
         opacity: f32,
     ) -> Result<()> {
-        if points.len() < 2 || opacity <= 0.0 {
+        if points.len() < 2 || opacity <= 0.0 || self.material.theme().high_contrast {
             return Ok(());
         }
         let scale = self.dpi.scale();
@@ -1116,13 +1184,13 @@ impl Graphics {
         self.graph_pts.clear();
         self.graph_pts.extend(points.iter().map(|p| Point {
             x: p.x * scale,
-            y: p.y * scale,
+            y: p.y * scale - self.origin as f32,
         }));
         let alpha = (opacity.min(1.0) * 255.0).round() as u32;
         let mut canvas = self.surface.as_canvas();
         canvas.polyline_area(
             &self.graph_pts,
-            baseline_y * scale,
+            baseline_y * scale - self.origin as f32,
             clip,
             pixel(color),
             alpha,
@@ -1174,7 +1242,7 @@ impl Graphics {
         self.graph_pts.clear();
         self.graph_pts.extend(points.iter().map(|p| Point {
             x: p.x * scale,
-            y: p.y * scale,
+            y: p.y * scale - self.origin as f32,
         }));
         let dash_px = dash.map(|(d, g)| ((d * scale).max(1.0), (g * scale).max(1.0)));
         self.surface.as_canvas().polyline(
@@ -1193,9 +1261,9 @@ impl Graphics {
         let rgb = pixel(color);
         let (x0, y0, x1, y1) = (
             start.x * scale,
-            start.y * scale,
+            start.y * scale - self.origin as f32,
             end.x * scale,
-            end.y * scale,
+            end.y * scale - self.origin as f32,
         );
         let (dx, dy) = (x1 - x0, y1 - y0);
         if dx.abs() < 0.01 || dy.abs() < 0.01 {
@@ -1253,6 +1321,9 @@ impl Graphics {
     pub fn clip(&mut self, rect: Rect, paint: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
         let previous = self.clip;
         let area = previous.intersect(self.to_pixels(rect));
+        if area.is_empty() {
+            return Ok(());
+        }
         self.clip = area;
         // SAFETY: SaveDC/RestoreDC balance on the target's memory DC even if painting fails.
         let saved = unsafe {
@@ -1301,7 +1372,7 @@ impl Graphics {
                 };
                 self.target.DrawGlyphRun(
                     rect.left + run.x,
-                    rect.top + run.y,
+                    rect.top + run.y - self.dpi.dips(self.origin),
                     run.mode,
                     &glyph_run,
                     &self.params,
@@ -1566,7 +1637,7 @@ mod tests {
         // Inside clip and below y = 10 is alpha-blended.
         let expected = blend(0, 0x0000_ff00, 128);
         assert_eq!(pixels[10 * 20 + 5], expected);
-        assert_eq!(pixels[15 * 20 + 10], expected);
+        assert_eq!(pixels[15 * 20 + 10], blend(0, 0x0000_ff00, 48));
         // Outside clip (left, right, bottom) stays untouched.
         assert_eq!(pixels[12 * 20 + 1], 0);
         assert_eq!(pixels[12 * 20 + 18], 0);

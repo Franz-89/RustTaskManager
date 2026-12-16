@@ -3,13 +3,18 @@ pub const DEFAULT_HEIGHT: i32 = 720;
 pub const MIN_WIDTH: i32 = 640;
 pub const MIN_HEIGHT: i32 = 400;
 pub const DEFAULT_DPI: u32 = 96;
-pub const TOP: f32 = 44.0;
+pub const TOP: f32 = 48.0;
 pub const TOP_PAD: f32 = 12.0;
 pub const TAB_PAD: f32 = 16.0;
-pub const UNDERLINE: f32 = 2.0;
+pub const LENS_PAD: f32 = 3.0;
+pub const CARD_RADIUS: f32 = 12.0;
+pub const PILL_RADIUS: f32 = 6.0;
+pub const PILL_INSET: f32 = 4.0;
+pub const FOCUS: f32 = 2.0;
+pub const SEGMENT_PAD: f32 = 3.0;
 pub const SEARCH_WIDE: f32 = 280.0;
 pub const SEARCH_NARROW: f32 = 160.0;
-pub const SEARCH_HEIGHT: f32 = 28.0;
+pub const SEARCH_HEIGHT: f32 = 34.0;
 pub const SEARCH_LINE_HEIGHT: f32 = 19.0;
 pub const MODE_HEIGHT: f32 = 26.0;
 pub const MODE_MARGIN: f32 = 8.0;
@@ -24,7 +29,7 @@ pub const CELL_PAD: f32 = 8.0;
 pub const SELECTION_BAR_PIXELS: i32 = 2;
 pub const SCROLL: f32 = 8.0;
 pub const SCROLL_HOVER: f32 = 12.0;
-pub const STATUS: f32 = 24.0;
+pub const STATUS: f32 = 36.0;
 pub const SPARKLINE: f32 = 48.0;
 pub const BODY_TEXT: f32 = 12.0;
 pub const TAB_TEXT: f32 = 13.0;
@@ -48,6 +53,14 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub fn inset(self, x: f32, y: f32) -> Self {
+        Self::new(self.left + x, self.top + y, self.right - x, self.bottom - y)
+    }
+
+    pub fn expand(self, amount: f32) -> Self {
+        self.inset(-amount, -amount)
+    }
+
     pub const fn new(left: f32, top: f32, right: f32, bottom: f32) -> Self {
         Self {
             left,

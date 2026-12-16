@@ -1,9 +1,10 @@
 use crate::{
     commands::{Refresh, Tab},
-    gfx::{Graphics, TextStyle},
+    gfx::{Glass, Graphics, TextStyle},
     metrics::{self as m, Point, Rect},
     strings::{Key, Language},
     table::{self, PaintContext},
+    theme::Color,
 };
 use rtm_core::model::Snapshot;
 use windows_core::Result;
@@ -19,6 +20,8 @@ const TABS: [(Tab, Key); Tab::COUNT] = [
 /// Room reserved after the Diagnosis label for the count of active problems.
 const BADGE_WIDTH: f32 = 22.0;
 const BADGE_HEIGHT: f32 = 16.0;
+/// Text inset inside the floating status capsule.
+const STATUS_INSET: f32 = 14.0;
 
 pub struct Chrome {
     width: f32,
@@ -26,6 +29,10 @@ pub struct Chrome {
     tabs: [(Tab, Rect); Tab::COUNT],
     tab_widths: [f32; Tab::COUNT],
     pub search: Rect,
+    pub lens: Option<Rect>,
+    pub search_focused: bool,
+    /// The search text drawn in place of the hidden native edit while the palette is open.
+    pub palette_search: Option<String>,
     pub overflow: Rect,
     pub view: Rect,
     status: Rect,
@@ -39,6 +46,9 @@ impl Default for Chrome {
             tabs: TABS.map(|(tab, _)| (tab, Rect::default())),
             tab_widths: [100.0; Tab::COUNT],
             search: Rect::default(),
+            lens: None,
+            search_focused: false,
+            palette_search: None,
             overflow: Rect::default(),
             view: Rect::default(),
             status: Rect::default(),
@@ -61,16 +71,25 @@ impl Chrome {
     pub fn layout(&mut self, width: f32, height: f32) {
         self.width = width;
         self.height = height;
-        let mut left = m::TOP_PAD;
-        for ((_, tab), width) in self.tabs.iter_mut().zip(self.tab_widths) {
-            *tab = Rect::new(left, 0.0, left + width, m::TOP);
-            left += width;
-        }
         let top = (m::TOP - m::SEARCH_HEIGHT) / 2.0;
         let right = (width - m::TOP_PAD).max(0.0);
         self.overflow = Rect::new(right - m::SEARCH_HEIGHT, top, right, top + m::SEARCH_HEIGHT);
-        let search_end = self.overflow.left - m::TOP_PAD;
-        let search_width = (search_end - left - m::TOP_PAD).clamp(m::SEARCH_NARROW, m::SEARCH_WIDE);
+        let search_end = self.overflow.left - 8.0;
+        let mut left = m::TOP_PAD + m::LENS_PAD;
+        let available = search_end - m::SEARCH_NARROW - left - 12.0 - m::LENS_PAD;
+        let shrink = ((self.tab_widths.iter().sum::<f32>() - available) / Tab::COUNT as f32)
+            .clamp(0.0, 20.0);
+        for ((_, tab), width) in self.tabs.iter_mut().zip(self.tab_widths) {
+            let w = width - shrink;
+            *tab = Rect::new(
+                left,
+                top + m::LENS_PAD,
+                left + w,
+                m::TOP - top - m::LENS_PAD,
+            );
+            left += w;
+        }
+        let search_width = (search_end - left - 12.0 - m::LENS_PAD).clamp(48.0, m::SEARCH_WIDE);
         self.search = Rect::new(
             search_end - search_width,
             top,
@@ -78,8 +97,25 @@ impl Chrome {
             top + m::SEARCH_HEIGHT,
         );
         let status_top = (height - m::STATUS).max(m::TOP);
-        self.status = Rect::new(0.0, status_top, width, height);
+        self.status = Rect::new(
+            m::TOP_PAD,
+            status_top + 4.0,
+            width - m::TOP_PAD,
+            height - 6.0,
+        );
         self.view = Rect::new(0.0, m::TOP, width, status_top);
+    }
+
+    pub fn target(&self, tab: Tab) -> Rect {
+        self.tabs.iter().find(|(t, _)| *t == tab).unwrap().1
+    }
+
+    pub fn edit_rect(&self) -> Rect {
+        Rect {
+            left: self.search.left + 25.0,
+            right: self.search.right - 12.0,
+            ..self.search
+        }
     }
 
     pub fn tab_at(&self, point: Point) -> Option<Tab> {
@@ -103,77 +139,142 @@ impl Chrome {
         status: &Status<'_>,
     ) -> Result<()> {
         let theme = context.theme;
-        let pixel = context.dpi.hairline();
-        gfx.fill(Rect::new(0.0, 0.0, self.width, m::TOP), theme.surface)?;
-        gfx.fill(
-            Rect::new(0.0, m::TOP - pixel, self.width, m::TOP),
-            theme.border,
-        )?;
-        for ((tab, rect), (_, key)) in self.tabs.into_iter().zip(TABS) {
-            gfx.text(
-                context.language.get(key),
-                Rect::new(rect.left + m::TAB_PAD, rect.top, rect.right, rect.bottom),
-                TextStyle::Tab,
-                if tab == status.tab {
-                    theme.text
-                } else {
-                    theme.secondary
-                },
-            )?;
-            if tab == Tab::Diagnosis && status.diagnosis_badge > 0 {
-                let label = gfx.measure(context.language.get(key), TextStyle::Tab)?;
-                let left = rect.left + m::TAB_PAD + label + 6.0;
-                let top = rect.top + (rect.height() - BADGE_HEIGHT) / 2.0;
-                let badge = Rect::new(left, top, left + BADGE_WIDTH - 4.0, top + BADGE_HEIGHT);
-                gfx.fill(badge, theme.warning)?;
+        let capsule = Rect {
+            right: self.tabs[Tab::COUNT - 1].1.right,
+            ..self.tabs[0].1
+        }
+        .expand(m::LENS_PAD);
+        // Keep only the pixels that will be sampled by floating controls.
+        for (start, end, controls) in [
+            (0.0, m::TOP, &[capsule, self.search, self.overflow][..]),
+            (self.view.bottom, self.height, &[self.status][..]),
+        ] {
+            let mut x = 0.0;
+            for c in controls {
+                gfx.restore_ambient(Rect::new(x, start, c.left, end));
+                gfx.restore_ambient(Rect::new(c.left, start, c.right, c.top));
+                gfx.restore_ambient(Rect::new(c.left, c.bottom, c.right, end));
+                x = c.right;
+            }
+            gfx.restore_ambient(Rect::new(x, start, self.width, end));
+        }
+        let r = capsule.height() / 2.0;
+        if gfx.intersects(capsule) {
+            gfx.glass(capsule, r, Glass::Floating);
+            if !theme.dark && !theme.high_contrast {
+                // A darker track lets the white lens read as raised.
+                gfx.round(capsule, r, Color::rgb(0), 0.04);
+            }
+            let lens = self.lens.unwrap_or_else(|| self.target(status.tab));
+            gfx.lens(lens, r - m::LENS_PAD);
+            for ((tab, rect), (_, key)) in self.tabs.into_iter().zip(TABS) {
+                let label = context.language.get(key);
+                let label_width = gfx.measure(label, TextStyle::Tab)?;
+                let show_badge = tab == Tab::Diagnosis && status.diagnosis_badge > 0;
+                let spare = if show_badge { BADGE_WIDTH } else { 0.0 };
+                let left = rect.left + ((rect.width() - label_width - spare) / 2.0).max(1.0);
                 gfx.text(
-                    &status.diagnosis_badge.min(99).to_string(),
-                    badge,
-                    TextStyle::Center,
-                    theme.background,
+                    label,
+                    Rect::new(left, rect.top, rect.right - spare, rect.bottom),
+                    TextStyle::Tab,
+                    if tab == status.tab {
+                        theme.text
+                    } else {
+                        theme.secondary
+                    },
                 )?;
+                if show_badge {
+                    let left = left + label_width + 4.0;
+                    let top = rect.top + (rect.height() - BADGE_HEIGHT) / 2.0;
+                    let badge = Rect::new(left, top, left + BADGE_WIDTH - 4.0, top + BADGE_HEIGHT);
+                    gfx.round(badge, BADGE_HEIGHT / 2.0, theme.warning, 1.0);
+                    gfx.text(
+                        &status.diagnosis_badge.min(99).to_string(),
+                        badge,
+                        TextStyle::Center,
+                        theme.background,
+                    )?;
+                }
             }
-            if tab == status.tab {
-                gfx.fill(
-                    Rect::new(
-                        rect.left,
-                        rect.bottom - m::UNDERLINE,
-                        rect.right,
-                        rect.bottom,
-                    ),
-                    theme.accent,
-                )?;
+            // The native edit control is opaque, so the field is a solid surface.
+            gfx.glass(self.search, r, Glass::Field);
+            if self.search_focused {
+                gfx.focus_ring(self.search, r);
+            }
+            if let Some(text) = &self.palette_search {
+                // The native edit is hidden while the palette is open (it would show
+                // through the dim layer), so its text is drawn here.
+                let area = Rect {
+                    left: self.edit_rect().left + m::CELL_PAD,
+                    right: self.edit_rect().right - m::CELL_PAD,
+                    ..self.search
+                };
+                if text.is_empty() {
+                    gfx.text(
+                        context.language.get(Key::Search),
+                        area,
+                        TextStyle::Body,
+                        theme.secondary,
+                    )?;
+                } else {
+                    gfx.text(text, area, TextStyle::Body, theme.text)?;
+                }
+            }
+            let x = self.search.left + 14.0;
+            // The glyph (circle plus handle) spans y - 4.5 ..= y + 7.2: centre that box.
+            let y = (self.search.top + self.search.bottom) / 2.0 - 1.35;
+            gfx.outline(
+                Rect::new(x - 4.5, y - 4.5, x + 4.5, y + 4.5),
+                4.5,
+                theme.secondary,
+            );
+            gfx.line(
+                Point {
+                    x: x + 3.0,
+                    y: y + 3.0,
+                },
+                Point {
+                    x: x + 6.5,
+                    y: y + 6.5,
+                },
+                1.4,
+                theme.secondary,
+            )?;
+            gfx.glass(self.overflow, r, Glass::Floating);
+            if status.hover_overflow {
+                gfx.round(
+                    self.overflow,
+                    r,
+                    Color::rgb(if theme.dark { 0xffffff } else { 0 }),
+                    0.08,
+                );
+            }
+            let (cx, cy) = (
+                (self.overflow.left + self.overflow.right) / 2.0,
+                (self.overflow.top + self.overflow.bottom) / 2.0,
+            );
+            for dx in [-5.0, 0.0, 5.0] {
+                gfx.round(
+                    Rect::new(cx + dx - 1.5, cy - 1.5, cx + dx + 1.5, cy + 1.5),
+                    1.5,
+                    theme.text,
+                    1.0,
+                );
             }
         }
-        gfx.fill(self.search, theme.border)?;
-        gfx.fill(
-            Rect::new(
-                self.search.left + pixel,
-                self.search.top + pixel,
-                self.search.right - pixel,
-                self.search.bottom - pixel,
-            ),
-            theme.background,
-        )?;
-        if status.hover_overflow {
-            gfx.fill(self.overflow, theme.hover)?;
+        if !gfx.intersects(self.status) {
+            return Ok(());
         }
-        gfx.text(
-            context.language.get(Key::Overflow),
-            self.overflow,
-            TextStyle::Center,
-            theme.text,
-        )?;
-        gfx.fill(self.status, theme.surface)?;
-        gfx.fill(
-            Rect::new(0.0, self.status.top, self.width, self.status.top + pixel),
-            theme.border,
-        )?;
-
+        gfx.glass(self.status, self.status.height() / 2.0, Glass::Floating);
         let refresh = refresh_label(status.refresh, context);
-        let width = gfx.measure(&refresh, TextStyle::Numeric)? + m::TOP_PAD;
-        let refresh_start = self.width - m::TOP_PAD - width;
-        let status_rect = Rect::new(m::TOP_PAD, self.status.top, refresh_start, self.height);
+        let width = gfx.measure(&refresh, TextStyle::Numeric)? + STATUS_INSET;
+        let refresh_start = self.status.right - STATUS_INSET - width;
+        let status_rect = Rect::new(
+            self.status.left + STATUS_INSET,
+            self.status.top,
+            refresh_start,
+            self.status.bottom,
+        );
         gfx.text(
             &status_text(status, context),
             status_rect,
@@ -185,8 +286,8 @@ impl Chrome {
             Rect::new(
                 refresh_start,
                 self.status.top,
-                self.width - m::TOP_PAD,
-                self.height,
+                self.status.right - STATUS_INSET,
+                self.status.bottom,
             ),
             TextStyle::Numeric,
             theme.secondary,
