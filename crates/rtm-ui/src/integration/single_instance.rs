@@ -1,12 +1,16 @@
 //! Per-user-session single-instance coordination.
 //!
 //! Uses a named mutex (`Local\RustTaskManager.<user SID>`) so only one UI instance runs
-//! per user session. A second launch verifies that the running instance's window belongs
-//! to this same executable and user, forwards `--select <pid>:<create_time>` and any
-//! requested tab via `WM_COPYDATA` (naming a sender window), calls
-//! `AllowSetForegroundWindow`, posts the registered activate message, and exits before
-//! creating any window. The mutex has an explicit descriptor so an unelevated launch
-//! can reach an elevated instance, which lets the forwarded messages through UIPI.
+//! per user session. While the mutex is held by another process a launch never starts a
+//! second window: it waits for the owner's window, verifies that it belongs to an
+//! rtm.exe of the same user and session (any copy of the exe qualifies), forwards
+//! `--select <pid>:<create_time>` and any requested tab via `WM_COPYDATA` (naming a sender
+//! window), calls `AllowSetForegroundWindow`, posts the registered activate message, and
+//! exits before creating any window. A window that cannot be verified, or an owner that
+//! never shows a window, makes the launch exit silently instead of starting a duplicate.
+//! The only way to become the primary instance is to create the mutex. The mutex has an
+//! explicit descriptor so an unelevated launch can reach an elevated instance, which lets
+//! the forwarded messages through UIPI.
 
 use super::{
     args::{LaunchArgs, RequestedTab},
@@ -17,14 +21,15 @@ use rtm_core::model::ProcessKey;
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
+    sync::OnceLock,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LocalFree,
-            WPARAM,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
+            LPARAM, LocalFree, WPARAM,
         },
         Security::{
             Authorization::{
@@ -36,9 +41,11 @@ use windows_sys::{
         System::{
             DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::ProcessIdToSessionId,
             Threading::{
-                CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+                CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+                OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
             },
         },
         UI::WindowsAndMessaging::{
@@ -53,14 +60,26 @@ use windows_sys::{
 };
 
 const MUTEX_PREFIX: &str = "Local\\RustTaskManager";
+const WINDOW_CLASS: &str = "RustTaskManagerWindow";
+const SCOPE_VARIABLE: &str = "RTM_INSTANCE_SCOPE";
 const ACTIVATE_MESSAGE_NAME: PCWSTR = w!("RustTaskManager.Activate");
 const COPYDATA_SELECT_PROCESS: usize = 0x5254_4D03;
 const COPYDATA_REQUESTED_TAB: usize = 0x5254_4D02;
 const SELECT_PAYLOAD_LEN: usize = 12;
 const TAB_PAYLOAD_LEN: usize = 1;
 const FORWARD_TIMEOUT_MS: u32 = 2_000;
-const FIND_WINDOW_ATTEMPTS: usize = 25;
-const FIND_WINDOW_DELAY: Duration = Duration::from_millis(40);
+const POLL_DELAY: Duration = Duration::from_millis(40);
+/// How long a launch waits for the mutex owner to show its window. A cold start under
+/// load takes over a second; a launch must not give up and start a duplicate meanwhile.
+const OWNER_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long an unverifiable window may be a process that is just starting or exiting.
+const UNVERIFIED_GRACE: Duration = Duration::from_millis(1_500);
+/// How long an elevated restart waits for the instance it replaces to release the mutex
+/// before it falls back to activating that instance.
+const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+/// Retries of a forwarded message that UIPI refused while the primary is still starting.
+const FORWARD_ATTEMPTS: usize = 25;
+const IMAGE_FILE_NAME: &str = "rtm.exe";
 
 /// Holds the named single-instance mutex open for the lifetime of the primary instance.
 pub struct InstanceGuard {
@@ -82,6 +101,9 @@ pub enum AcquireResult {
     Primary(InstanceGuard),
     /// Another instance is already running; activation/arguments were forwarded to it.
     Forwarded,
+    /// Another instance owns the mutex but cannot be reached or verified; this launch must
+    /// exit without a window rather than start a duplicate.
+    Refused,
 }
 
 /// Message decoded from `WM_COPYDATA` sent by a second launch.
@@ -105,6 +127,33 @@ pub fn format_mutex_name(sid: Option<&str>) -> String {
     }
 }
 
+/// The window class of the main window (NUL-terminated, valid for the whole process).
+pub fn window_class() -> PCWSTR {
+    static CLASS: OnceLock<Vec<u16>> = OnceLock::new();
+    CLASS
+        .get_or_init(|| {
+            let scope = std::env::var(SCOPE_VARIABLE).ok();
+            wide(&apply_scope(WINDOW_CLASS.to_owned(), scope.as_deref()))
+        })
+        .as_ptr()
+}
+
+/// Appends the optional `RTM_INSTANCE_SCOPE` value to the mutex name and the window class,
+/// so automated tests can run their own instances without touching (or being forwarded
+/// to) the instance the user is running. Only
+/// ASCII letters, digits, `-` and `_` count; anything else leaves the name unchanged.
+pub fn apply_scope(name: String, scope: Option<&str>) -> String {
+    match scope.map(str::trim).filter(|scope| {
+        !scope.is_empty()
+            && scope
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    }) {
+        Some(scope) => format!("{name}.{scope}"),
+        None => name,
+    }
+}
+
 /// Frees a `LocalAlloc`ed security descriptor on drop.
 struct LocalDescriptor(*mut core::ffi::c_void);
 
@@ -122,13 +171,56 @@ fn mutex_sddl(sid: &str) -> String {
     format!("D:(A;;GA;;;{sid})(A;;GA;;;SY)")
 }
 
+/// What the window search found while the mutex is held by another process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// No window of our class exists (yet).
+    Missing,
+    /// A window of our class exists but none belongs to a verifiable peer.
+    Unverified,
+    /// A window of a genuine peer exists.
+    Genuine,
+}
+
+/// What a launch does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The mutex is free: become the primary instance.
+    Start,
+    /// Hand the launch over to the verified instance and exit.
+    Forward,
+    /// Look again shortly.
+    Wait,
+    /// Exit without a window.
+    Refuse,
+}
+
+/// The single-instance decision. Starting is only ever allowed when the mutex is not
+/// held by another process; every other path forwards, waits or exits, so a failed
+/// verification can never produce a second window. `replacing` is an elevated restart:
+/// it waits for the instance it replaces to exit instead of activating it.
+fn next_step(mutex_held: bool, probe: Probe, replacing: bool, elapsed: Duration) -> Step {
+    if !mutex_held {
+        return Step::Start;
+    }
+    let handing_over = replacing && elapsed < HANDOFF_WAIT;
+    match probe {
+        Probe::Genuine if !handing_over => Step::Forward,
+        Probe::Unverified if elapsed >= UNVERIFIED_GRACE => Step::Refuse,
+        _ if elapsed >= OWNER_TIMEOUT => Step::Refuse,
+        _ => Step::Wait,
+    }
+}
+
 /// Acquires the per-user-session single-instance mutex or forwards launch data to the
-/// already-running instance. When the mutex exists but no genuine instance window
-/// can be found (a squatted mutex, or an instance that is gone), this process
-/// starts normally instead of exiting.
+/// already-running instance. A launch only starts a window when it created the mutex.
 pub fn acquire(class_name: PCWSTR, args: &LaunchArgs) -> AcquireResult {
     let sid = current_user_sid();
-    let name = wide(&format_mutex_name(sid.as_deref()));
+    let scope = std::env::var(SCOPE_VARIABLE).ok();
+    let name = wide(&apply_scope(
+        format_mutex_name(sid.as_deref()),
+        scope.as_deref(),
+    ));
     let sddl = sid.as_deref().map(|sid| wide(&mutex_sddl(sid)));
     let mut descriptor = null_mut();
     if let Some(sddl) = &sddl {
@@ -152,36 +244,55 @@ pub fn acquire(class_name: PCWSTR, args: &LaunchArgs) -> AcquireResult {
         bInheritHandle: 0,
     };
 
-    // SAFETY: `name` is a NUL-terminated UTF-16 string and the attributes (when a
-    // descriptor exists) outlive the call; CreateMutexW returns a handle or null.
-    let handle = unsafe {
-        CreateMutexW(
-            if descriptor.is_null() {
-                null()
-            } else {
-                &attributes
-            },
-            0,
-            name.as_ptr(),
-        )
-    };
-    if handle.is_null() {
-        // If creating the mutex failed unexpectedly, allow the app to start rather than
-        // blocking the user out of Task Manager.
-        return AcquireResult::Primary(InstanceGuard { mutex: null_mut() });
-    }
-
-    // SAFETY: GetLastError reads this thread's last Win32 error set by CreateMutexW above.
-    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    // Without a verified instance to hand over to (a squatted mutex, or an instance
-    // that is gone), this process runs normally and only keeps the handle to release it.
-    if already_exists && forward_to_existing(class_name, args) {
-        // SAFETY: The secondary instance does not keep the duplicate handle.
+    let started = Instant::now();
+    loop {
+        // SAFETY: `name` is a NUL-terminated UTF-16 string and the attributes (when a
+        // descriptor exists) outlive the call; CreateMutexW returns a handle or null.
+        let handle = unsafe {
+            CreateMutexW(
+                if descriptor.is_null() {
+                    null()
+                } else {
+                    &attributes
+                },
+                0,
+                name.as_ptr(),
+            )
+        };
+        if handle.is_null() {
+            // If creating the mutex failed unexpectedly, allow the app to start rather than
+            // blocking the user out of Task Manager.
+            return AcquireResult::Primary(InstanceGuard { mutex: null_mut() });
+        }
+        // SAFETY: GetLastError reads this thread's last Win32 error set by CreateMutexW above.
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let (probe, target) = if already_exists {
+            find_peer_window(class_name)
+        } else {
+            (Probe::Missing, null_mut())
+        };
+        let step = next_step(
+            already_exists,
+            probe,
+            args.restart_from.is_some(),
+            started.elapsed(),
+        );
+        if step == Step::Start {
+            return AcquireResult::Primary(InstanceGuard { mutex: handle });
+        }
+        // A waiting launch must not keep the mutex alive: the owner may be exiting, and
+        // the next round has to see it released.
+        // SAFETY: This launch does not keep the duplicate handle.
         unsafe { CloseHandle(handle) };
-        return AcquireResult::Forwarded;
+        match step {
+            Step::Forward => {
+                forward_to(target, args);
+                return AcquireResult::Forwarded;
+            }
+            Step::Refuse => return AcquireResult::Refused,
+            _ => thread::sleep(POLL_DELAY),
+        }
     }
-
-    AcquireResult::Primary(InstanceGuard { mutex: handle })
 }
 
 /// A hidden message-only window that names this process as the sender of the
@@ -219,16 +330,14 @@ impl Drop for SenderWindow {
     }
 }
 
-fn forward_to_existing(class_name: PCWSTR, args: &LaunchArgs) -> bool {
-    let Some(target) = find_existing_window(class_name) else {
-        return false;
-    };
-    let Some(sender) = SenderWindow::create() else {
-        return false;
-    };
+/// Forwards the launch arguments and the activation request to `target`, a verified peer
+/// window.
+fn forward_to(target: HWND, args: &LaunchArgs) {
+    let sender = SenderWindow::create();
+    let sender_hwnd = sender.as_ref().map_or(null_mut(), |sender| sender.0);
 
     let mut pid = 0u32;
-    // SAFETY: `target` is a live HWND returned by the window search and `pid` is writable.
+    // SAFETY: `target` is a window handle returned by the search and `pid` is writable.
     unsafe { GetWindowThreadProcessId(target, &mut pid) };
     if pid != 0 {
         // SAFETY: Only the verified instance's process receives foreground rights.
@@ -237,57 +346,55 @@ fn forward_to_existing(class_name: PCWSTR, args: &LaunchArgs) -> bool {
 
     if let Some(key) = args.select {
         let payload = encode_select_process(key);
-        send_copy_data(target, sender.0, COPYDATA_SELECT_PROCESS, &payload);
+        send_copy_data(target, sender_hwnd, COPYDATA_SELECT_PROCESS, &payload);
     }
     if let Some(tab) = args.requested_tab {
         let payload = encode_requested_tab(tab);
-        send_copy_data(target, sender.0, COPYDATA_REQUESTED_TAB, &payload);
+        send_copy_data(target, sender_hwnd, COPYDATA_REQUESTED_TAB, &payload);
     }
 
     // A start in the notification area ("Start with Windows") must not pop the window up.
     let activate = activate_message();
     if activate != 0 && !args.tray {
-        // SAFETY: Posting a registered message with integer parameters is safe for any HWND.
-        unsafe { PostMessageW(target, activate, 0, 0) };
-    }
-    true
-}
-
-/// Retries briefly because the primary instance may still be creating its window.
-fn find_existing_window(class_name: PCWSTR) -> Option<HWND> {
-    for attempt in 0..FIND_WINDOW_ATTEMPTS {
-        if let Some(hwnd) = find_genuine_window(class_name) {
-            return Some(hwnd);
-        }
-        if attempt + 1 < FIND_WINDOW_ATTEMPTS {
-            thread::sleep(FIND_WINDOW_DELAY);
+        for _ in 0..FORWARD_ATTEMPTS {
+            // SAFETY: Posting a registered message with integer parameters is safe for any
+            // HWND. UIPI refuses it until a still-starting elevated primary has opened its
+            // message filter, hence the retries.
+            if unsafe { PostMessageW(target, activate, 0, 0) } != 0 {
+                break;
+            }
+            thread::sleep(POLL_DELAY);
         }
     }
-    None
 }
 
 struct WindowSearch {
     class: Vec<u16>,
     found: HWND,
+    unverified: bool,
 }
 
 unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
-    // SAFETY: EnumWindows passes the writable context supplied by find_genuine_window.
+    // SAFETY: EnumWindows passes the writable context supplied by find_peer_window.
     let search = unsafe { &mut *(context as *mut WindowSearch) };
     let mut class = [0u16; 64];
     // SAFETY: The buffer is writable for its stated length.
     let len =
         unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
-    if class[..len] == search.class[..] && is_genuine_instance(hwnd) {
-        search.found = hwnd;
-        return 0;
+    if class[..len] == search.class[..] {
+        if is_genuine_instance(hwnd) {
+            search.found = hwnd;
+            return 0;
+        }
+        search.unverified = true;
     }
     1
 }
 
-/// A top-level window of our class that belongs to a genuine RustTaskManager
-/// process, whatever other windows with that class exist.
-fn find_genuine_window(class_name: PCWSTR) -> Option<HWND> {
+/// Looks for a top-level window (visible or hidden) of our class that belongs to a
+/// genuine RustTaskManager process, and reports whether any other window of the class
+/// exists.
+fn find_peer_window(class_name: PCWSTR) -> (Probe, HWND) {
     // SAFETY: `class_name` is a static NUL-terminated class name.
     let class = unsafe {
         let mut len = 0;
@@ -299,6 +406,7 @@ fn find_genuine_window(class_name: PCWSTR) -> Option<HWND> {
     let mut search = WindowSearch {
         class,
         found: null_mut(),
+        unverified: false,
     };
     // SAFETY: EnumWindows runs the callback synchronously and the context stays live.
     unsafe {
@@ -307,12 +415,20 @@ fn find_genuine_window(class_name: PCWSTR) -> Option<HWND> {
             (&mut search as *mut WindowSearch) as LPARAM,
         )
     };
-    (!search.found.is_null()).then_some(search.found)
+    if !search.found.is_null() {
+        (Probe::Genuine, search.found)
+    } else if search.unverified {
+        (Probe::Unverified, null_mut())
+    } else {
+        (Probe::Missing, null_mut())
+    }
 }
 
-/// Whether the process owning `hwnd` runs this very executable as the same user.
-/// The user comparison is skipped when the token of a higher-privileged process
-/// cannot be read: such a process cannot be an impostor of a lower-privileged one.
+/// Whether the process owning `hwnd` is an rtm.exe of this user and session (any copy of
+/// the executable, not only this very file). The user comparison is skipped when the
+/// token of a higher-privileged process cannot be read: such a process cannot be an
+/// impostor of a lower-privileged one. This is a sanity check, not authentication: a
+/// hostile process of the same user could do far worse than imitate the window.
 fn is_genuine_instance(hwnd: HWND) -> bool {
     let mut pid = 0u32;
     // SAFETY: The window handle is validated by the call and `pid` is writable.
@@ -327,11 +443,23 @@ fn is_genuine_instance(hwnd: HWND) -> bool {
     }
     let genuine = process_image(process)
         .zip(std::env::current_exe().ok())
-        .is_some_and(|(image, ours)| same_image(&image, &ours.to_string_lossy()))
-        && same_user(process);
+        .is_some_and(|(image, ours)| is_genuine_image(&image, &ours.to_string_lossy()))
+        && same_user(process)
+        && same_session(pid);
     // SAFETY: The handle was opened above and is owned here.
     unsafe { CloseHandle(process) };
     genuine
+}
+
+/// Whether the process `pid` runs in this process's session. Unknown counts as the same.
+fn same_session(pid: u32) -> bool {
+    let (mut theirs, mut ours) = (0u32, 0u32);
+    // SAFETY: Both outputs are writable.
+    let known = unsafe {
+        ProcessIdToSessionId(pid, &mut theirs) != 0
+            && ProcessIdToSessionId(GetCurrentProcessId(), &mut ours) != 0
+    };
+    !known || theirs == ours
 }
 
 fn process_image(process: HANDLE) -> Option<String> {
@@ -365,6 +493,18 @@ pub fn same_image(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Whether `peer` is an image of this program: the very same file, or any copy of the
+/// executable (the file name is `rtm.exe`, whatever the folder).
+pub fn is_genuine_image(peer: &str, ours: &str) -> bool {
+    let file_name = peer
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    same_image(peer, ours) || file_name.eq_ignore_ascii_case(IMAGE_FILE_NAME)
+}
+
 /// Whether the `WM_COPYDATA` sender window named in `wparam` belongs to a genuine
 /// instance. This is a sanity check, not authentication: Windows does not tell a
 /// receiver who really sent the message.
@@ -390,19 +530,28 @@ fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) {
         cbData: bytes.len() as u32,
         lpData: bytes.as_ptr() as *mut _,
     };
-    let mut result = 0usize;
-    // SAFETY: `cds` and `bytes` remain alive for the duration of the synchronous
-    // SendMessageTimeoutW call; SMTO_ABORTIFHUNG prevents hanging if the target is unresponsive.
-    unsafe {
-        SendMessageTimeoutW(
-            target,
-            WM_COPYDATA,
-            sender as WPARAM,
-            (&cds as *const COPYDATASTRUCT) as LPARAM,
-            SMTO_ABORTIFHUNG | SMTO_NORMAL,
-            FORWARD_TIMEOUT_MS,
-            &mut result,
-        );
+    for _ in 0..FORWARD_ATTEMPTS {
+        let mut result = 0usize;
+        // SAFETY: `cds` and `bytes` remain alive for the duration of the synchronous
+        // SendMessageTimeoutW call; SMTO_ABORTIFHUNG prevents hanging if the target is unresponsive.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                target,
+                WM_COPYDATA,
+                sender as WPARAM,
+                (&cds as *const COPYDATASTRUCT) as LPARAM,
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                FORWARD_TIMEOUT_MS,
+                &mut result,
+            )
+        };
+        // Only a UIPI refusal (an elevated primary that has not opened its message filter
+        // yet) is worth another try.
+        // SAFETY: GetLastError reads the error of the call above.
+        if sent != 0 || unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+            break;
+        }
+        thread::sleep(POLL_DELAY);
     }
 }
 
@@ -551,6 +700,18 @@ mod tests {
     }
 
     #[test]
+    fn scope_only_extends_the_mutex_name_with_safe_text() {
+        let base = || "Local\\RustTaskManager.S-1-5-21".to_owned();
+        assert_eq!(apply_scope(base(), None), base());
+        assert_eq!(apply_scope(base(), Some("  ")), base());
+        assert_eq!(apply_scope(base(), Some("a\\b")), base());
+        assert_eq!(
+            apply_scope(base(), Some("xtask-42_a")),
+            "Local\\RustTaskManager.S-1-5-21.xtask-42_a"
+        );
+    }
+
+    #[test]
     fn copy_data_payload_round_trips() {
         let key = ProcessKey {
             pid: 12345,
@@ -657,6 +818,88 @@ mod tests {
             CloseHandle(second);
             CloseHandle(first);
         }
+    }
+
+    const NOW: Duration = Duration::ZERO;
+    const LATE: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn a_free_mutex_always_starts() {
+        for probe in [Probe::Missing, Probe::Unverified, Probe::Genuine] {
+            assert_eq!(next_step(false, probe, false, NOW), Step::Start);
+            assert_eq!(next_step(false, probe, true, LATE), Step::Start);
+        }
+    }
+
+    #[test]
+    fn a_held_mutex_never_starts() {
+        for probe in [Probe::Missing, Probe::Unverified, Probe::Genuine] {
+            for replacing in [false, true] {
+                for secs in [0, 1, 2, 5, 11, 19, 20, 100] {
+                    let step = next_step(true, probe, replacing, Duration::from_secs(secs));
+                    assert_ne!(step, Step::Start, "{probe:?} {replacing} {secs}s");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_genuine_peer_receives_the_launch() {
+        assert_eq!(next_step(true, Probe::Genuine, false, NOW), Step::Forward);
+        assert_eq!(next_step(true, Probe::Genuine, false, LATE), Step::Forward);
+    }
+
+    #[test]
+    fn a_slow_owner_is_waited_for_then_refused() {
+        // The first instance can take well over a second to show its window.
+        assert_eq!(next_step(true, Probe::Missing, false, NOW), Step::Wait);
+        assert_eq!(
+            next_step(true, Probe::Missing, false, Duration::from_secs(5)),
+            Step::Wait
+        );
+        assert_eq!(next_step(true, Probe::Missing, false, LATE), Step::Refuse);
+    }
+
+    #[test]
+    fn an_unverifiable_window_is_refused_after_a_short_grace() {
+        assert_eq!(next_step(true, Probe::Unverified, false, NOW), Step::Wait);
+        assert_eq!(
+            next_step(true, Probe::Unverified, false, UNVERIFIED_GRACE),
+            Step::Refuse
+        );
+    }
+
+    #[test]
+    fn an_elevated_restart_waits_for_the_old_instance_to_exit() {
+        assert_eq!(next_step(true, Probe::Genuine, true, NOW), Step::Wait);
+        assert_eq!(next_step(true, Probe::Missing, true, NOW), Step::Wait);
+        // A previous instance that never exits is activated instead of being replaced.
+        assert_eq!(
+            next_step(true, Probe::Genuine, true, HANDOFF_WAIT),
+            Step::Forward
+        );
+    }
+
+    #[test]
+    fn any_copy_of_the_executable_is_a_genuine_peer() {
+        let ours = r"C:\Tools\rtm.exe";
+        assert!(is_genuine_image(ours, ours));
+        assert!(is_genuine_image(r"D:\Other folder\RTM.EXE", ours));
+        assert!(is_genuine_image(r"\\?\D:\x\rtm.exe", ours));
+        // A renamed copy is still the same file when it is ours.
+        assert!(is_genuine_image(
+            r"C:\Tools\taskman.exe",
+            r"C:\Tools\taskman.exe"
+        ));
+        assert!(!is_genuine_image(r"C:\Windows\notepad.exe", ours));
+        assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours));
+        assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours));
+        assert!(!is_genuine_image("", ""));
+    }
+
+    #[test]
+    fn our_own_process_is_in_our_session() {
+        assert!(same_session(std::process::id()));
     }
 
     #[test]

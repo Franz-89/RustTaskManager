@@ -22,6 +22,7 @@ const HELP: &str = "\
 Usage:
   cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--tab <tab>] [--real-settings] [--out <file>]
   cargo xtask bench --taskmgr [--runs N] [--secs S] [--warmup W] [--out <file>]
+  cargo xtask single-instance [--exe <path>]
   cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--tab <tab>] [--real-settings] [--out <file>]
 
 Builds and measures release rtm.exe by default.
@@ -79,6 +80,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             raw.remove(0);
             return package_command(raw);
         }
+        Some("single-instance") => {
+            raw.remove(0);
+            return single_instance_command(raw);
+        }
         // Hidden load generators, spawned by `stress` into a kill-on-close job object.
         Some("burn") => return child_load("burn", &raw[1..]),
         Some("hog") => return child_load("hog", &raw[1..]),
@@ -105,6 +110,28 @@ fn package_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>
             Ok(())
         }
     }
+}
+
+#[cfg(windows)]
+fn single_instance_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut exe = None;
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("-h" | "--help") => {
+                println!("{}", windows::single_instance::HELP);
+                return Ok(());
+            }
+            Some("--exe") => exe = Some(args.next().ok_or("--exe requires a value")?.into()),
+            _ => return Err(format!("unknown argument {}", flag.to_string_lossy()).into()),
+        }
+    }
+    windows::single_instance::run(exe).map(|_| ())
+}
+
+#[cfg(not(windows))]
+fn single_instance_command(_args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    Err("the single-instance check requires Windows".into())
 }
 
 fn stress_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {

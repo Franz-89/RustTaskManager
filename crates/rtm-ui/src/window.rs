@@ -42,11 +42,9 @@ use windows_sys::{
             WindowsAndMessaging::*,
         },
     },
-    core::PCWSTR,
     w,
 };
 
-const CLASS_NAME: PCWSTR = w!("RustTaskManagerWindow");
 const SNAPSHOT: u32 = WM_APP + 1;
 const GEOMETRY: u32 = WM_APP + 2;
 const SEARCH_CHANGED: u32 = WM_APP + 3;
@@ -122,7 +120,7 @@ impl Drop for MainWindow {
             if IsWindow(self.hwnd) != 0 {
                 DestroyWindow(self.hwnd);
             }
-            UnregisterClassW(CLASS_NAME, self.instance);
+            UnregisterClassW(single_instance::window_class(), self.instance);
         }
     }
 }
@@ -139,11 +137,11 @@ pub fn run() -> Result<()> {
 
     actions_ui::wait_for_elevation_handoff(launch_args.restart_from);
 
-    match single_instance::acquire(CLASS_NAME, &launch_args) {
+    match single_instance::acquire(single_instance::window_class(), &launch_args) {
         AcquireResult::Primary(guard) => {
             INSTANCE_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
         }
-        AcquireResult::Forwarded => return Ok(()),
+        AcquireResult::Forwarded | AcquireResult::Refused => return Ok(()),
     }
 
     let _com = ComApartment::init();
@@ -157,7 +155,6 @@ pub fn run() -> Result<()> {
     let language = Language::current();
     let tray_start = launch_args.tray;
     let window = show_window(language, tray_start)?;
-    single_instance::allow_forwarded_messages(window.hwnd);
     theme.apply_title_bar(window.hwnd);
 
     let settings = Settings::load();
@@ -215,7 +212,7 @@ fn show_window(language: Language, hidden: bool) -> Result<MainWindow> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: cursor,
-            lpszClassName: CLASS_NAME,
+            lpszClassName: single_instance::window_class(),
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
@@ -228,7 +225,7 @@ fn show_window(language: Language, hidden: bool) -> Result<MainWindow> {
         let dpi = Dpi::new(GetDpiForSystem());
         window.hwnd = CreateWindowExW(
             0,
-            CLASS_NAME,
+            single_instance::window_class(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
@@ -470,6 +467,12 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_CREATE => {
+            // Open the UIPI filter before this window can be reached: a second launch can
+            // find it as soon as it exists.
+            single_instance::allow_forwarded_messages(hwnd);
+            return 0;
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             paint(hwnd);

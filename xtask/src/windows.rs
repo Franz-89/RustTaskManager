@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod single_instance;
 pub mod stress;
 
 use windows_sys::{
