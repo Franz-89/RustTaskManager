@@ -1,0 +1,138 @@
+use std::{
+    ffi::OsString,
+    fs::OpenOptions,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+#[cfg(any(windows, test))]
+mod report;
+#[cfg(windows)]
+mod windows;
+
+const HELP: &str = "\
+Usage:
+  cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--out <file>]
+  cargo xtask bench --taskmgr [--runs N] [--secs S] [--out <file>]
+
+Builds and measures release rtm.exe by default.
+  --exe <path>  Measure an existing executable.
+  --taskmgr     Measure Windows Task Manager. Use an elevated terminal and close it first.
+  --runs N      Number of warm launches (default 5).
+  --secs S      Seconds of resource sampling on the last launch (default 60).
+  --out <file>  Append the Markdown report to a file.
+  -h, --help    Show this help.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    Release,
+    Executable(PathBuf),
+    TaskManager,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    target: Target,
+    runs: u32,
+    secs: u32,
+    out: Option<PathBuf>,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("xtask: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(options) = parse_args(std::env::args_os().skip(1))? else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    let markdown = benchmark(&options)?;
+    print!("{markdown}");
+    if let Some(path) = options.out {
+        append_report(&path, &markdown)
+            .map_err(|error| format!("could not append to {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>> {
+    windows::benchmark(options)
+}
+
+#[cfg(not(windows))]
+fn benchmark(_options: &Options) -> Result<String, Box<dyn std::error::Error>> {
+    Err("the benchmark requires Windows".into())
+}
+
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>, String> {
+    let mut args = args.into_iter();
+    let command = args.next();
+    match command.as_deref().and_then(|value| value.to_str()) {
+        Some("bench") => {}
+        Some("-h" | "--help") => return Ok(None),
+        _ => return Err(format!("expected the bench command\n\n{HELP}")),
+    }
+
+    let mut options = Options {
+        target: Target::Release,
+        runs: 5,
+        secs: 60,
+        out: None,
+    };
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|value| {
+                    !value.is_empty()
+                        && !value.to_str().is_some_and(|value| value.starts_with("--"))
+                })
+                .ok_or_else(|| format!("{} requires a value", flag.to_string_lossy()))
+        };
+        match flag.to_str() {
+            Some("-h" | "--help") => return Ok(None),
+            Some("--exe" | "--taskmgr") if options.target != Target::Release => {
+                return Err("specify only one of --exe and --taskmgr, at most once".into());
+            }
+            Some("--exe") => options.target = Target::Executable(value()?.into()),
+            Some("--taskmgr") => options.target = Target::TaskManager,
+            Some("--runs") => options.runs = positive_u32(value()?, "--runs")?,
+            Some("--secs") => options.secs = positive_u32(value()?, "--secs")?,
+            Some("--out") => options.out = Some(value()?.into()),
+            _ => {
+                return Err(format!(
+                    "unknown option {}; see cargo xtask bench --help",
+                    flag.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(Some(options))
+}
+
+fn positive_u32(value: OsString, flag: &str) -> Result<u32, String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&value| value > 0)
+        .ok_or_else(|| format!("{flag} requires a positive integer"))
+}
+
+fn append_report(path: &Path, markdown: &str) -> io::Result<()> {
+    let (mut file, prefix) = match OpenOptions::new().append(true).create_new(true).open(path) {
+        Ok(file) => (file, "# Misure\n\n"),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            (OpenOptions::new().append(true).open(path)?, "\n\n")
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(format!("{prefix}{markdown}").as_bytes())
+}

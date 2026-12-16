@@ -1,0 +1,10 @@
+#!/bin/sh
+# Formats the staged Rust files before each commit, so CI only has to check formatting.
+# Enable once per clone with: git config core.hooksPath .githooks
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
+[ -z "$files" ] && exit 0
+
+PATH="$HOME/.cargo/bin:$PATH"
+echo "$files" | xargs rustfmt --edition 2024 || exit 1
+echo "$files" | xargs git add

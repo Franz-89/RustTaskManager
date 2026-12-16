@@ -1,0 +1,234 @@
+# RustTaskManager — piano di lavoro
+
+Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di sistema, utile quanto Process Explorer, semplice da usare e reattivo anche quando il PC è sotto sforzo.
+
+## Obiettivi e decisioni
+
+- Obiettivi misurabili (verificati dal benchmark della fase 0):
+  - finestra visibile entro 100 ms dal tasto, a freddo;
+  - meno di 15 MB di RAM privata;
+  - meno dello 0,5% di CPU con aggiornamento ogni secondo e circa 300 processi;
+  - eseguibile unico sotto i 3 MB, senza runtime da installare;
+  - interfaccia reattiva anche con un processo che satura la CPU.
+- Linguaggio e librerie:
+  - Rust stabile, target `x86_64-pc-windows-msvc` (ARM64 in fase 6);
+  - crate `windows-sys` per le chiamate Win32 e native semplici; crate `windows` solo dove servono COM, Direct2D e DirectWrite (fase 2);
+  - niente runtime async (tokio), niente framework UI: thread di sistema e canali;
+  - dipendenze ridotte al minimo e giustificate una per una.
+- Struttura del workspace Cargo:
+  - `rtm-core`: raccolta dati, nessuna interfaccia, testabile da solo;
+  - `rtm-ui`: finestra, rendering e interazione;
+  - `rtm`: l'eseguibile, che unisce i due e offre anche la riga di comando.
+- Interfaccia disegnata in proprio con Direct2D e DirectWrite, tabella virtualizzata (si disegnano solo le righe visibili). Niente WinUI/XAML né Electron.
+- Raccolta dati: una sola `NtQuerySystemInformation(SystemProcessInformation)` per tutti i processi; i dati costosi si calcolano una volta e si tengono in cache; le fonti pesanti (ETW) si accendono solo quando la vista che le mostra è aperta.
+- Nessun driver kernel: più sicuro, nessun conflitto con antivirus e anti-cheat. Di conseguenza niente temperatura della CPU.
+- Esclusi di proposito: "pulitori" di RAM, scheda Cronologia app, scheda Utenti separata, stima dell'impatto all'avvio (sostituita da una misura).
+- Il programma parte senza privilegi (`asInvoker`) e offre "Riavvia come amministratore" quando serve.
+
+## Fase 0 — Fondamenta
+
+### 0.1 Repository e toolchain
+
+- [x] Creare il workspace Cargo con i crate `rtm-core`, `rtm-ui` e `rtm`
+- [x] Fissare la toolchain in `rust-toolchain.toml` (stabile, target MSVC)
+- [x] Profilo release snello: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`
+- [x] Manifest dell'applicazione: DPI PerMonitorV2, `asInvoker`, Common Controls v6, codepage UTF-8
+- [x] Aggiungere `.gitignore`, `README.md` e licenza
+- [ ] CI su GitHub Actions: `cargo fmt --check`, `clippy -D warnings`, test, build release con dimensione dell'eseguibile nel riepilogo (workflow scritto, da verificare al primo push)
+
+### 0.2 Banco di misura
+
+- [x] Comando `cargo xtask bench` che misura il tempo fino al primo frame (dall'ora di creazione del processo al primo `Present`)
+- [x] Misurare RAM privata e CPU media su 60 secondi di funzionamento
+- [ ] Registrare gli stessi valori per `taskmgr.exe` come riferimento in `docs/bench.md` (`cargo xtask bench --taskmgr --out docs/bench.md` da un terminale amministratore)
+
+## Fase 1 — Motore di raccolta dati (`rtm-core`)
+
+### 1.1 Istantanea dei processi
+
+- [ ] Wrapper di `NtQuerySystemInformation(SystemProcessInformation)` con buffer riutilizzato che cresce su `STATUS_INFO_LENGTH_MISMATCH`
+- [ ] Convertire ogni voce in una struttura compatta: PID, PID padre, ora di creazione, nome, tempi CPU, working set, memoria privata, handle, thread, contatori I/O, sessione
+- [ ] Identità del processo come coppia (PID, ora di creazione), per non confondere i PID riutilizzati
+- [ ] Calcolo delle differenze tra due istantanee: CPU %, I/O al secondo, processi nati e terminati
+- [ ] Opzione CPU % normalizzata sul totale dei core (come Windows) o per singolo core
+- [ ] Test unitari con buffer sintetici
+
+### 1.2 Contatori di sistema
+
+- [ ] CPU totale e per core (`SystemProcessorPerformanceInformation`) e frequenza attuale
+- [ ] Memoria: in uso, commit e limite, memoria compressa, cache; standby e modificata se disponibili senza privilegi
+- [ ] Rete totale per interfaccia con `GetIfTable2`
+- [ ] Disco totale per unità: misurare il costo di PDH su pochi contatori e confrontarlo con `IOCTL_DISK_PERFORMANCE`, poi scegliere
+- [ ] GPU per scheda e per motore con `D3DKMTQueryStatistics`, memoria video e temperatura dove il driver la espone; ripiego sui contatori PDH "GPU Engine"
+
+### 1.3 Dettagli calcolati una volta, con cache
+
+- [ ] Thread di lavoro a bassa priorità per i dati costosi, mai sul thread dell'interfaccia
+- [ ] Percorso completo (`QueryFullProcessImageNameW` con `PROCESS_QUERY_LIMITED_INFORMATION`) e riga di comando (`ProcessCommandLineInformation`)
+- [ ] Descrizione, produttore e versione dalle risorse dell'eseguibile
+- [ ] Icona dell'eseguibile, convertita una volta in bitmap Direct2D
+- [ ] Firma digitale con `WinVerifyTrust`, in coda a priorità minima
+- [ ] Identità del pacchetto per le app dello Store
+- [ ] Cache per identità del processo e per percorso dell'eseguibile, ripulita quando il processo termina
+
+### 1.4 Finestre e stato "Non risponde"
+
+- [ ] Associare finestre e processi con `EnumWindows` su un thread di lavoro
+- [ ] Rilevare le finestre bloccate con `IsHungAppWindow`, senza mai inviare messaggi sincroni ad altri processi
+- [ ] Raggruppare i processi in "app" (finestra principale, albero dei processi, pacchetto)
+
+### 1.5 Campionatore
+
+- [ ] Thread di campionamento con intervallo configurabile (0,5 / 1 / 2 / 5 secondi, pausa)
+- [ ] Con finestra nascosta o ridotta a icona: solo i contatori di sistema, a frequenza bassa
+- [ ] Pubblicare ogni istantanea come dato immutabile condiviso (`Arc`), così l'interfaccia non aspetta mai il campionatore
+- [ ] Secondo campione rapido dopo 250 ms all'avvio, per avere subito la CPU %
+- [ ] Verificare che un campionamento con circa 300 processi duri meno di 2 ms
+
+## Fase 2 — Interfaccia e prima versione utilizzabile (`rtm-ui`)
+
+### 2.1 Finestra e rendering
+
+- [ ] Finestra Win32 con ciclo dei messaggi e rendering Direct2D su swap chain DXGI a scorrimento (flip model)
+- [ ] Cache dei layout di testo DirectWrite
+- [ ] Tema chiaro/scuro che segue quello di Windows, barra del titolo scura con `DwmSetWindowAttribute`
+- [ ] DPI per monitor e cambio di monitor senza sfocature
+- [ ] Thread dell'interfaccia a priorità superiore alla normale
+- [ ] Primo frame disegnato appena arriva la prima istantanea
+
+### 2.2 Tabella dei processi
+
+- [ ] Tabella virtualizzata: colonne ridimensionabili, riordinabili e selezionabili, ordinamento
+- [ ] Tre modalità: raggruppata per app, ad albero, piatta
+- [ ] Colorazione dei valori alti, come nel task manager di sistema
+- [ ] Navigazione completa da tastiera e selezione multipla
+- [ ] Provider UI Automation, così i lettori di schermo leggono la tabella disegnata in proprio
+
+### 2.3 Ricerca e comandi
+
+- [ ] Digitare in qualsiasi punto filtra per nome, PID, percorso, riga di comando e titolo della finestra
+- [ ] Palette dei comandi con Ctrl+K (per esempio `kill chrome`, `porta 8080`)
+
+### 2.4 Azioni sui processi
+
+- [ ] Chiusura gentile (`WM_CLOSE`) e terminazione forzata
+- [ ] Chiudere un processo con tutto il suo albero e tutte le istanze di un programma
+- [ ] Chiudere la finestra indicata con un mirino
+- [ ] Sospendere e riprendere un processo
+- [ ] Riavviare un processo con la stessa riga di comando e la stessa cartella
+- [ ] Priorità, affinità e modalità efficienza
+- [ ] Apri percorso, proprietà del file, copia della riga di comando
+- [ ] Dump di memoria con `MiniDumpWriteDump`
+- [ ] Avviso prima di chiudere processi critici per il sistema
+- [ ] "Riavvia come amministratore" che conserva filtro, ordinamento e selezione
+
+### 2.5 Prestazioni
+
+- [ ] Grafici di CPU (totale e per core), memoria (barra della composizione), disco, rete e GPU
+- [ ] Buffer circolare degli ultimi minuti alimentato dal campionatore
+
+### 2.6 Integrazione con Windows
+
+- [ ] Istanza unica: una seconda apertura porta in primo piano la finestra esistente
+- [ ] Opzione per sostituire il task manager su Ctrl+Shift+Esc tramite la chiave IFEO di `taskmgr.exe`, reversibile dalle impostazioni
+- [ ] Icona nell'area di notifica con mini-grafico della CPU
+- [ ] Modalità compatta sempre in primo piano
+- [ ] "Esegui nuova attività" e "Riavvia Esplora risorse"
+- [ ] Impostazioni salvate in un file INI in `%APPDATA%\RustTaskManager`, con un lettore scritto in proprio
+
+### 2.7 Verifica della prima versione
+
+- [ ] Banco di misura: tutti gli obiettivi rispettati, confronto con `taskmgr.exe` aggiornato in `docs/bench.md`
+- [ ] Prova sotto carico: un processo che satura tutti i core e uno che esaurisce la RAM, l'interfaccia deve restare usabile
+- [ ] Prova su Windows 10 e Windows 11, con monitor a DPI diversi
+
+## Fase 3 — Diagnosi
+
+### 3.1 Cronologia
+
+- [ ] Buffer circolare degli ultimi 60 minuti a 1 secondo, entro 4 MB: contatori di sistema completi, per i processi solo i primi 20 di ogni metrica a ogni campione, valori quantizzati
+- [ ] Linea del tempo: si scorre indietro e, cliccando su un picco, si vede quali processi l'hanno causato
+- [ ] Registrazione in background a bassa frequenza, solo se l'utente la attiva
+
+### 3.2 Pannello "Perché è lento?"
+
+- [ ] Rilevatore di CPU bloccata al 100% su un core per più di 30 secondi
+- [ ] Rilevatore di perdite di memoria (crescita costante della memoria privata in 10 minuti)
+- [ ] Rilevatore di commit vicino al limite e di uso intenso del file di paging
+- [ ] Rilevatore di disco saturo e di GPU satura
+- [ ] Rilevatore di handle in crescita continua e di finestre bloccate
+- [ ] Spiegazione in linguaggio semplice e azione suggerita per ogni problema
+- [ ] Test dei rilevatori con serie di dati sintetiche
+
+### 3.3 Chi usa un file o una porta
+
+- [ ] "Chi usa questo file?" con la Restart Manager API, trascinando il file sulla finestra
+- [ ] "Chi usa questa porta?" con `GetExtendedTcpTable` e `GetExtendedUdpTable`
+
+## Fase 4 — Gestione del sistema
+
+### 4.1 Avvio automatico completo
+
+- [ ] Leggere chiavi Run/RunOnce (utente e macchina, anche 32 bit), cartelle Esecuzione automatica e app dello Store
+- [ ] Leggere le attività pianificate all'accesso tramite il Task Scheduler (COM)
+- [ ] Leggere i servizi ad avvio automatico non Microsoft
+- [ ] Abilitare e disabilitare senza cancellare, con lo stesso meccanismo `StartupApproved` del task manager di sistema
+- [ ] Impatto misurato: CPU e disco usati da ogni voce nei primi 60 secondi dopo l'accesso (richiede la registrazione in background)
+
+### 4.2 Servizi
+
+- [ ] Elenco con processo ospitante, stato, tipo di avvio e dipendenze
+- [ ] Avvio, arresto, riavvio e cambio del tipo di avvio
+- [ ] Filtro "solo non Microsoft"
+
+### 4.3 Regole persistenti
+
+- [ ] Regole per eseguibile: priorità, affinità, modalità efficienza
+- [ ] Applicazione automatica quando il processo compare (richiede il programma attivo nell'area di notifica)
+
+### 4.4 Utenti e sessioni
+
+- [ ] Colonna e filtro per utente e sessione
+- [ ] Disconnessione e uscita dell'utente tramite le API WTS
+
+## Fase 5 — Strumenti avanzati
+
+### 5.1 Rete per processo
+
+- [ ] Elenco delle connessioni di ogni processo (IP remoti, porte, stato)
+- [ ] Traffico per processo via ETW (`Microsoft-Windows-Kernel-Network`), acceso solo con la vista aperta; senza privilegi solo l'elenco delle connessioni
+
+### 5.2 Disco per processo
+
+- [ ] Letture e scritture su disco per processo via ETW con la vista aperta; senza privilegi, ripiego sui contatori I/O
+
+### 5.3 DLL e handle
+
+- [ ] Elenco dei moduli caricati da ogni processo
+- [ ] Ricerca di handle in tutti i processi (`SystemExtendedHandleInformation`), su un thread di lavoro con timeout contro i blocchi sulle named pipe
+
+### 5.4 Sicurezza
+
+- [ ] Segnalare processi senza firma o avviati da percorsi insoliti (`%TEMP%`, `%APPDATA%`, Download)
+- [ ] Controllo dell'hash su VirusTotal, disattivato di serie, con chiave API dell'utente protetta da DPAPI
+
+### 5.5 Riga di comando ed esportazione
+
+- [ ] Comandi `rtm list --sort cpu --top 10`, `rtm kill <nome|pid> [--tree]`, `rtm who-uses <file>`, `rtm port <numero>`
+- [ ] Uscita in testo e in JSON
+- [ ] Esportare un'istantanea dall'interfaccia, da allegare alle richieste di assistenza
+
+## Fase 6 — Distribuzione
+
+- [ ] Build ARM64
+- [ ] Firma del codice (scegliere il certificato) per evitare gli avvisi di SmartScreen
+- [ ] Pacchetto portabile `.zip` e manifest per winget
+- [ ] Controllo degli aggiornamenti, solo se l'utente lo attiva
+- [ ] README con funzioni, requisiti e informativa sulla privacy
+
+## Rischi da tenere d'occhio
+
+- Alcuni anti-cheat possono reagire all'apertura di handle verso i loro processi: niente iniezioni, accesso minimo, nessun handle verso processi protetti.
+- ETW richiede i privilegi di amministratore: ogni funzione che lo usa deve avere un ripiego senza privilegi.
+- La sostituzione tramite IFEO tocca il registro di sistema: va proposta, mai imposta, e deve essere annullabile.
+- Le API non documentate (`Nt*`) possono cambiare tra versioni di Windows: isolarle in un modulo e coprirle con test.

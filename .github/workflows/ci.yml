@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !contains(fromJSON('["refs/heads/main","refs/heads/master","refs/heads/develop"]'), github.ref) }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, lint, test, build
+    # The product is Windows-only and calls Win32 APIs, so it must build and test on Windows.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # Reads rust-toolchain.toml, caches the cargo build and registers problem
+      # matchers so rustc, clippy and rustfmt messages become file:line annotations.
+      - id: install
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Format
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --quiet -- -D warnings
+
+      - name: Tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: cargo nextest run --workspace --profile ci
+
+      - name: Test annotations
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: target/nextest/ci/junit.xml
+          annotate_only: true
+          require_tests: true
+
+      - name: Release build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo build --release -p rtm --quiet
+          $size = (Get-Item target/release/rtm.exe).Length
+          "rtm.exe: $([math]::Round($size / 1KB)) KB ($size bytes)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
