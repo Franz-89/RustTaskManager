@@ -15,6 +15,7 @@ use crate::{
     process::ProcessHandles,
 };
 
+pub use cpu::set_frequency_measurement;
 pub use memory::compressed_bytes;
 
 /// Collects system counters and retains the baselines needed for rates.

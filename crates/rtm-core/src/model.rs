@@ -124,6 +124,8 @@ pub struct ProcessStats {
     pub peak_working_set: u64,
     pub handle_count: u32,
     pub thread_count: u32,
+    /// At least one thread exists and every thread is waiting to be resumed.
+    pub suspended: bool,
     pub io_total: IoCounters,
     pub io_rates: IoRates,
     /// `None` when GPU statistics are unavailable for this process.

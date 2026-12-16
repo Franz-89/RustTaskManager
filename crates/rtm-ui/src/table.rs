@@ -5,9 +5,9 @@ use crate::{
     metrics::{self as m, Dpi, Point, Rect},
     strings::{Key, Language},
     theme::Theme,
-    view_model::{self, Column, Row, RowKind, Rows, Section, ViewState},
+    view_model::{self, AUTO_NAME_WIDTH, Column, Row, RowKind, Rows, Section, ViewState},
 };
-use rtm_core::model::{ProcessKey, ProcessStats, Signature, Snapshot, SystemStats};
+use rtm_core::model::{ProcessKey, ProcessStats, Snapshot, SystemStats};
 use std::{borrow::Cow, collections::HashSet, ops::Range};
 use windows_core::Result;
 
@@ -138,6 +138,25 @@ struct Cell {
     right: f32,
 }
 
+#[derive(Clone, Copy)]
+enum HeaderDrag {
+    Resize {
+        cell: Cell,
+        start_x: f32,
+    },
+    Reorder {
+        column: Column,
+        start_x: f32,
+        moving: bool,
+    },
+}
+
+impl HeaderDrag {
+    fn resize_width(cell: Cell, start_x: f32, pointer_x: f32) -> u16 {
+        view_model::normalize_width((cell.right - cell.left + pointer_x - start_x).round() as u16)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Axis {
     Vertical,
@@ -196,6 +215,7 @@ pub struct Table {
     scroll_y: f32,
     pointer: Option<Point>,
     drag: Option<(Axis, f32)>,
+    header_drag: Option<HeaderDrag>,
 }
 
 impl Table {
@@ -205,21 +225,17 @@ impl Table {
             state
                 .columns
                 .iter()
-                .filter(|setting| setting.visible && (setting.column != Column::Gpu || gpu))
+                .filter(|setting| setting.is_visible(gpu))
         };
         let other_width: f32 = visible()
             .filter(|setting| setting.column != Column::Name)
             .map(|setting| f32::from(setting.width))
             .sum();
-        let default_columns = visible().all(|setting| {
-            let default = setting.column.defaults();
-            default.visible && default.width == setting.width
-        });
         self.cells.clear();
         let mut left = bounds.left;
         for setting in visible() {
-            let width = if setting.column == Column::Name && default_columns {
-                (bounds.width() - other_width).max(m::DEFAULT_MIN_NAME)
+            let width = if setting.column == Column::Name && setting.width == AUTO_NAME_WIDTH {
+                (bounds.width() - other_width).clamp(m::DEFAULT_MIN_NAME, f32::from(m::MAX_COLUMN))
             } else {
                 f32::from(setting.width)
             };
@@ -263,6 +279,81 @@ impl Table {
     pub fn selected_keys(&self) -> &HashSet<ProcessKey> {
         &self.selection.keys
     }
+    pub(crate) fn focus_key(&self) -> Option<ProcessKey> {
+        self.selection.focus
+    }
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds
+    }
+    pub(crate) fn body_rect(&self) -> Rect {
+        self.body
+    }
+    pub(crate) fn header_rect(&self) -> Rect {
+        self.header()
+    }
+    pub(crate) fn machine_io_rate(&self) -> f64 {
+        self.machine_io_rate
+    }
+    pub(crate) fn column_headers(&self) -> impl Iterator<Item = (usize, Column, Rect)> + '_ {
+        let header = self.header();
+        self.cells
+            .iter()
+            .copied()
+            .enumerate()
+            .map(move |(index, cell)| (index, cell.column, self.cell_rect(cell, header)))
+    }
+    pub(crate) fn row_rect(&self, index: usize) -> Rect {
+        let top = self.body.top + index as f32 * m::ROW - self.scroll_y;
+        Rect::new(self.body.left, top, self.body.right, top + m::ROW)
+    }
+    pub(crate) fn cell_rect_for(&self, col_index: usize, row_rect: Rect) -> Option<Rect> {
+        self.cells
+            .get(col_index)
+            .copied()
+            .map(|cell| self.cell_rect(cell, row_rect))
+    }
+    pub(crate) fn add_to_selection(&mut self, key: ProcessKey) -> bool {
+        if row_index(self.rows(), key).is_none() {
+            return false;
+        }
+        let changed = self.selection.keys.insert(key);
+        self.selection.focus = Some(key);
+        self.selection.anchor = Some(key);
+        changed
+    }
+    pub(crate) fn remove_from_selection(&mut self, key: ProcessKey) -> bool {
+        self.selection.keys.remove(&key)
+    }
+    pub(crate) fn ensure_row_visible(&mut self, key: ProcessKey) -> bool {
+        let Some(index) = row_index(self.rows(), key) else {
+            return false;
+        };
+        let top = index as f32 * m::ROW;
+        if top < self.scroll_y {
+            self.set_scroll(Axis::Vertical, top)
+        } else if top + m::ROW > self.scroll_y + self.body.height() {
+            self.set_scroll(Axis::Vertical, top + m::ROW - self.body.height())
+        } else {
+            false
+        }
+    }
+    pub(crate) fn ensure_section_visible(&mut self, section: Section) -> bool {
+        let Some(index) = self
+            .rows()
+            .iter()
+            .position(|row| row.kind == RowKind::Section(section))
+        else {
+            return false;
+        };
+        let top = index as f32 * m::ROW;
+        if top < self.scroll_y {
+            self.set_scroll(Axis::Vertical, top)
+        } else if top + m::ROW > self.scroll_y + self.body.height() {
+            self.set_scroll(Axis::Vertical, top + m::ROW - self.body.height())
+        } else {
+            false
+        }
+    }
     pub fn matched_processes(&self) -> usize {
         self.row_model.matched_processes
     }
@@ -284,13 +375,114 @@ impl Table {
     }
 
     pub fn header_contains(&self, point: Point) -> bool {
+        self.header().contains(point)
+    }
+
+    fn header(&self) -> Rect {
         Rect::new(
             self.bounds.left,
             self.bounds.top,
             self.bounds.right,
             self.body.top,
         )
-        .contains(point)
+    }
+
+    pub fn column_width(&self, column: Column) -> Option<u16> {
+        let cell = self.cells.iter().find(|cell| cell.column == column)?;
+        Some((cell.right - cell.left).round() as u16)
+    }
+
+    pub fn resize_cursor(&self, point: Point) -> bool {
+        match self.header_drag {
+            Some(HeaderDrag::Resize { .. }) => true,
+            Some(HeaderDrag::Reorder { .. }) => false,
+            None => self.header_contains(point) && self.resize_edge(point).is_some(),
+        }
+    }
+
+    fn resize_edge(&self, point: Point) -> Option<Cell> {
+        let x = point.x + self.scroll_x;
+        self.visible_cells().find(|cell| {
+            cell.right - self.scroll_x <= self.bounds.right
+                && (x - cell.right).abs() <= m::CELL_PAD / 2.0
+        })
+    }
+
+    fn drop_slot(&self, column: Column, point: Point) -> Option<(Option<Column>, f32)> {
+        let header = self.header();
+        if point.y < header.top || point.y >= header.bottom {
+            return None;
+        }
+        let x = point.x.clamp(header.left, header.right) + self.scroll_x;
+        let slot = self
+            .cells
+            .partition_point(|cell| x >= (cell.left + cell.right) / 2.0);
+        let from = self.cells.iter().position(|cell| cell.column == column)?;
+        if slot == from || slot == from + 1 {
+            return None;
+        }
+        Some(match self.cells.get(slot) {
+            Some(cell) => (Some(cell.column), cell.left),
+            None => (None, self.cells.last()?.right),
+        })
+    }
+
+    fn header_marker(&self) -> Option<f32> {
+        let point = self.pointer?;
+        let content_x = match self.header_drag? {
+            HeaderDrag::Resize { cell, start_x } => {
+                cell.left + f32::from(HeaderDrag::resize_width(cell, start_x, point.x))
+            }
+            HeaderDrag::Reorder {
+                column,
+                moving: true,
+                ..
+            } => self.drop_slot(column, point)?.1,
+            HeaderDrag::Reorder { .. } => return None,
+        };
+        Some(content_x - self.scroll_x)
+    }
+
+    fn end_header_drag(&mut self, point: Point, state: &ViewState) -> Option<Response> {
+        let command = match self.header_drag.take()? {
+            HeaderDrag::Resize { cell, start_x } => {
+                let width = HeaderDrag::resize_width(cell, start_x, point.x);
+                (self.column_width(cell.column) != Some(width))
+                    .then_some(Command::SetColumnWidth(cell.column, width))
+            }
+            HeaderDrag::Reorder {
+                column,
+                start_x,
+                moving,
+            } => {
+                if moving || (point.x - start_x).abs() >= m::CELL_PAD / 2.0 {
+                    self.drop_slot(column, point).and_then(|(before, _)| {
+                        let columns = &state.columns;
+                        let from = columns
+                            .iter()
+                            .position(|setting| setting.column == column)?;
+                        let to = before.map_or(columns.len(), |before| {
+                            columns
+                                .iter()
+                                .position(|setting| setting.column == before)
+                                .unwrap_or(columns.len())
+                        });
+                        Some(Command::MoveColumn(column, to - usize::from(from < to)))
+                    })
+                } else {
+                    (self.header_contains(point)
+                        && self
+                            .cell_at(point)
+                            .is_some_and(|cell| cell.column == column))
+                    .then_some(Command::SortBy(column))
+                }
+            }
+        };
+        Some(Response {
+            capture: Capture::Release,
+            command,
+            ..Response::changed()
+        })
     }
 
     fn cell_at(&self, point: Point) -> Option<Cell> {
@@ -317,8 +509,9 @@ impl Table {
                 .find(|cell| cell.column == Column::Name)
                 .is_some_and(|cell| {
                     let x = point.x + self.scroll_x - cell.left;
-                    let start = m::ICON_PAD + f32::from(row.depth) * m::INDENT;
-                    (start..start + m::CHEVRON + m::ICON_GAP).contains(&x)
+                    let start = chevron_offset(row.depth);
+                    let end = icon_offset(row.depth).min(cell.right - cell.left);
+                    (start..end).contains(&x) && start + m::CHEVRON <= end
                 })
     }
 
@@ -410,6 +603,16 @@ impl Table {
     pub fn mouse(&mut self, event: MouseEvent, state: &mut ViewState) -> Response {
         match event {
             MouseEvent::Move(point) => {
+                if let Some(drag) = &mut self.header_drag {
+                    if let HeaderDrag::Reorder {
+                        start_x, moving, ..
+                    } = drag
+                    {
+                        *moving |= (point.x - *start_x).abs() >= m::CELL_PAD / 2.0;
+                    }
+                    self.pointer = Some(point);
+                    return Response::changed();
+                }
                 if let Some((axis, grab)) = self.drag
                     && let Some(bar) = self.scrollbar(axis)
                 {
@@ -430,6 +633,9 @@ impl Table {
                 }
             }
             MouseEvent::Leave => {
+                if self.header_drag.is_some() {
+                    return Response::default();
+                }
                 if self.pointer.take().is_some() {
                     Response::changed()
                 } else {
@@ -451,8 +657,25 @@ impl Table {
                     };
                 }
                 if self.header_contains(point) {
+                    self.pointer = Some(point);
+                    self.header_drag = if let Some(cell) = self.resize_edge(point) {
+                        Some(HeaderDrag::Resize {
+                            cell,
+                            start_x: point.x,
+                        })
+                    } else {
+                        self.cell_at(point).map(|cell| HeaderDrag::Reorder {
+                            column: cell.column,
+                            start_x: point.x,
+                            moving: false,
+                        })
+                    };
                     return Response {
-                        command: self.cell_at(point).map(|cell| Command::SortBy(cell.column)),
+                        capture: if self.header_drag.is_some() {
+                            Capture::Start
+                        } else {
+                            Capture::Keep
+                        },
                         ..Response::default()
                     };
                 }
@@ -469,6 +692,7 @@ impl Table {
             }
             MouseEvent::DoubleClick(point) => {
                 if let Some(index) = self.row_at(point)
+                    && matches!(self.rows()[index].kind, RowKind::Group { .. })
                     && !self.chevron_at(point, &self.rows()[index])
                     && self.hovered_bar(point).is_none()
                 {
@@ -478,6 +702,9 @@ impl Table {
             }
             MouseEvent::Up(point) => {
                 self.pointer = Some(point);
+                if let Some(response) = self.end_header_drag(point, state) {
+                    return response;
+                }
                 if self.drag.take().is_some() {
                     Response {
                         capture: Capture::Release,
@@ -488,7 +715,8 @@ impl Table {
                 }
             }
             MouseEvent::CaptureLost => {
-                if self.drag.take().is_some() {
+                let header_drag = self.header_drag.take();
+                if self.drag.take().is_some() || header_drag.is_some() {
                     Response::changed()
                 } else {
                     Response::default()
@@ -499,6 +727,9 @@ impl Table {
                 horizontal,
                 lines,
             } => {
+                if matches!(self.header_drag, Some(HeaderDrag::Resize { .. })) && horizontal {
+                    return Response::default();
+                }
                 let axis = if horizontal {
                     Axis::Horizontal
                 } else {
@@ -638,6 +869,44 @@ impl Table {
         true
     }
 
+    pub(crate) fn context_anchor(&self) -> Option<Point> {
+        let visible = self.visible_rows();
+        let index = self
+            .selection
+            .focus
+            .and_then(|key| row_index(self.rows(), key))
+            .filter(|index| {
+                visible.contains(index)
+                    && self.rows()[*index]
+                        .key
+                        .is_some_and(|key| self.selection.keys.contains(&key))
+            })
+            .or_else(|| {
+                visible.clone().find(|&index| {
+                    self.rows()[index]
+                        .key
+                        .is_some_and(|key| self.selection.keys.contains(&key))
+                })
+            });
+        (!self.selection.keys.is_empty()).then(|| Point {
+            x: self.body.left + m::CELL_PAD,
+            y: index.map_or(self.body.top, |index| {
+                (self.body.top + (index as f32 + 1.0) * m::ROW - self.scroll_y)
+                    .clamp(self.body.top, self.body.bottom)
+            }),
+        })
+    }
+
+    pub(crate) fn select_process(&mut self, key: ProcessKey) -> Option<Response> {
+        let index = row_index(self.rows(), key)?;
+        let response = self.move_focus(index, Modifiers::default());
+        if response.visible_changed {
+            let center = (index as f32 + 0.5) * m::ROW;
+            self.set_scroll(Axis::Vertical, center - self.body.height() / 2.0);
+        }
+        Some(response)
+    }
+
     pub fn paint(
         &self,
         gfx: &mut Graphics,
@@ -646,12 +915,7 @@ impl Table {
         state: &ViewState,
     ) -> Result<()> {
         let theme = context.theme;
-        let header = Rect::new(
-            self.bounds.left,
-            self.bounds.top,
-            self.bounds.right,
-            self.body.top,
-        );
+        let header = self.header();
         gfx.fill(header, theme.surface)?;
         gfx.clip(header, |gfx| {
             for cell in self.visible_cells() {
@@ -687,6 +951,17 @@ impl Table {
                         TextStyle::Header
                     },
                     theme.secondary,
+                )?;
+            }
+            if let Some(marker) = self.header_marker() {
+                let width = context
+                    .dpi
+                    .dips(m::SELECTION_BAR_PIXELS)
+                    .min(header.width());
+                let left = (marker - width / 2.0).clamp(header.left, header.right - width);
+                gfx.fill(
+                    Rect::new(left, header.top, left + width, header.bottom),
+                    theme.accent,
                 )?;
             }
             Ok(())
@@ -846,6 +1121,14 @@ fn padded(rect: Rect) -> Rect {
     )
 }
 
+fn chevron_offset(depth: u16) -> f32 {
+    m::ICON_PAD + f32::from(depth) * m::INDENT
+}
+
+fn icon_offset(depth: u16) -> f32 {
+    chevron_offset(depth) + m::CHEVRON + m::ICON_GAP
+}
+
 fn paint_name(
     gfx: &mut Graphics,
     context: &PaintContext<'_>,
@@ -854,80 +1137,90 @@ fn paint_name(
     process: &ProcessStats,
 ) -> Result<()> {
     let theme = context.theme;
-    let mut left = rect.left + m::ICON_PAD + f32::from(row.depth) * m::INDENT;
-    if matches!(row.kind, RowKind::Group { .. }) || row.parent.is_some() {
-        if row.expandable {
-            let center = Point {
-                x: left + m::CHEVRON / 2.0,
-                y: rect.top + m::ROW / 2.0,
-            };
-            let offset = m::CHEVRON / 3.0;
-            let (a, b, c) = if row.open {
-                (
-                    Point {
-                        x: center.x - offset,
-                        y: center.y - offset / 2.0,
-                    },
-                    Point {
-                        x: center.x,
-                        y: center.y + offset / 2.0,
-                    },
-                    Point {
-                        x: center.x + offset,
-                        y: center.y - offset / 2.0,
-                    },
-                )
-            } else {
-                (
-                    Point {
-                        x: center.x - offset / 2.0,
-                        y: center.y - offset,
-                    },
-                    Point {
-                        x: center.x + offset / 2.0,
-                        y: center.y,
-                    },
-                    Point {
-                        x: center.x - offset / 2.0,
-                        y: center.y + offset,
-                    },
-                )
-            };
-            gfx.line(a, b, context.dpi.hairline(), theme.secondary)?;
-            gfx.line(b, c, context.dpi.hairline(), theme.secondary)?;
-        }
-        left += m::CHEVRON + m::ICON_GAP;
+    let chevron_left = rect.left + chevron_offset(row.depth);
+    if row.expandable && chevron_left + m::CHEVRON <= rect.right {
+        let center = Point {
+            x: chevron_left + m::CHEVRON / 2.0,
+            y: rect.top + m::ROW / 2.0,
+        };
+        let offset = m::CHEVRON / 3.0;
+        let (a, b, c) = if row.open {
+            (
+                Point {
+                    x: center.x - offset,
+                    y: center.y - offset / 2.0,
+                },
+                Point {
+                    x: center.x,
+                    y: center.y + offset / 2.0,
+                },
+                Point {
+                    x: center.x + offset,
+                    y: center.y - offset / 2.0,
+                },
+            )
+        } else {
+            (
+                Point {
+                    x: center.x - offset / 2.0,
+                    y: center.y - offset,
+                },
+                Point {
+                    x: center.x + offset / 2.0,
+                    y: center.y,
+                },
+                Point {
+                    x: center.x - offset / 2.0,
+                    y: center.y + offset,
+                },
+            )
+        };
+        gfx.line(a, b, context.dpi.hairline(), theme.secondary)?;
+        gfx.line(b, c, context.dpi.hairline(), theme.secondary)?;
     }
+    let left = rect.left + icon_offset(row.depth);
     let icon_top = rect.top + (m::ROW - m::ICON) / 2.0;
-    if let Some(icon) = process
-        .details
-        .as_ref()
-        .and_then(|d| d.file_info.as_ref())
-        .and_then(|f| f.icon.as_ref())
+    if left + m::ICON <= rect.right
+        && let Some(icon) = process
+            .details
+            .as_ref()
+            .and_then(|d| d.file_info.as_ref())
+            .and_then(|f| f.icon.as_ref())
+            .or_else(|| row.file_fallback.as_ref().and_then(|f| f.icon.as_ref()))
     {
         gfx.icon(
             icon,
             Rect::new(left, icon_top, left + m::ICON, icon_top + m::ICON),
         )?;
     }
-    left += m::ICON + m::ICON_GAP;
-    let mut name = Cow::Borrowed(row.name(process));
-    if let RowKind::Group { members } = row.kind {
-        name = Cow::Owned(format!(
-            "{} ({})",
-            name,
-            context.numbers.integer(members as u64)
-        ));
-    }
+    let left = left + m::ICON + m::ICON_GAP;
+    let name = row_name_text(row, process, context.numbers);
     gfx.text(
         &name,
         Rect::new(left, rect.top, rect.right - m::CELL_PAD, rect.bottom),
         TextStyle::Body,
-        theme.text,
+        if row.values.hung {
+            theme.warning
+        } else {
+            theme.text
+        },
     )
 }
 
-fn cell_text<'a>(
+pub(crate) fn row_name_text<'a>(
+    row: &Row,
+    process: &'a ProcessStats,
+    numbers: &NumberFormat,
+) -> Cow<'a, str> {
+    let name = Cow::Borrowed(row.name(process));
+    if let RowKind::Group { members } = row.kind {
+        Cow::Owned(format!("{} ({})", name, numbers.integer(members as u64)))
+    } else {
+        name
+    }
+}
+
+pub(crate) fn cell_text<'a>(
     column: Column,
     row: &Row,
     process: &'a ProcessStats,
@@ -940,6 +1233,8 @@ fn cell_text<'a>(
         Column::Status => {
             return if values.hung {
                 (lang.get(Key::NotResponding).into(), true)
+            } else if process.suspended {
+                (lang.get(Key::Suspended).into(), true)
             } else {
                 ("".into(), false)
             };
@@ -947,10 +1242,17 @@ fn cell_text<'a>(
         Column::Cpu => format.percent(values.cpu),
         Column::Memory => format.memory(values.memory),
         Column::Io => format.rate(values.io()),
-        Column::Gpu => values
-            .gpu
-            .map_or_else(String::new, |gpu| format.percent(gpu)),
+        Column::Gpu => {
+            return (
+                values
+                    .gpu
+                    .map(|gpu| format.percent(gpu).into())
+                    .unwrap_or_default(),
+                false,
+            );
+        }
         Column::Pid => process.key.pid.to_string(),
+        Column::ParentPid if process.parent_pid == 0 => return ("".into(), false),
         Column::ParentPid => process.parent_pid.to_string(),
         Column::Session => process.session_id.to_string(),
         Column::Threads => format.integer(values.threads),
@@ -961,24 +1263,25 @@ fn cell_text<'a>(
         Column::IoWrite => format.rate(values.io_write),
         Column::CpuTime => format.seconds(values.cpu_time.as_secs_f64()),
         Column::Signature => {
-            let (text, warning) = match view_model::signature(process) {
-                None => ("", false),
-                Some(Signature::Pending) => (lang.get(Key::Pending), false),
-                Some(Signature::Signed { signer }) => (
-                    if signer.is_empty() {
-                        lang.get(Key::Signed)
-                    } else {
-                        signer
-                    },
-                    false,
-                ),
-                Some(Signature::Unsigned) => (lang.get(Key::Unsigned), true),
-                Some(Signature::Invalid) => (lang.get(Key::InvalidSignature), true),
-                Some(Signature::Unknown) => (lang.get(Key::Unknown), false),
-            };
+            let (text, warning) = view_model::signature_text(process, lang);
             return (text.into(), warning);
         }
-        _ => return (column.text_value(process).into(), false),
+        _ => {
+            let own = column.text_value(process);
+            if own.is_empty()
+                && let Some(file) = &row.file_fallback
+            {
+                let borrowed = match column {
+                    Column::Description => file.description.as_deref(),
+                    Column::Publisher => file.company.as_deref(),
+                    _ => None,
+                };
+                if let Some(text) = borrowed {
+                    return (text.to_owned().into(), false);
+                }
+            }
+            return (own.into(), false);
+        }
     };
     (text.into(), false)
 }
@@ -1006,7 +1309,7 @@ pub fn used_memory(system: &SystemStats) -> u64 {
         .saturating_sub(system.memory.physical_available)
 }
 
-fn header_text(
+pub(crate) fn header_text(
     column: Column,
     system: Option<&SystemStats>,
     io_rate: f64,
@@ -1040,6 +1343,147 @@ mod tests {
         Mode,
         tests::{process, snapshot},
     };
+
+    fn header_point(x: f32) -> Point {
+        Point {
+            x,
+            y: m::HEADER / 2.0,
+        }
+    }
+
+    #[test]
+    fn header_click_sorts_and_edge_drag_clamps_width() {
+        let mut state = ViewState::default();
+        let mut table = Table::default();
+        table.layout(Rect::new(0.0, 0.0, 1100.0, 700.0), &state, false);
+        assert!(table.cells.iter().all(|cell| cell.column != Column::Gpu));
+        let cpu = *table
+            .cells
+            .iter()
+            .find(|cell| cell.column == Column::Cpu)
+            .unwrap();
+        let middle = header_point((cpu.left + cpu.right) / 2.0);
+        let down = table.mouse(MouseEvent::Down(middle, Modifiers::default()), &mut state);
+        assert_eq!(down.capture, Capture::Start);
+        assert_eq!(down.command, None);
+        let up = table.mouse(MouseEvent::Up(middle), &mut state);
+        assert_eq!(up.capture, Capture::Release);
+        assert_eq!(up.command, Some(Command::SortBy(Column::Cpu)));
+
+        let edge = header_point(cpu.right);
+        let narrow = header_point(cpu.left);
+        assert!(table.resize_cursor(edge));
+        table.mouse(MouseEvent::Down(edge, Modifiers::default()), &mut state);
+        table.mouse(MouseEvent::Move(narrow), &mut state);
+        assert_eq!(
+            table.header_marker(),
+            Some(cpu.left + f32::from(m::MIN_COLUMN))
+        );
+        let up = table.mouse(MouseEvent::Up(narrow), &mut state);
+        assert_eq!(
+            up.command,
+            Some(Command::SetColumnWidth(Column::Cpu, m::MIN_COLUMN))
+        );
+    }
+
+    #[test]
+    fn reorder_marks_the_insertion_slot_with_hidden_columns() {
+        let mut state = ViewState::default();
+        let mut table = Table::default();
+        table.layout(Rect::new(0.0, 0.0, 1100.0, 700.0), &state, false);
+        let status = table.cells[1];
+        let start = header_point((status.left + status.right) / 2.0);
+        let end = header_point(1090.0);
+        table.mouse(MouseEvent::Down(start, Modifiers::default()), &mut state);
+        table.mouse(MouseEvent::Move(end), &mut state);
+        assert_eq!(table.header_marker(), Some(1100.0));
+        let cancel = table.mouse(MouseEvent::CaptureLost, &mut state);
+        assert!(cancel.changed);
+        assert_eq!(table.header_marker(), None);
+        assert_eq!(table.mouse(MouseEvent::Up(end), &mut state).command, None);
+
+        table.mouse(MouseEvent::Down(start, Modifiers::default()), &mut state);
+        table.mouse(MouseEvent::Move(end), &mut state);
+        let up = table.mouse(MouseEvent::Up(end), &mut state);
+        assert_eq!(
+            up.command,
+            Some(Command::MoveColumn(Column::Status, state.columns.len() - 1))
+        );
+    }
+
+    #[test]
+    fn chevron_gutter_aligns_names_and_matches_the_click_target() {
+        let mut table = Table::default();
+        let state = ViewState::default();
+        table.layout(Rect::new(0.0, 0.0, 1100.0, 700.0), &state, false);
+        let snap = snapshot(vec![process(1, "same depth")]);
+        let rows = view_model::build_rows(
+            &snap,
+            &ViewState {
+                mode: Mode::List,
+                ..state
+            },
+        );
+        let leaf = &rows.items[0];
+        assert_eq!(icon_offset(0), m::ICON_PAD + m::CHEVRON + m::ICON_GAP);
+        assert_eq!(icon_offset(2) - icon_offset(1), m::INDENT);
+        let mut parent = leaf.clone();
+        parent.expandable = true;
+        let at_chevron = Point {
+            x: chevron_offset(0) + m::CHEVRON / 2.0,
+            y: table.body.top,
+        };
+        assert!(table.chevron_at(at_chevron, &parent));
+        assert!(!table.chevron_at(at_chevron, leaf));
+        assert!(!table.chevron_at(
+            Point {
+                x: icon_offset(0),
+                ..at_chevron
+            },
+            &parent
+        ));
+    }
+
+    #[test]
+    fn double_click_toggles_groups_and_leaves_process_rows_alone() {
+        let mut table = Table::default();
+        let mut state = ViewState::default();
+        table.layout(Rect::new(0.0, 0.0, 1100.0, 700.0), &state, false);
+        let snap = snapshot(vec![process(1, "parent"), process(2, "child")]);
+        let rows = view_model::build_rows(
+            &snap,
+            &ViewState {
+                mode: Mode::List,
+                ..ViewState::default()
+            },
+        );
+        let mut row = rows.items[0].clone();
+        row.expandable = true;
+        let point = Point {
+            x: 220.0,
+            y: table.body.top + 1.0,
+        };
+        table.set_rows(Rows {
+            items: vec![row.clone()],
+            matched_processes: 1,
+        });
+        assert!(
+            !table
+                .mouse(MouseEvent::DoubleClick(point), &mut state)
+                .rebuild
+        );
+        row.kind = RowKind::Group { members: 2 };
+        table.set_rows(Rows {
+            items: vec![row.clone()],
+            matched_processes: 2,
+        });
+        assert!(
+            table
+                .mouse(MouseEvent::DoubleClick(point), &mut state)
+                .rebuild
+        );
+        assert!(state.expanded.contains(&row.key.unwrap()));
+    }
 
     #[test]
     fn selection_survives_sort_and_filter_but_drops_reused_pids() {

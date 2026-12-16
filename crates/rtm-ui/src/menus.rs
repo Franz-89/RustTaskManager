@@ -1,10 +1,19 @@
 use crate::{
+    actions_ui::{self, Selection},
     chrome::refresh_label,
-    commands::{Command, Refresh},
+    commands::{Command, Priority, Refresh},
+    integration::ifeo::IfeoStatus,
     strings::{Key, wide},
     table::PaintContext,
     view_model::{Column, ColumnSetting},
 };
+
+pub(crate) struct OverflowState {
+    pub always_on_top: bool,
+    pub compact_mode: bool,
+    pub minimize_to_tray: bool,
+    pub ifeo: IfeoStatus,
+}
 use std::ptr::null;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
@@ -33,18 +42,39 @@ impl Menu {
         })
     }
 
-    pub fn overflow(refresh: Refresh, context: &PaintContext<'_>) -> Option<Self> {
+    pub fn overflow(
+        refresh: Refresh,
+        state: &OverflowState,
+        context: &PaintContext<'_>,
+    ) -> Option<Self> {
         let mut menu = Self::new()?;
         let lang = context.language;
-        for (key, command) in [
-            (Key::NewTask, Command::NewTask),
-            (Key::RestartExplorer, Command::RestartExplorer),
-            (Key::RestartAsAdmin, Command::RestartAsAdministrator),
-            (Key::AlwaysOnTop, Command::ToggleAlwaysOnTop),
-            (Key::CompactMode, Command::ToggleCompactMode),
-        ] {
-            menu.push(lang.get(key), command, MF_GRAYED);
-        }
+        menu.push(lang.get(Key::NewTask), Command::NewTask, 0);
+        menu.push(lang.get(Key::RestartExplorer), Command::RestartExplorer, 0);
+        menu.push(
+            lang.get(Key::RestartAsAdmin),
+            Command::RestartAsAdministrator,
+            0,
+        );
+        menu.push(
+            lang.get(Key::AlwaysOnTop),
+            Command::ToggleAlwaysOnTop,
+            if state.always_on_top { MF_CHECKED } else { 0 },
+        );
+        menu.push(
+            lang.get(Key::CompactMode),
+            Command::ToggleCompactMode,
+            if state.compact_mode { MF_CHECKED } else { 0 },
+        );
+        menu.push(
+            lang.get(Key::MinimizeToTray),
+            Command::ToggleMinimizeToTray,
+            if state.minimize_to_tray {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
         let mut speeds = Self::new()?;
         for interval in Refresh::ALL {
             let command = if interval == Refresh::Paused {
@@ -59,12 +89,22 @@ impl Menu {
             );
         }
         menu.submenu(lang.get(Key::Refresh), speeds);
+        let (ifeo_key, ifeo_flags) = match state.ifeo {
+            IfeoStatus::EnabledByUs => (Key::ReplaceTaskManager, MF_CHECKED),
+            IfeoStatus::Disabled => (Key::ReplaceTaskManager, 0),
+            IfeoStatus::EnabledByOther(_) => (Key::ReplaceTaskManagerOther, 0),
+        };
         menu.push(
-            lang.get(Key::ReplaceTaskManager),
+            lang.get(ifeo_key),
             Command::ToggleReplaceTaskManager,
-            MF_GRAYED,
+            ifeo_flags,
         );
-        menu.push(lang.get(Key::About), Command::About, MF_GRAYED);
+        menu.push(
+            lang.get(Key::CommandPalette),
+            Command::OpenCommandPalette,
+            0,
+        );
+        menu.push(lang.get(Key::About), Command::About, 0);
         Some(menu)
     }
 
@@ -93,8 +133,118 @@ impl Menu {
         Some(menu)
     }
 
+    pub fn process_actions(selection: &Selection, context: &PaintContext<'_>) -> Option<Self> {
+        let mut menu = Self::new()?;
+        let lang = context.language;
+        let single = selection.single();
+        let detail = single.and_then(|process| process.details.as_deref());
+        let image = detail.is_some_and(|detail| detail.image_path.is_some());
+        let enabled = |value| if value { 0 } else { MF_GRAYED };
+        menu.push(lang.get(Key::EndTask), Command::EndTask, 0);
+        menu.push(lang.get(Key::EndTree), Command::EndTree, 0);
+        let label = lang
+            .get(Key::EndAllInstances)
+            .replace("{name}", single.map_or("…", |process| &process.name));
+        menu.push(&label, Command::EndAllInstances, enabled(single.is_some()));
+        menu.separator();
+        let suspended = selection.all_suspended();
+        menu.push(
+            lang.get(if suspended { Key::Resume } else { Key::Suspend }),
+            if suspended {
+                Command::Resume
+            } else {
+                Command::Suspend
+            },
+            0,
+        );
+        menu.push(
+            lang.get(Key::RestartProcess),
+            Command::RestartProcess,
+            enabled(detail.is_some_and(actions_ui::can_restart)),
+        );
+        menu.separator();
+        let mut priorities = Self::new()?;
+        let current = single.and_then(|process| rtm_core::actions::priority(process.key).ok());
+        for (priority, label) in Priority::ALL.into_iter().zip([
+            Key::PriorityIdle,
+            Key::PriorityBelowNormal,
+            Key::PriorityNormal,
+            Key::PriorityAboveNormal,
+            Key::PriorityHigh,
+            Key::PriorityRealtime,
+        ]) {
+            priorities.push_radio(
+                lang.get(label),
+                Command::SetPriority(priority),
+                current == Some(priority),
+            );
+        }
+        menu.submenu_with_flags(
+            lang.get(Key::Priority),
+            priorities,
+            enabled(single.is_some()),
+        );
+        menu.push(
+            lang.get(Key::Affinity),
+            Command::SetAffinity,
+            enabled(single.is_some()),
+        );
+        let efficiency = single.is_some_and(|process| {
+            rtm_core::actions::efficiency_mode(process.key).unwrap_or_default()
+        });
+        menu.push(
+            lang.get(Key::EfficiencyMode),
+            Command::ToggleEfficiencyMode,
+            enabled(single.is_some()) | if efficiency { MF_CHECKED } else { 0 },
+        );
+        menu.separator();
+        menu.push(
+            lang.get(Key::OpenFileLocation),
+            Command::OpenFileLocation,
+            enabled(image),
+        );
+        menu.push(
+            lang.get(Key::FileProperties),
+            Command::FileProperties,
+            enabled(image),
+        );
+        menu.push(
+            lang.get(Key::CopyCommandLine),
+            Command::CopyCommandLine,
+            enabled(detail.is_some_and(|detail| detail.command_line.is_some())),
+        );
+        menu.push(
+            lang.get(Key::CreateMemoryDump),
+            Command::CreateMemoryDump,
+            enabled(single.is_some()),
+        );
+        menu.separator();
+        menu.push(lang.get(Key::PickWindow), Command::PickWindow, 0);
+        Some(menu)
+    }
+
+    fn separator(&mut self) {
+        // SAFETY: The handle is live and a separator takes no label or item data.
+        unsafe { AppendMenuW(self.handle, MF_SEPARATOR, 0, null()) };
+    }
+
+    fn push_radio(&mut self, label: &str, command: Command, checked: bool) {
+        let id = self.commands.len() as u32 + 1;
+        self.push(label, command, if checked { MF_CHECKED } else { 0 });
+        if self.commands.len() == id as usize {
+            let item = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE,
+                fType: MFT_RADIOCHECK,
+                ..Default::default()
+            };
+            // SAFETY: The item was just appended and the structure is initialized.
+            unsafe { SetMenuItemInfoW(self.handle, id, 0, &item) };
+        }
+    }
+
     fn push(&mut self, label: &str, command: Command, flags: MENU_ITEM_FLAGS) {
-        let text = wide(label);
+        let text = wide(&label.replace('&', "&&"));
         // SAFETY: The menu is live and AppendMenuW copies the terminated label.
         if unsafe {
             AppendMenuW(
@@ -109,7 +259,11 @@ impl Menu {
         }
     }
 
-    fn submenu(&mut self, label: &str, mut submenu: Self) {
+    fn submenu(&mut self, label: &str, submenu: Self) {
+        self.submenu_with_flags(label, submenu, 0);
+    }
+
+    fn submenu_with_flags(&mut self, label: &str, mut submenu: Self, flags: MENU_ITEM_FLAGS) {
         // IDs in the child must be unique across the full native menu.
         for (index, _) in submenu.commands.iter().enumerate() {
             let item = MENUITEMINFOW {
@@ -129,7 +283,7 @@ impl Menu {
         if unsafe {
             AppendMenuW(
                 self.handle,
-                MF_POPUP | MF_STRING,
+                MF_POPUP | MF_STRING | flags,
                 submenu.handle as usize,
                 text.as_ptr(),
             )
@@ -143,12 +297,11 @@ impl Menu {
     pub fn open(&self, window: HWND, point: POINT) -> Option<Command> {
         // SAFETY: The caller owns the live menu and HWND for this modal call.
         let selected = unsafe {
-            TrackPopupMenu(
+            TrackPopupMenuEx(
                 self.handle,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                 point.x,
                 point.y,
-                0,
                 window,
                 null(),
             )

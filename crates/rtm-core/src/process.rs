@@ -20,7 +20,7 @@ use crate::{
     model::{IoCounters, IoRates, ProcessKey, ProcessStats},
     nt::{
         AlignedBuffer, SYSTEM_PROCESS_INFORMATION, SystemProcessInformation,
-        query_system_information,
+        SystemThreadInformation, query_system_information,
     },
 };
 
@@ -90,7 +90,7 @@ impl ProcessCollector {
             thread_count: 0,
             handle_count: 0,
         };
-        parse_processes(self.buffer.as_bytes(), |header, image_name| {
+        parse_processes(self.buffer.as_bytes(), |header, image_name, suspended| {
             let pid = header.unique_process_id as u32;
             let key = ProcessKey {
                 pid,
@@ -145,6 +145,7 @@ impl ProcessCollector {
                 peak_working_set: header.peak_working_set_size as u64,
                 handle_count: header.handle_count,
                 thread_count: header.number_of_threads,
+                suspended,
                 io_total: counters.io,
                 io_rates,
                 gpu: None,
@@ -170,7 +171,7 @@ impl Default for ProcessCollector {
 
 fn parse_processes(
     bytes: &[u8],
-    mut visit: impl FnMut(SystemProcessInformation, &[u8]),
+    mut visit: impl FnMut(SystemProcessInformation, &[u8], bool),
 ) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
@@ -203,6 +204,27 @@ fn parse_processes(
         {
             return Err(invalid());
         }
+        let thread_size = size_of::<SystemThreadInformation>();
+        let thread_end = (header.number_of_threads as usize)
+            .checked_mul(thread_size)
+            .and_then(|len| header_size.checked_add(len))
+            .filter(|&end| end <= entry_len)
+            .ok_or_else(invalid)?;
+        let threads = &record[header_size..thread_end];
+        let suspended = !threads.is_empty()
+            && threads.chunks_exact(thread_size).all(|bytes| {
+                // SAFETY: Each chunk contains a full thread record and all fields accept
+                // arbitrary bit patterns. The record may be unaligned.
+                let thread = unsafe {
+                    bytes
+                        .as_ptr()
+                        .cast::<SystemThreadInformation>()
+                        .read_unaligned()
+                };
+                const WAITING: u32 = 5;
+                const SUSPENDED: u32 = 5;
+                thread.thread_state == WAITING && thread.wait_reason == SUSPENDED
+            });
         let length = usize::from(header.image_name.length);
         let name = if length == 0 {
             &[]
@@ -212,7 +234,7 @@ fn parse_processes(
                 .buffer
                 .checked_sub(base)
                 .and_then(|index| index.checked_sub(offset))
-                .filter(|&index| index >= header_size)
+                .filter(|&index| index >= thread_end)
                 .ok_or_else(invalid)?;
             let end = start.checked_add(length).ok_or_else(invalid)?;
             if !length.is_multiple_of(2)
@@ -223,7 +245,7 @@ fn parse_processes(
             }
             record.get(start..end).ok_or_else(invalid)?
         };
-        visit(header, name);
+        visit(header, name, suspended);
         if next == 0 {
             return Ok(());
         }
@@ -373,25 +395,47 @@ mod tests {
         bytes[2 * header..].copy_from_slice(&[b'a', 0, b'b', 0]);
 
         let mut entries = Vec::new();
-        parse_processes(&bytes, |entry, name| {
+        parse_processes(&bytes, |entry, name, _| {
             entries.push(process_name(entry.unique_process_id as u32, name));
         })
         .unwrap();
         assert_eq!(entries, [Arc::from("System Idle Process"), Arc::from("ab")]);
 
         bytes[pointer..pointer + size_of::<usize>()].copy_from_slice(&usize::MAX.to_le_bytes());
-        assert!(parse_processes(&bytes, |_, _| {}).is_err());
+        assert!(parse_processes(&bytes, |_, _, _| {}).is_err());
     }
 
     #[test]
     fn rejects_short_headers_and_invalid_next_offsets() {
         let header = size_of::<SystemProcessInformation>();
         let mut bytes = vec![0; header];
-        assert!(parse_processes(&bytes[..header - 1], |_, _| {}).is_err());
+        assert!(parse_processes(&bytes[..header - 1], |_, _, _| {}).is_err());
         for offset in [1, header as u32, u32::MAX] {
             bytes[..4].copy_from_slice(&offset.to_le_bytes());
-            assert!(parse_processes(&bytes, |_, _| {}).is_err());
+            assert!(parse_processes(&bytes, |_, _, _| {}).is_err());
         }
+    }
+
+    #[test]
+    fn suspended_requires_every_thread_to_wait_for_resume() {
+        let header = size_of::<SystemProcessInformation>();
+        let thread = size_of::<SystemThreadInformation>();
+        let mut bytes = vec![0; header + 2 * thread];
+        let count = offset_of!(SystemProcessInformation, number_of_threads);
+        parse_processes(&bytes, |_, _, suspended| assert!(!suspended)).unwrap();
+        bytes[count..count + 4].copy_from_slice(&2_u32.to_le_bytes());
+        for start in [header, header + thread] {
+            for field in [
+                offset_of!(SystemThreadInformation, thread_state),
+                offset_of!(SystemThreadInformation, wait_reason),
+            ] {
+                bytes[start + field..start + field + 4].copy_from_slice(&5_u32.to_le_bytes());
+            }
+        }
+        parse_processes(&bytes, |_, _, suspended| assert!(suspended)).unwrap();
+        bytes[header + thread + offset_of!(SystemThreadInformation, wait_reason)] = 6;
+        parse_processes(&bytes, |_, _, suspended| assert!(!suspended)).unwrap();
+        assert!(parse_processes(&bytes[..bytes.len() - 1], |_, _, _| {}).is_err());
     }
 
     #[test]

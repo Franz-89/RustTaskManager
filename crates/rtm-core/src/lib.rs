@@ -10,10 +10,12 @@
 //! - [`apps`]: windows of each process, "not responding" state, grouping into apps.
 //! - [`sampler`]: the sampling thread that publishes snapshots.
 
+pub mod actions;
 pub mod apps;
 pub mod details;
 pub mod model;
 pub mod nt;
+pub mod ports;
 pub mod process;
 pub mod sampler;
 pub mod system;

@@ -1,9 +1,15 @@
 use std::{
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use windows_sys::Win32::System::{
+    Performance::{
+        PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
+        PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+        PdhGetFormattedCounterValue, PdhOpenQueryW,
+    },
     Power::{CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation},
     Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount},
 };
@@ -18,10 +24,24 @@ use crate::{
 
 type CpuTimes = SystemProcessorPerformanceInformation;
 
+const FREQUENCY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether the current speed is measured. Opening the PDH counter loads the
+/// English counter names (about 5.5 MB private, 0.3 s), so it is done only
+/// while something displays the speed. Otherwise the speed reads as the maximum.
+static MEASURE_FREQUENCY: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables the measurement of the current CPU speed.
+pub fn set_frequency_measurement(enabled: bool) {
+    MEASURE_FREQUENCY.store(enabled, Ordering::Relaxed);
+}
+
 pub(super) struct CpuCollector {
     buffer: AlignedBuffer,
     previous: Vec<CpuTimes>,
     frequency_buffer: Vec<PROCESSOR_POWER_INFORMATION>,
+    performance: Option<PerformanceCounter>,
+    performance_failed: bool,
     frequency_read_at: Option<Instant>,
     current_mhz: Option<u32>,
     max_mhz: Option<u32>,
@@ -35,6 +55,8 @@ impl CpuCollector {
             buffer: AlignedBuffer::with_capacity(count * size_of::<CpuTimes>()),
             previous: Vec::with_capacity(count),
             frequency_buffer: vec![PROCESSOR_POWER_INFORMATION::default(); count],
+            performance: None,
+            performance_failed: false,
             frequency_read_at: None,
             current_mhz: None,
             max_mhz: None,
@@ -90,26 +112,44 @@ impl CpuCollector {
         stats
     }
 
+    /// Percentage of the nominal speed, if it is being measured and available.
+    fn measure_performance(&mut self) -> Option<f64> {
+        if !MEASURE_FREQUENCY.load(Ordering::Relaxed) {
+            self.performance = None;
+            self.performance_failed = false;
+            return None;
+        }
+        if self.performance.is_none() && !self.performance_failed {
+            self.performance = PerformanceCounter::open();
+            self.performance_failed = self.performance.is_none();
+        }
+        self.performance
+            .as_mut()
+            .and_then(PerformanceCounter::sample)
+    }
+
     fn refresh_frequency(&mut self) {
         let now = Instant::now();
         if self
             .frequency_read_at
-            .is_some_and(|last| now - last < Duration::from_secs(2))
+            .is_some_and(|last| now - last < FREQUENCY_INTERVAL)
         {
             return;
         }
         self.frequency_read_at = Some(now);
-        self.current_mhz = None;
         self.max_mhz = None;
+        let performance = self.measure_performance();
         // SAFETY: ALL_PROCESSOR_GROUPS is a valid selector and there are no pointers.
         let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
         self.frequency_buffer.clear();
         self.frequency_buffer
             .resize(count, PROCESSOR_POWER_INFORMATION::default());
         let Ok(bytes) = u32::try_from(size_of_val(self.frequency_buffer.as_slice())) else {
+            self.current_mhz = None;
             return;
         };
         if bytes == 0 {
+            self.current_mhz = None;
             return;
         }
         // SAFETY: This level has no input and the buffer is writable for bytes bytes.
@@ -123,23 +163,84 @@ impl CpuCollector {
             )
         };
         if status >= 0 {
-            let mut total_current = 0_u64;
-            let mut valid = 0_u64;
-            for entry in self
+            self.max_mhz = self
                 .frequency_buffer
                 .iter()
-                .filter(|entry| entry.MaxMhz != 0)
-            {
-                total_current += u64::from(entry.CurrentMhz);
-                valid += 1;
-                self.max_mhz = Some(self.max_mhz.unwrap_or(0).max(entry.MaxMhz));
-            }
-            self.current_mhz = total_current
-                .checked_div(valid)
-                .map(|average| average as u32);
+                .map(|entry| entry.MaxMhz)
+                .filter(|&mhz| mhz != 0)
+                .max();
         }
+        self.current_mhz = self
+            .max_mhz
+            .map(|max| (f64::from(max) * performance.unwrap_or(100.0) / 100.0).round() as u32);
     }
 }
+
+/// `\Processor Information(_Total)\% Processor Performance`, opened once and
+/// collected every [`FREQUENCY_INTERVAL`]. The value is relative to the nominal
+/// frequency and exceeds 100 while the CPU boosts.
+struct PerformanceCounter {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+}
+
+impl PerformanceCounter {
+    fn open() -> Option<Self> {
+        let mut query = std::ptr::null_mut();
+        // SAFETY: A null data source selects the live system and query is writable.
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        let path: Vec<u16> = "\\Processor Information(_Total)\\% Processor Performance\0"
+            .encode_utf16()
+            .collect();
+        let mut counter = std::ptr::null_mut();
+        // SAFETY: query is open, path is NUL-terminated and counter is writable.
+        let added = unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) };
+        // SAFETY: query is open; the first collection only establishes the baseline.
+        if added != 0 || unsafe { PdhCollectQueryData(query) } != 0 {
+            // SAFETY: query is open and not used afterwards.
+            unsafe { PdhCloseQuery(query) };
+            return None;
+        }
+        Some(Self { query, counter })
+    }
+
+    /// Percentage of the nominal frequency since the previous call.
+    fn sample(&mut self) -> Option<f64> {
+        // SAFETY: query is open.
+        if unsafe { PdhCollectQueryData(self.query) } != 0 {
+            return None;
+        }
+        // SAFETY: PDH_FMT_COUNTERVALUE is plain data, so zeroed is valid.
+        let mut value: PDH_FMT_COUNTERVALUE = unsafe { std::mem::zeroed() };
+        // SAFETY: counter belongs to the open query and value is writable.
+        let status = unsafe {
+            PdhGetFormattedCounterValue(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                std::ptr::null_mut(),
+                &mut value,
+            )
+        };
+        if status != 0 || !matches!(value.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) {
+            return None;
+        }
+        // SAFETY: PDH_FMT_DOUBLE was requested and the status is valid.
+        let percent = unsafe { value.Anonymous.doubleValue };
+        (percent.is_finite() && percent > 0.0).then_some(percent)
+    }
+}
+
+impl Drop for PerformanceCounter {
+    fn drop(&mut self) {
+        // SAFETY: query is open and owned by self.
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+// SAFETY: PDH handles are plain tokens; the counter is only used from the sampler thread.
+unsafe impl Send for PerformanceCounter {}
 
 #[derive(Default)]
 struct CpuDelta {

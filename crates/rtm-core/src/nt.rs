@@ -12,6 +12,12 @@ use windows_sys::{
     },
 };
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    pub(crate) fn NtSuspendProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    pub(crate) fn NtResumeProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32;
+}
+
 /// Process and thread snapshot query class.
 pub const SYSTEM_PROCESS_INFORMATION: i32 = PROCESS_CLASS;
 
@@ -23,6 +29,9 @@ pub const SYSTEM_PERFORMANCE_INFORMATION: i32 = 2;
 
 /// Memory page lists by state and priority (phnt SYSTEM_INFORMATION_CLASS).
 pub const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+
+/// Read process power throttling state (phnt PROCESSINFOCLASS).
+pub(crate) const PROCESS_POWER_THROTTLING_STATE_CLASS: i32 = 77;
 
 // Layout source: Windows SDK ntdef.h. Buffer is an address into the caller's
 // allocation, represented as an integer so reading a malformed header is safe.
@@ -72,6 +81,24 @@ pub(crate) struct SystemProcessInformation {
     pub read_transfer_count: i64,
     pub write_transfer_count: i64,
     pub other_transfer_count: i64,
+}
+
+// Layout source: phnt ntexapi.h, SYSTEM_THREAD_INFORMATION.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct SystemThreadInformation {
+    pub kernel_time: i64,
+    pub user_time: i64,
+    pub create_time: i64,
+    pub wait_time: u32,
+    pub start_address: usize,
+    pub unique_process: usize,
+    pub unique_thread: usize,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub context_switches: u32,
+    pub thread_state: u32,
+    pub wait_reason: u32,
 }
 
 // Layout source: phnt ntexapi.h, SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION.
@@ -227,6 +254,11 @@ mod tests {
 
     #[test]
     fn x64_native_layouts() {
+        assert_eq!(size_of::<SystemThreadInformation>(), 0x50);
+        assert_eq!(offset_of!(SystemThreadInformation, start_address), 0x20);
+        assert_eq!(offset_of!(SystemThreadInformation, unique_thread), 0x30);
+        assert_eq!(offset_of!(SystemThreadInformation, thread_state), 0x44);
+        assert_eq!(offset_of!(SystemThreadInformation, wait_reason), 0x48);
         assert_eq!(size_of::<SystemProcessInformation>(), 0x100);
         assert_eq!(offset_of!(SystemProcessInformation, cycle_time), 0x18);
         assert_eq!(offset_of!(SystemProcessInformation, image_name), 0x38);

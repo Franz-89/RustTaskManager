@@ -1,5 +1,6 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
@@ -8,8 +9,12 @@ use std::{
 
 use windows_sys::{
     Wdk::Graphics::Direct3D::*,
-    Win32::Foundation::{
-        HANDLE, LUID, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
+    Win32::{
+        Foundation::{
+            FILETIME, HANDLE, LUID, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+            STATUS_INFO_LENGTH_MISMATCH,
+        },
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION},
     },
 };
 
@@ -375,6 +380,41 @@ pub(super) struct GpuCollector {
     process_previous: HashMap<ProcessNode, i64>,
     process_current: HashMap<ProcessNode, i64>,
     process_sample_pending: bool,
+    /// Handles opened with `PROCESS_QUERY_INFORMATION`: `D3DKMTQueryStatistics`
+    /// rejects the limited-information handles of `ProcessHandles` with
+    /// STATUS_INVALID_PARAMETER.
+    query_handles: HashMap<ProcessKey, OwnedHandle>,
+    /// Processes that could not be opened, so the open is not retried every tick.
+    unopenable: HashSet<ProcessKey>,
+    /// Processes that returned GPU data at the last full scan.
+    gpu_users: HashSet<ProcessKey>,
+    full_scan_at: Option<Instant>,
+}
+
+/// Querying every process costs about 3 ms for ~440 processes, almost all of it
+/// failed queries for processes that never touch the GPU. Rule: every
+/// `FULL_SCAN_INTERVAL` all processes are queried and those that return data
+/// become the GPU set; the ticks in between query only that set. A process that
+/// starts using the GPU shows up within one interval.
+const FULL_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Opens a handle that `D3DKMTQueryStatistics` accepts, checking the process identity.
+fn open_query_handle(key: ProcessKey) -> Option<OwnedHandle> {
+    // SAFETY: OpenProcess accepts any PID; the access is query-only.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, key.pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: A successful OpenProcess transfers ownership of a valid handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut times = [FILETIME::default(); 4];
+    // SAFETY: The handle is live and each output points to a separate FILETIME.
+    let ok = unsafe {
+        let [created, exited, kernel, user] = &mut times;
+        GetProcessTimes(raw, created, exited, kernel, user)
+    };
+    let created = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+    (ok != 0 && created == key.create_time).then_some(handle)
 }
 
 impl GpuCollector {
@@ -406,21 +446,49 @@ impl GpuCollector {
             .unwrap_or_default()
     }
 
+    fn query_handle(&mut self, key: ProcessKey) -> Option<HANDLE> {
+        use std::collections::hash_map::Entry;
+        if self.unopenable.contains(&key) {
+            return None;
+        }
+        match self.query_handles.entry(key) {
+            Entry::Occupied(entry) => Some(entry.get().as_raw_handle()),
+            Entry::Vacant(entry) => match open_query_handle(key) {
+                Some(handle) => Some(entry.insert(handle).as_raw_handle()),
+                None => {
+                    self.unopenable.insert(key);
+                    None
+                }
+            },
+        }
+    }
+
     pub(super) fn sample_processes(
         &mut self,
         processes: &mut [ProcessStats],
-        handles: &mut ProcessHandles,
+        _handles: &mut ProcessHandles,
         elapsed: Duration,
     ) {
         self.refresh_adapters();
+        let alive: HashSet<ProcessKey> = processes.iter().map(|p| p.key).collect();
+        self.query_handles.retain(|key, _| alive.contains(key));
+        self.unopenable.retain(|key| alive.contains(key));
+        let now = Instant::now();
+        let full_scan = self
+            .full_scan_at
+            .is_none_or(|last| now - last >= FULL_SCAN_INTERVAL);
+        if full_scan {
+            self.full_scan_at = Some(now);
+            self.gpu_users.clear();
+        }
         self.process_sample_pending = false;
         self.process_current.clear();
         for process in processes {
             process.gpu = None;
-            if self.adapters.is_empty() {
+            if self.adapters.is_empty() || (!full_scan && !self.gpu_users.contains(&process.key)) {
                 continue;
             }
-            let Some(handle) = handles.get(process.key) else {
+            let Some(handle) = self.query_handle(process.key) else {
                 continue;
             };
             let mut stats = GpuProcessStats::default();
@@ -449,6 +517,9 @@ impl GpuCollector {
                 }
             }
             process.gpu = available.then_some(stats);
+            if available {
+                self.gpu_users.insert(process.key);
+            }
         }
         std::mem::swap(&mut self.process_previous, &mut self.process_current);
     }
@@ -680,6 +751,96 @@ mod tests {
         };
         assert!(collector.sample(Duration::ZERO).is_empty());
         collector.sample_processes(&mut [], &mut ProcessHandles::new(), Duration::ZERO);
+    }
+
+    /// Manual probe: `cargo test -p rtm-core probe_process_gpu -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_process_gpu() {
+        use crate::process::ProcessCollector;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let adapters = enumerate();
+        println!("adapters: {}", adapters.len());
+        let mut collector = ProcessCollector::new();
+        let sample = collector.sample().expect("process sample");
+        let mut handles = ProcessHandles::new();
+        for process in sample
+            .processes
+            .iter()
+            .filter(|p| matches!(&*p.name, "dwm.exe" | "chrome.exe" | "explorer.exe"))
+            .take(6)
+        {
+            for (label, access) in [
+                ("LIMITED", PROCESS_QUERY_LIMITED_INFORMATION),
+                ("QUERY", PROCESS_QUERY_INFORMATION),
+            ] {
+                // SAFETY: Probe-only OpenProcess with a query access mask.
+                let raw = unsafe { OpenProcess(access, 0, process.key.pid) };
+                println!(
+                    "{} pid {} {label}: open={}",
+                    process.name,
+                    process.key.pid,
+                    !raw.is_null()
+                );
+                if raw.is_null() {
+                    continue;
+                }
+                for adapter in &adapters {
+                    for index in 0..adapter.engines.len() as u32 {
+                        let node = D3DKMT_QUERYSTATISTICS_0 {
+                            QueryProcessNode: D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: index },
+                        };
+                        let mut query = D3DKMT_QUERYSTATISTICS {
+                            Type: D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+                            AdapterLuid: adapter.luid,
+                            hProcess: raw,
+                            Anonymous: node,
+                            ..D3DKMT_QUERYSTATISTICS::default()
+                        };
+                        // SAFETY: Probe-only call with an initialized query.
+                        let status = unsafe { D3DKMTQueryStatistics(&raw mut query) };
+                        // SAFETY: Read of the member filled on success.
+                        let running =
+                            unsafe { query.QueryResult.ProcessNodeInformation.RunningTime };
+                        println!("  node {index} status {status:#x} running {running}");
+                    }
+                    let group =
+                        query_process_group(adapter.luid, raw, D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL);
+                    println!("  local group {group:?}");
+                }
+                // SAFETY: Closes the handle opened above.
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(raw) };
+            }
+            println!("  handles.get -> {}", handles.get(process.key).is_some());
+        }
+    }
+
+    /// Manual cost probe: `cargo test --release -p rtm-core probe_gpu_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_gpu_cost() {
+        use crate::process::ProcessCollector;
+        let mut collector = ProcessCollector::new();
+        let mut gpu = GpuCollector::default();
+        let mut handles = ProcessHandles::new();
+        for round in 0..6 {
+            let mut processes = collector.sample().expect("process sample").processes;
+            let start = Instant::now();
+            gpu.sample_processes(&mut processes, &mut handles, Duration::from_secs(1));
+            let took = start.elapsed();
+            let with_gpu = processes.iter().filter(|p| p.gpu.is_some()).count();
+            let busy = processes
+                .iter()
+                .filter(|p| p.gpu.is_some_and(|g| g.utilization_percent > 0.0))
+                .count();
+            println!(
+                "round {round}: {} processes, {with_gpu} with gpu data, {busy} busy, {took:?}",
+                processes.len()
+            );
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 
     #[test]

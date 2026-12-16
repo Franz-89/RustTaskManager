@@ -56,15 +56,7 @@ impl Refresh {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Priority {
-    Idle,
-    BelowNormal,
-    Normal,
-    AboveNormal,
-    High,
-    Realtime,
-}
+pub use rtm_core::actions::Priority;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Navigation {
@@ -100,6 +92,7 @@ pub enum Command {
     RestartAsAdministrator,
     ToggleAlwaysOnTop,
     ToggleCompactMode,
+    ToggleMinimizeToTray,
     ToggleReplaceTaskManager,
     About,
     CloseWindow,
@@ -120,4 +113,28 @@ pub enum Command {
     CreateMemoryDump,
     TogglePerCoreCpu,
     FindPortOwner(u16),
+}
+
+impl Command {
+    pub(crate) fn is_process_action(self) -> bool {
+        matches!(
+            self,
+            Self::RestartAsAdministrator
+                | Self::EndTask
+                | Self::ForceEndTask
+                | Self::EndTree
+                | Self::EndAllInstances
+                | Self::PickWindow
+                | Self::Suspend
+                | Self::Resume
+                | Self::RestartProcess
+                | Self::SetPriority(_)
+                | Self::SetAffinity
+                | Self::ToggleEfficiencyMode
+                | Self::OpenFileLocation
+                | Self::FileProperties
+                | Self::CopyCommandLine
+                | Self::CreateMemoryDump
+        )
+    }
 }

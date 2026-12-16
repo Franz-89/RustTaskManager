@@ -187,6 +187,13 @@ impl Sampler {
         ctrl.process_gpu = enabled;
     }
 
+    /// Enables or disables measuring the current CPU speed. Enable it only
+    /// while the speed is shown: the measurement costs about 5.5 MB of memory.
+    /// This setting is process-wide.
+    pub fn set_cpu_frequency(&self, enabled: bool) {
+        crate::system::set_frequency_measurement(enabled);
+    }
+
     /// Prioritizes background detail collection for the given processes (typically the rows
     /// currently visible in the UI).
     pub fn prioritize_details(&self, keys: &[ProcessKey]) {
@@ -624,6 +631,7 @@ mod tests {
             peak_working_set: 0,
             handle_count: 0,
             thread_count: 1,
+            suspended: false,
             io_total: IoCounters::default(),
             io_rates: IoRates::default(),
             gpu: None,

@@ -1,16 +1,24 @@
 //! Stage 1 of per-process detail collection: cheap facts fetched via
 //! `PROCESS_QUERY_LIMITED_INFORMATION`.
 
-use std::{ffi::c_void, mem::size_of, sync::Arc};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    sync::{Arc, OnceLock},
+};
 
 use windows_sys::{
-    Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
+    Wdk::System::{
+        SystemInformation::NtQuerySystemInformation,
+        Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
+    },
     Win32::{
         Foundation::{
             APPMODEL_ERROR_NO_PACKAGE, CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS,
             FALSE, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, STATUS_BUFFER_OVERFLOW,
             STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
         },
+        Storage::FileSystem::QueryDosDeviceW,
         Storage::Packaging::Appx::GetPackageFullName,
         System::Threading::{
             GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -93,14 +101,19 @@ pub(crate) fn query_cheap_facts(key: ProcessKey, scratch: &mut Stage1Scratch) ->
     // the process is gone or access was denied.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, key.pid) };
     let Some(handle) = OwnedHandle::new(handle) else {
-        return CheapFacts::default();
+        // Without a handle only the image path is reachable, by PID.
+        return CheapFacts {
+            image_path: query_image_path_by_pid(key.pid, &mut scratch.nt_buf),
+            ..CheapFacts::default()
+        };
     };
 
     if query_creation_time(handle.raw()) != Some(key.create_time) {
         return CheapFacts::default();
     }
 
-    let image_path = query_image_path(handle.raw(), &mut scratch.wide_buf);
+    let image_path = query_image_path(handle.raw(), &mut scratch.wide_buf)
+        .or_else(|| query_image_path_by_pid(key.pid, &mut scratch.nt_buf));
     let command_line = query_command_line(handle.raw(), &mut scratch.nt_buf);
     let package_full_name = query_package_full_name(handle.raw(), &mut scratch.wide_buf);
 
@@ -165,6 +178,99 @@ fn query_image_path(handle: HANDLE, buf: &mut Vec<u16>) -> Option<Arc<str>> {
     }
 
     None
+}
+
+/// `SystemProcessIdInformation` input/output block of `NtQuerySystemInformation`.
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: HANDLE,
+    image_name: UNICODE_STRING,
+}
+
+/// `SystemProcessIdInformation` information class.
+const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
+
+/// Reads the image path by PID without opening the process, which works for
+/// processes that deny `PROCESS_QUERY_LIMITED_INFORMATION`. The kernel returns an
+/// NT path (`\Device\HarddiskVolumeN\...`), converted here to a DOS path.
+fn query_image_path_by_pid(pid: u32, buf: &mut Vec<usize>) -> Option<Arc<str>> {
+    let mut byte_len: usize = 1024;
+    for _ in 0..4 {
+        buf.clear();
+        buf.resize(byte_len.div_ceil(size_of::<usize>()), 0);
+        let mut info = SystemProcessIdInformation {
+            process_id: pid as usize as HANDLE,
+            image_name: UNICODE_STRING {
+                Length: 0,
+                MaximumLength: u16::try_from(byte_len).unwrap_or(u16::MAX),
+                Buffer: buf.as_mut_ptr().cast::<u16>(),
+            },
+        };
+        let mut returned = 0_u32;
+        // SAFETY: `info` is a live SYSTEM_PROCESS_ID_INFORMATION whose name buffer is
+        // `MaximumLength` writable bytes inside `buf`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_ID_INFORMATION,
+                (&raw mut info).cast::<c_void>(),
+                size_of::<SystemProcessIdInformation>() as u32,
+                &mut returned,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH
+            && usize::from(info.image_name.MaximumLength) > byte_len
+        {
+            byte_len = usize::from(info.image_name.MaximumLength);
+            continue;
+        }
+        if status < 0 || info.image_name.Length == 0 || !info.image_name.Length.is_multiple_of(2) {
+            return None;
+        }
+        let start = buf.as_ptr() as usize;
+        let name_start = info.image_name.Buffer as usize;
+        let name_bytes = usize::from(info.image_name.Length);
+        if name_start < start || name_start + name_bytes > start + buf.len() * size_of::<usize>() {
+            return None;
+        }
+        // SAFETY: The range was checked to lie inside `buf`; `Buffer` is 2-byte aligned
+        // because it points into a `usize` buffer at an even offset (checked below).
+        if !name_start.is_multiple_of(2) {
+            return None;
+        }
+        let wide = unsafe { std::slice::from_raw_parts(info.image_name.Buffer, name_bytes / 2) };
+        return Some(Arc::from(nt_path_to_dos(&String::from_utf16_lossy(wide))));
+    }
+    None
+}
+
+/// Maps `\Device\HarddiskVolumeN\rest` to `C:\rest` using the drive letters.
+fn nt_path_to_dos(path: &str) -> String {
+    static DEVICES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let devices = DEVICES.get_or_init(|| {
+        let mut map = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let drive = [u16::from(letter), u16::from(b':'), 0];
+            let mut target = [0_u16; 512];
+            // SAFETY: `drive` is NUL-terminated and `target` has 512 writable elements.
+            let len = unsafe { QueryDosDeviceW(drive.as_ptr(), target.as_mut_ptr(), 512) };
+            if len > 0 {
+                let name = trim_at_nul(&target);
+                map.push((
+                    String::from_utf16_lossy(name),
+                    format!("{}:", letter as char),
+                ));
+            }
+        }
+        map
+    });
+    for (device, drive) in devices {
+        if let Some(rest) = path.strip_prefix(device.as_str())
+            && rest.starts_with('\\')
+        {
+            return format!("{drive}{rest}");
+        }
+    }
+    path.to_owned()
 }
 
 fn query_command_line(handle: HANDLE, buf: &mut Vec<usize>) -> Option<Arc<str>> {
@@ -304,4 +410,48 @@ pub(crate) fn current_process_key() -> ProcessKey {
     // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle.
     let create_time = query_creation_time(unsafe { GetCurrentProcess() }).unwrap_or(0);
     ProcessKey { pid, create_time }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+
+    /// Manual probe: `cargo test -p rtm-core probe_image_paths -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn probe_image_paths() {
+        let mut buf = vec![0usize; 128];
+        let mut wide = vec![0u16; 512];
+        let mut with_handle = 0;
+        let mut without_handle = 0;
+        let mut by_pid_ok = 0;
+        let mut total = 0;
+        let mut process = crate::process::ProcessCollector::new();
+        for p in process.sample().expect("sample").processes {
+            total += 1;
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.key.pid) };
+            let direct = OwnedHandle::new(h).and_then(|h| query_image_path(h.raw(), &mut wide));
+            let by_pid = query_image_path_by_pid(p.key.pid, &mut buf);
+            if direct.is_some() {
+                with_handle += 1;
+            } else {
+                without_handle += 1;
+                println!(
+                    "{} ({}): no handle path; class88 = {:?}",
+                    p.name, p.key.pid, by_pid
+                );
+            }
+            if by_pid.is_some() {
+                by_pid_ok += 1;
+            }
+            if let (Some(a), Some(b)) = (&direct, &by_pid)
+                && !a.eq_ignore_ascii_case(b)
+            {
+                println!("MISMATCH {a} vs {b}");
+            }
+        }
+        println!(
+            "total {total}, direct {with_handle}, no direct {without_handle}, class88 {by_pid_ok}"
+        );
+    }
 }

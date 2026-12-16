@@ -1,11 +1,16 @@
-use crate::{metrics, strings::Key};
-use rtm_core::model::{ProcessKey, ProcessStats, SamplingMode, Signature, Snapshot};
+use crate::{
+    metrics,
+    strings::{Key, Language},
+};
+use rtm_core::model::{FileInfo, ProcessKey, ProcessStats, SamplingMode, Signature, Snapshot};
+use std::sync::Arc;
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
 };
 
 pub const DEFAULT_WINDOWS_DIRECTORY: &str = r"c:\windows";
+pub const AUTO_NAME_WIDTH: u16 = 0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -36,7 +41,7 @@ impl Mode {
 }
 
 macro_rules! columns {
-    ($($column:ident => ($id:literal, $width:literal, $default:literal, $numeric:literal)),+ $(,)?) => {
+    ($($column:ident => ($id:literal, $width:expr, $default:literal, $numeric:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Column { $($column),+ }
 
@@ -54,7 +59,7 @@ macro_rules! columns {
 }
 
 columns! {
-    Name => ("name", 256, true, false), Status => ("status", 108, true, false),
+    Name => ("name", AUTO_NAME_WIDTH, true, false), Status => ("status", 108, true, false),
     Cpu => ("cpu", 76, true, true), Memory => ("memory", 116, true, true),
     Io => ("io", 104, true, true), Gpu => ("gpu", 74, true, true),
     Pid => ("pid", 76, false, true), ParentPid => ("parent_pid", 110, false, true),
@@ -93,6 +98,12 @@ pub struct ColumnSetting {
     /// Width in DIPs at 96 DPI.
     pub width: u16,
     pub visible: bool,
+}
+
+impl ColumnSetting {
+    pub fn is_visible(self, gpu_available: bool) -> bool {
+        self.visible && (self.column != Column::Gpu || gpu_available)
+    }
 }
 
 pub fn default_columns() -> Vec<ColumnSetting> {
@@ -139,6 +150,7 @@ pub struct ViewState {
     pub expanded: HashSet<ProcessKey>,
     pub filter_collapsed: HashSet<ProcessKey>,
     pub columns: Vec<ColumnSetting>,
+    pub language: Language,
     /// Case-folded, without a trailing separator.
     pub windows_directory: String,
 }
@@ -152,12 +164,17 @@ impl Default for ViewState {
             expanded: HashSet::new(),
             filter_collapsed: HashSet::new(),
             columns: default_columns(),
+            language: Language::default(),
             windows_directory: DEFAULT_WINDOWS_DIRECTORY.into(),
         }
     }
 }
 
 impl ViewState {
+    fn is_expanded(&self, key: ProcessKey, filtering: bool) -> bool {
+        self.expanded.contains(&key) || (filtering && !self.filter_collapsed.contains(&key))
+    }
+
     pub fn set_expanded(&mut self, key: ProcessKey, open: bool) {
         if open {
             self.expanded.insert(key);
@@ -236,6 +253,8 @@ pub struct Row {
     pub expandable: bool,
     pub open: bool,
     pub values: Values,
+    /// File facts borrowed from a related process when this one has no icon.
+    pub file_fallback: Option<Arc<FileInfo>>,
 }
 
 impl Row {
@@ -252,6 +271,7 @@ impl Row {
             expandable: false,
             open: false,
             values,
+            file_fallback: None,
         }
     }
 
@@ -265,6 +285,7 @@ impl Row {
             expandable: false,
             open: false,
             values: Values::default(),
+            file_fallback: None,
         }
     }
 
@@ -275,8 +296,17 @@ impl Row {
 
     pub fn name<'a>(&self, process: &'a ProcessStats) -> &'a str {
         if self.is_group() {
+            if process
+                .details
+                .as_ref()
+                .is_some_and(|details| details.package_full_name.is_some())
+                && let Some(window) = &process.window
+                && !window.title.trim().is_empty()
+            {
+                return &window.title;
+            }
             let description = Column::Description.text_value(process);
-            if !description.is_empty() {
+            if !description.trim().is_empty() {
                 return description;
             }
         }
@@ -304,21 +334,159 @@ pub fn build_rows(snapshot: &Snapshot, state: &ViewState) -> Rows {
     let matched_processes = matches.iter().filter(|&&matched| matched).count();
     let items = match state.mode {
         Mode::App => app_rows(snapshot, state, &matches, !query.is_empty()),
-        Mode::List | Mode::Tree => {
+        Mode::Tree => tree_rows(snapshot, state, matches, !query.is_empty()),
+        Mode::List => {
             let mut rows: Vec<_> = matches
                 .iter()
                 .enumerate()
                 .filter(|&(_, matched)| *matched)
                 .map(|(index, _)| Row::process(index, snapshot, None))
                 .collect();
-            sort_rows(&mut rows, snapshot, state.sort, |row| row);
+            sort_rows(&mut rows, snapshot, state, |row| row);
             rows
         }
     };
+    let mut items = items;
+    let fallbacks = icon_fallbacks(snapshot);
+    if fallbacks.iter().any(Option::is_some) {
+        for row in &mut items {
+            row.file_fallback = row
+                .process_index
+                .and_then(|index| fallbacks.get(index)?.clone());
+        }
+    }
     Rows {
         items,
         matched_processes,
     }
+}
+
+const ICON_ANCESTOR_HOPS: usize = 8;
+
+fn icon_of(process: &ProcessStats) -> Option<&Arc<FileInfo>> {
+    let info = process.details.as_ref()?.file_info.as_ref()?;
+    info.icon.is_some().then_some(info)
+}
+
+/// For every process without an icon, the file facts of another process in the
+/// snapshot with the same image name that has one (for example Chrome's sandboxed
+/// children, whose image cannot be queried). An ancestor with that name wins over
+/// the first other process. One name map per snapshot, built only from processes
+/// that have an icon, and only when some process lacks one.
+fn icon_fallbacks(snapshot: &Snapshot) -> Vec<Option<Arc<FileInfo>>> {
+    let processes = &snapshot.processes;
+    let mut result = vec![None; processes.len()];
+    if processes.iter().all(|process| icon_of(process).is_some()) {
+        return result;
+    }
+    let mut by_name = HashMap::<&str, &Arc<FileInfo>>::new();
+    for process in processes {
+        if let Some(info) = icon_of(process) {
+            by_name.entry(&process.name).or_insert(info);
+        }
+    }
+    for (index, process) in processes.iter().enumerate() {
+        if icon_of(process).is_some() || !by_name.contains_key(&*process.name) {
+            continue;
+        }
+        let mut found = None;
+        let mut current = process;
+        for _ in 0..ICON_ANCESTOR_HOPS {
+            let Ok(parent) = processes.binary_search_by_key(&current.parent_pid, |p| p.key.pid)
+            else {
+                break;
+            };
+            let parent = &processes[parent];
+            // Strictly decreasing creation times rule out PID reuse and cycles.
+            if parent.key.create_time >= current.key.create_time {
+                break;
+            }
+            if parent.name.eq_ignore_ascii_case(&process.name)
+                && let Some(info) = icon_of(parent)
+            {
+                found = Some(info);
+                break;
+            }
+            current = parent;
+        }
+        result[index] = found
+            .or_else(|| by_name.get(&*process.name).copied())
+            .cloned();
+    }
+    result
+}
+
+fn tree_rows(
+    snapshot: &Snapshot,
+    state: &ViewState,
+    mut included: Vec<bool>,
+    filtering: bool,
+) -> Vec<Row> {
+    let processes = &snapshot.processes;
+    let parents: Vec<_> = processes
+        .iter()
+        .map(|child| {
+            if child.parent_pid == 0 {
+                return None;
+            }
+            let parent = processes
+                .binary_search_by_key(&child.parent_pid, |process| process.key.pid)
+                .ok()?;
+            // Strictly decreasing creation times rule out PID reuse, self-parents and cycles.
+            (processes[parent].key.create_time < child.key.create_time).then_some(parent)
+        })
+        .collect();
+    if filtering {
+        for index in 0..processes.len() {
+            if !included[index] {
+                continue;
+            }
+            let mut ancestor = parents[index];
+            while let Some(parent) = ancestor {
+                if included[parent] {
+                    break;
+                }
+                included[parent] = true;
+                ancestor = parents[parent];
+            }
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); processes.len()];
+    for (index, parent) in parents
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| included[*i])
+    {
+        let row = Row::process(index, snapshot, parent.map(|i| processes[i].key));
+        if let Some(parent) = parent {
+            children[parent].push(row);
+        } else {
+            roots.push(row);
+        }
+    }
+
+    sort_rows(&mut roots, snapshot, state, |row| row);
+    roots.reverse();
+    let mut rows = Vec::new();
+    // Visit depth first without recursion, including for very deep process trees.
+    while let Some(mut row) = roots.pop() {
+        if let (Some(index), Some(key)) = (row.process_index, row.key) {
+            let siblings = &mut children[index];
+            row.expandable = !siblings.is_empty();
+            row.open = row.expandable && state.is_expanded(key, filtering);
+            if row.open {
+                sort_rows(siblings, snapshot, state, |row| row);
+                for mut child in siblings.drain(..).rev() {
+                    child.depth = row.depth.saturating_add(1);
+                    roots.push(child);
+                }
+            }
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 fn matches_filter(process: &ProcessStats, query: &str) -> bool {
@@ -392,9 +560,7 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
         if filtering {
             group.root.expandable &= !group.members.is_empty();
         }
-        group.root.open = group.root.expandable
-            && (state.expanded.contains(&key)
-                || (filtering && !state.filter_collapsed.contains(&key)));
+        group.root.open = group.root.expandable && state.is_expanded(key, filtering);
         sections[section].push(group);
     }
 
@@ -409,7 +575,7 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
         if let Some(section) = section {
             rows.push(Row::section(section));
         }
-        sort_rows(&mut groups, snapshot, state.sort, |group| &group.root);
+        sort_rows(&mut groups, snapshot, state, |group| &group.root);
         for group in groups {
             if group.root.open {
                 let mut children: Vec<_> = group
@@ -417,7 +583,7 @@ fn app_rows(snapshot: &Snapshot, state: &ViewState, matches: &[bool], filtering:
                     .into_iter()
                     .map(|index| Row::process(index, snapshot, group.root.key))
                     .collect();
-                sort_rows(&mut children, snapshot, state.sort, |row| row);
+                sort_rows(&mut children, snapshot, state, |row| row);
                 rows.push(group.root);
                 rows.extend(children);
             } else {
@@ -437,22 +603,22 @@ fn is_windows_process(process: &ProcessStats, windows_dir: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with(['\\', '/']))
 }
 
-fn sort_rows<T>(rows: &mut [T], snapshot: &Snapshot, sort: Sort, row: impl Fn(&T) -> &Row) {
+fn sort_rows<T>(rows: &mut [T], snapshot: &Snapshot, state: &ViewState, row: impl Fn(&T) -> &Row) {
     if rows.len() < 2 {
         return;
     }
-    let column = sort.column;
-    if !column.numeric() && !matches!(column, Column::Status | Column::Signature) {
+    let sort = state.sort;
+    if !sort.column.numeric() {
         rows.sort_by_cached_key(|item| {
             let row = row(item);
             let text = row
                 .stats(snapshot)
-                .map_or("", |process| {
-                    if column == Column::Name {
-                        row.name(process)
-                    } else {
-                        column.text_value(process)
-                    }
+                .map_or("", |process| match sort.column {
+                    Column::Name => row.name(process),
+                    Column::Status if row.values.hung => state.language.get(Key::NotResponding),
+                    Column::Status if process.suspended => state.language.get(Key::Suspended),
+                    Column::Signature => signature_text(process, state.language).0,
+                    column => column.text_value(process),
                 })
                 .to_lowercase();
             (SortText(text, sort.descending), row.key)
@@ -461,13 +627,7 @@ fn sort_rows<T>(rows: &mut [T], snapshot: &Snapshot, sort: Sort, row: impl Fn(&T
     }
     rows.sort_unstable_by(|a, b| {
         let (a, b) = (row(a), row(b));
-        let order = compare_values(a, b, snapshot, column);
-        (if sort.descending {
-            order.reverse()
-        } else {
-            order
-        })
-        .then_with(|| a.key.cmp(&b.key))
+        compare_values(a, b, snapshot, sort).then_with(|| a.key.cmp(&b.key))
     });
 }
 
@@ -477,8 +637,8 @@ struct SortText(String, bool);
 impl Ord for SortText {
     fn cmp(&self, other: &Self) -> Ordering {
         match self.1.cmp(&other.1) {
-            Ordering::Equal if self.1 => other.0.cmp(&self.0),
-            Ordering::Equal => self.0.cmp(&other.0),
+            Ordering::Equal => missing_last(!self.0.is_empty(), !other.0.is_empty())
+                .then_with(|| sorted(self.0.cmp(&other.0), self.1)),
             order => order,
         }
     }
@@ -490,19 +650,38 @@ impl PartialOrd for SortText {
     }
 }
 
-fn compare_values(a: &Row, b: &Row, snapshot: &Snapshot, column: Column) -> Ordering {
+fn sorted(order: Ordering, descending: bool) -> Ordering {
+    if descending { order.reverse() } else { order }
+}
+
+fn missing_last(a_present: bool, b_present: bool) -> Ordering {
+    b_present.cmp(&a_present)
+}
+
+fn compare_values(a: &Row, b: &Row, snapshot: &Snapshot, sort: Sort) -> Ordering {
     let (x, y) = (a.values, b.values);
     let (Some(ap), Some(bp)) = (a.stats(snapshot), b.stats(snapshot)) else {
         return Ordering::Equal;
     };
-    match column {
-        Column::Status => x.hung.cmp(&y.hung),
+    let order = match sort.column {
         Column::Cpu => x.cpu.total_cmp(&y.cpu),
         Column::Memory => x.memory.cmp(&y.memory),
         Column::Io => x.io().total_cmp(&y.io()),
-        Column::Gpu => x.gpu.unwrap_or(-1.0).total_cmp(&y.gpu.unwrap_or(-1.0)),
+        Column::Gpu => {
+            return missing_last(x.gpu.is_some(), y.gpu.is_some()).then_with(|| {
+                sorted(
+                    x.gpu
+                        .unwrap_or_default()
+                        .total_cmp(&y.gpu.unwrap_or_default()),
+                    sort.descending,
+                )
+            });
+        }
         Column::Pid => ap.key.pid.cmp(&bp.key.pid),
-        Column::ParentPid => ap.parent_pid.cmp(&bp.parent_pid),
+        Column::ParentPid => {
+            return missing_last(ap.parent_pid != 0, bp.parent_pid != 0)
+                .then_with(|| sorted(ap.parent_pid.cmp(&bp.parent_pid), sort.descending));
+        }
         Column::Session => ap.session_id.cmp(&bp.session_id),
         Column::Threads => x.threads.cmp(&y.threads),
         Column::Handles => x.handles.cmp(&y.handles),
@@ -511,22 +690,23 @@ fn compare_values(a: &Row, b: &Row, snapshot: &Snapshot, column: Column) -> Orde
         Column::IoRead => x.io_read.total_cmp(&y.io_read),
         Column::IoWrite => x.io_write.total_cmp(&y.io_write),
         Column::CpuTime => x.cpu_time.cmp(&y.cpu_time),
-        Column::Signature => signature_key(ap).cmp(&signature_key(bp)),
         _ => Ordering::Equal,
+    };
+    sorted(order, sort.descending)
+}
+
+pub fn signature_text(p: &ProcessStats, language: Language) -> (&str, bool) {
+    fn signature(process: &ProcessStats) -> Option<&Signature> {
+        Some(&process.details.as_ref()?.file_info.as_ref()?.signature)
     }
-}
-
-pub fn signature(process: &ProcessStats) -> Option<&Signature> {
-    Some(&process.details.as_ref()?.file_info.as_ref()?.signature)
-}
-
-fn signature_key(p: &ProcessStats) -> (u8, &str) {
     match signature(p) {
-        None | Some(Signature::Pending) => (0, ""),
-        Some(Signature::Invalid) => (1, ""),
-        Some(Signature::Signed { signer }) => (2, signer),
-        Some(Signature::Unknown) => (3, ""),
-        Some(Signature::Unsigned) => (4, ""),
+        None => ("", false),
+        Some(Signature::Pending) => (language.get(Key::Pending), false),
+        Some(Signature::Invalid) => (language.get(Key::InvalidSignature), true),
+        Some(Signature::Signed { signer }) if !signer.trim().is_empty() => (signer, false),
+        Some(Signature::Signed { .. }) => (language.get(Key::Signed), false),
+        Some(Signature::Unknown) => (language.get(Key::Unknown), false),
+        Some(Signature::Unsigned) => (language.get(Key::Unsigned), true),
     }
 }
 
@@ -544,7 +724,7 @@ pub fn retain_live_keys(keys: &mut HashSet<ProcessKey>, snapshot: &Snapshot) {
 pub(crate) mod tests {
     use super::*;
     use rtm_core::model::{
-        GpuProcessStats, IoCounters, IoRates, ProcessDetails, SystemStats, WindowInfo,
+        FileInfo, GpuProcessStats, IoCounters, IoRates, ProcessDetails, SystemStats, WindowInfo,
     };
     use std::{
         sync::Arc,
@@ -568,6 +748,7 @@ pub(crate) mod tests {
             peak_working_set: 0,
             handle_count: 0,
             thread_count: 0,
+            suspended: false,
             io_total: IoCounters::default(),
             io_rates: IoRates::default(),
             gpu: None,
@@ -596,6 +777,272 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|row| row.key.map(|key| key.pid))
             .collect()
+    }
+
+    fn child(pid: u32, name: &str, parent_pid: u32) -> ProcessStats {
+        ProcessStats {
+            parent_pid,
+            ..process(pid, name)
+        }
+    }
+
+    #[test]
+    fn tree_sorts_siblings_and_preserves_expansion_across_modes_and_refreshes() {
+        let snap = snapshot(vec![
+            process(1, "Zulu root"),
+            process(2, "Beta root"),
+            child(3, "Yankee", 1),
+            child(4, "alpha", 1),
+            child(5, "aardvark", 3),
+        ]);
+        let mut state = ViewState {
+            mode: Mode::Tree,
+            ..ViewState::default()
+        };
+        assert_eq!(pids(&build_rows(&snap, &state)), [2, 1]);
+        let root = snap.process(1).unwrap().key;
+        let branch = snap.process(3).unwrap().key;
+        state.set_expanded(root, true);
+        state.set_expanded(branch, true);
+        state.mode = Mode::List;
+        assert!(
+            build_rows(&snap, &state)
+                .items
+                .iter()
+                .all(|row| row.depth == 0)
+        );
+        let mut next = snap.clone();
+        next.seq += 1;
+        retain_live_keys(&mut state.expanded, &next);
+        state.mode = Mode::Tree;
+        let rows = build_rows(&next, &state);
+        assert_eq!(pids(&rows), [2, 1, 4, 3, 5]);
+        assert_eq!(rows.items[4].parent, Some(branch));
+        assert_eq!(rows.items[4].depth, 2);
+        state.sort = state.sort.by(Column::Name);
+        assert_eq!(pids(&build_rows(&next, &state)), [1, 3, 5, 4, 2]);
+    }
+
+    #[test]
+    fn tree_rejects_reused_pids_equal_timestamps_and_cycles() {
+        let mut equal = child(10, "equal", 4);
+        equal.key.create_time = 40;
+        let snap = snapshot(vec![
+            process(0, "idle"),
+            child(1, "reused parent", 4),
+            child(2, "cycle root", 3),
+            child(3, "cycle child", 2),
+            process(4, "younger parent"),
+            child(5, "self-parent", 5),
+            child(6, "missing parent", 123),
+            equal,
+        ]);
+        let state = ViewState {
+            mode: Mode::Tree,
+            expanded: snap.processes.iter().map(|p| p.key).collect(),
+            ..ViewState::default()
+        };
+        let rows = build_rows(&snap, &state);
+        assert_eq!(rows.items.len(), snap.processes.len());
+        let non_roots: Vec<_> = rows
+            .items
+            .iter()
+            .filter_map(|row| Some((row.key?.pid, row.parent?.pid, row.depth)))
+            .collect();
+        assert_eq!(non_roots, [(3, 2, 1)]);
+    }
+
+    #[test]
+    fn tree_search_reveals_ancestors_without_changing_expansion() {
+        // The parent can have a higher PID than its children.
+        let mut root = process(8, "root");
+        root.key.create_time = 1;
+        let snap = snapshot(vec![
+            root,
+            child(2, "needle branch", 8),
+            child(3, "needle leaf", 2),
+            child(4, "unrelated", 2),
+        ]);
+        let mut state = ViewState {
+            mode: Mode::Tree,
+            filter: "NEEDLE".into(),
+            ..ViewState::default()
+        };
+        let rows = build_rows(&snap, &state);
+        assert_eq!(pids(&rows), [8, 2, 3]);
+        assert_eq!(rows.matched_processes, 2);
+        assert!(rows.items[0].open && rows.items[1].open);
+        assert!(state.expanded.is_empty());
+        state.filter.clear();
+        assert_eq!(pids(&build_rows(&snap, &state)), [8]);
+    }
+
+    #[test]
+    fn column_sort_uses_numeric_values_and_case_insensitive_text() {
+        let make = |pid, count: u32, label, name| {
+            let mut p = process(pid, name);
+            p.parent_pid = count;
+            p.session_id = count;
+            p.handle_count = count;
+            p.thread_count = count;
+            p.working_set = u64::MAX - 10 + u64::from(count / 10);
+            p.peak_working_set = p.working_set;
+            p.private_bytes = p.working_set;
+            p.cpu_percent = count as f32;
+            p.cpu_time = Duration::from_secs(u64::from(count));
+            p.io_rates.read_bytes_per_sec = f64::from(count);
+            p.io_rates.write_bytes_per_sec = f64::from(count);
+            p.gpu = Some(GpuProcessStats {
+                utilization_percent: count as f32,
+                ..GpuProcessStats::default()
+            });
+            p.window = Some(WindowInfo {
+                hwnd: 1,
+                title: Arc::from(label),
+                hung: count == 2,
+            });
+            p.details = Some(Arc::new(ProcessDetails {
+                image_path: Some(Arc::from(label)),
+                command_line: Some(Arc::from(label)),
+                file_info: Some(Arc::new(FileInfo {
+                    description: Some(Arc::from(label)),
+                    company: Some(Arc::from(label)),
+                    version: Some(Arc::from(label)),
+                    icon: None,
+                    signature: Signature::Signed {
+                        signer: Arc::from(label),
+                    },
+                })),
+                ..ProcessDetails::default()
+            }));
+            p
+        };
+        let snap = snapshot(vec![
+            make(10, 10, "Zebra", "Zebra"),
+            make(2, 2, "apple", "apple"),
+        ]);
+        let mut state = ViewState {
+            mode: Mode::List,
+            ..ViewState::default()
+        };
+        for &column in Column::ALL {
+            state.sort = Sort {
+                column,
+                descending: false,
+            };
+            assert_eq!(pids(&build_rows(&snap, &state)), [2, 10], "{column:?}");
+            state.sort.descending = true;
+            let expected = if column == Column::Status {
+                [2, 10]
+            } else {
+                [10, 2]
+            };
+            assert_eq!(pids(&build_rows(&snap, &state)), expected, "{column:?}");
+        }
+    }
+
+    #[test]
+    fn missing_text_parent_and_gpu_sort_last_in_both_directions() {
+        let mut present = child(8, "present", 3);
+        present.gpu = Some(GpuProcessStats::default());
+        present.window = Some(WindowInfo {
+            hwnd: 1,
+            title: Arc::from("Title"),
+            hung: false,
+        });
+        let snap = snapshot(vec![process(1, "missing"), present]);
+        let mut state = ViewState {
+            mode: Mode::List,
+            ..ViewState::default()
+        };
+        for column in [Column::WindowTitle, Column::ParentPid, Column::Gpu] {
+            for descending in [false, true] {
+                state.sort = Sort { column, descending };
+                assert_eq!(pids(&build_rows(&snap, &state)), [8, 1], "{column:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn processes_without_icon_borrow_the_file_facts_of_the_same_image() {
+        let info = |label: &str| {
+            Arc::new(ProcessDetails {
+                file_info: Some(Arc::new(FileInfo {
+                    description: Some(Arc::from(label)),
+                    company: None,
+                    version: None,
+                    icon: Some(Arc::new(rtm_core::model::Icon {
+                        width: 1,
+                        height: 1,
+                        bgra: Box::from([0_u8; 4]),
+                    })),
+                    signature: Signature::Pending,
+                })),
+                ..ProcessDetails::default()
+            })
+        };
+        let mut parent = process(10, "chrome.exe");
+        parent.details = Some(info("parent"));
+        let mut other = process(5, "chrome.exe");
+        other.details = Some(info("other"));
+        let mut child = process(20, "chrome.exe");
+        child.parent_pid = 10;
+        let mut orphan = process(30, "chrome.exe");
+        orphan.parent_pid = 99;
+        let mut unrelated = process(40, "other.exe");
+        unrelated.parent_pid = 10;
+        let snap = snapshot(vec![parent, other, child, orphan, unrelated]);
+        let fallbacks = icon_fallbacks(&snap);
+        let describe = |pid: u32| {
+            let index = snap.processes.iter().position(|p| p.key.pid == pid)?;
+            fallbacks[index].as_ref()?.description.clone()
+        };
+        assert_eq!(describe(10), None);
+        assert_eq!(describe(20).as_deref(), Some("parent"));
+        assert_eq!(describe(30).as_deref(), Some("other"));
+        assert_eq!(describe(40), None);
+        let state = ViewState {
+            mode: Mode::List,
+            ..ViewState::default()
+        };
+        let rows = build_rows(&snap, &state);
+        let row = rows
+            .items
+            .iter()
+            .find(|row| row.key.is_some_and(|key| key.pid == 20))
+            .map(|row| row.file_fallback.is_some());
+        assert_eq!(row, Some(true));
+    }
+
+    #[test]
+    fn packaged_app_group_uses_window_title_then_description_then_image_name() {
+        let mut root = process(1, "app.exe");
+        root.window = Some(WindowInfo {
+            hwnd: 1,
+            title: Arc::from("Friendly app"),
+            hung: true,
+        });
+        let file_info = FileInfo {
+            description: Some(Arc::from("App.Root")),
+            company: None,
+            version: None,
+            icon: None,
+            signature: Signature::Pending,
+        };
+        root.details = Some(Arc::new(ProcessDetails {
+            file_info: Some(Arc::new(file_info)),
+            package_full_name: Some(Arc::from("App_1.0")),
+            ..ProcessDetails::default()
+        }));
+        let snap = snapshot(vec![root.clone()]);
+        let rows = build_rows(&snap, &ViewState::default());
+        let group = &rows.items[0];
+        assert!(group.values.hung);
+        assert_eq!(group.name(&root), "Friendly app");
+        root.window.as_mut().unwrap().title = Arc::from("");
+        assert_eq!(group.name(&root), "App.Root");
+        root.details = None;
+        assert_eq!(group.name(&root), "app.exe");
     }
 
     #[test]

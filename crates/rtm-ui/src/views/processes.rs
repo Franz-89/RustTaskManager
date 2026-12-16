@@ -4,11 +4,12 @@ use crate::{
     gfx::{Graphics, TextStyle},
     metrics::{self as m, Dpi, Point, Rect},
     table::{Modifiers, MouseEvent, PaintContext, Response, Table},
-    view_model::{self, Mode, ViewState},
+    view_model::{self, AUTO_NAME_WIDTH, Column, Mode, Row, ViewState},
 };
 use rtm_core::model::{ProcessKey, SamplingMode, Snapshot};
 use std::sync::Arc;
 use windows_core::Result;
+use windows_sys::Win32::UI::WindowsAndMessaging::{IDC_ARROW, IDC_SIZEWE, LoadCursorW, SetCursor};
 
 pub struct ProcessView {
     pub state: ViewState,
@@ -59,6 +60,28 @@ impl ProcessView {
             .is_some_and(|snapshot| !snapshot.system.gpus.is_empty())
     }
 
+    pub fn column_visible(&self, column: Column) -> bool {
+        self.state
+            .columns
+            .iter()
+            .any(|setting| setting.column == column && setting.is_visible(self.gpu_available()))
+    }
+
+    pub fn set_column_width(&mut self, column: Column, width: u16) {
+        let name_width = self.table.column_width(Column::Name);
+        for setting in &mut self.state.columns {
+            if setting.column == column {
+                setting.width = view_model::normalize_width(width);
+            } else if setting.column == Column::Name
+                && setting.width == AUTO_NAME_WIDTH
+                && let Some(width) = name_width
+            {
+                // Keep the other columns in place when switching to explicit widths.
+                setting.width = width;
+            }
+        }
+    }
+
     pub fn set_filter(&mut self, filter: String) -> bool {
         if filter == self.state.filter {
             return false;
@@ -79,6 +102,45 @@ impl ProcessView {
 
     pub fn header_contains(&self, point: Point) -> bool {
         self.table.header_contains(point)
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<&Arc<Snapshot>> {
+        self.snapshot.as_ref()
+    }
+
+    pub(crate) fn action_rows(&self) -> impl Iterator<Item = &Row> {
+        self.table.rows().iter().filter(|row| {
+            row.key
+                .is_some_and(|key| self.table.selected_keys().contains(&key))
+        })
+    }
+
+    pub(crate) fn context_target(&mut self, point: Option<Point>) -> Option<Point> {
+        match point {
+            Some(point) => self.table.context_select(point).then_some(point),
+            None => self.table.context_anchor(),
+        }
+    }
+
+    pub(crate) fn mode_segments(&self) -> [(Mode, Rect); 3] {
+        let mut iter = self.segments();
+        [
+            iter.next().unwrap_or((Mode::App, Rect::default())),
+            iter.next().unwrap_or((Mode::Tree, Rect::default())),
+            iter.next().unwrap_or((Mode::List, Rect::default())),
+        ]
+    }
+
+    pub(crate) fn set_row_expanded(&mut self, key: ProcessKey, open: bool) -> bool {
+        let Some(row) = self.table.rows().iter().find(|r| r.key == Some(key)) else {
+            return false;
+        };
+        if !row.expandable || row.open == open {
+            return false;
+        }
+        self.state.set_expanded(key, open);
+        self.rebuild();
+        true
     }
 
     fn finish_input(&mut self, response: Response) -> Response {
@@ -140,7 +202,20 @@ impl View for ProcessView {
                 ..Response::default()
             };
         }
+        let point = match event {
+            MouseEvent::Move(point) | MouseEvent::Down(point, _) | MouseEvent::Up(point) => {
+                Some(point)
+            }
+            _ => None,
+        };
+        let was_resizing = point.is_some_and(|point| self.table.resize_cursor(point));
         let response = self.table.mouse(event, &mut self.state);
+        if let Some(point) = point {
+            let resizing = self.table.resize_cursor(point);
+            if resizing || was_resizing {
+                set_resize_cursor(resizing);
+            }
+        }
         self.finish_input(response)
     }
 
@@ -162,5 +237,16 @@ impl View for ProcessView {
 
     fn visible_process_keys(&self) -> Vec<ProcessKey> {
         self.table.visible_process_keys()
+    }
+}
+
+fn set_resize_cursor(resizing: bool) {
+    let resource = if resizing { IDC_SIZEWE } else { IDC_ARROW };
+    // SAFETY: Null selects a shared system cursor, and resource is a predefined cursor ID.
+    unsafe {
+        let cursor = LoadCursorW(std::ptr::null_mut(), resource);
+        if !cursor.is_null() {
+            SetCursor(cursor);
+        }
     }
 }

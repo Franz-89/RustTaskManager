@@ -1,6 +1,14 @@
 use crate::{
-    app::App,
+    actions_ui,
+    app::{App, PendingDialog},
     commands::{Command, Navigation},
+    integration::{
+        about, args,
+        compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
+        ifeo, run_task,
+        single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
+        tray::{self, TrayAction},
+    },
     metrics::{self as m, Dpi, Point, Rect},
     settings::{Placement, Settings},
     strings::{Key, Language, wide},
@@ -18,14 +26,18 @@ use windows_sys::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
         System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
             LibraryLoader::GetModuleHandleW,
             SystemInformation::GetWindowsDirectoryW,
             Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
         },
         UI::{
             Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE},
-            HiDpi::{GetDpiForSystem, GetDpiForWindow},
+            HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow},
             Input::KeyboardAndMouse::*,
+            Shell::NIN_SELECT,
             WindowsAndMessaging::*,
         },
     },
@@ -40,14 +52,52 @@ const SEARCH_CHANGED: u32 = WM_APP + 3;
 const SHOW_MENU: u32 = WM_APP + 4;
 const SETTING_CHANGED: u32 = WM_APP + 5;
 const CAPTURE_LOST: u32 = WM_APP + 6;
+const PALETTE_CHANGED: u32 = WM_APP + 7;
+const PALETTE_BLUR: u32 = WM_APP + 8;
+pub const TRAY_CALLBACK: u32 = WM_APP + 10;
+const HIDE_TO_TRAY: u32 = WM_APP + 11;
+const SHOW_TRAY_MENU: u32 = WM_APP + 12;
+const RUN_DIALOG: u32 = WM_APP + 13;
+pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
 const SAVE_TIMER: usize = 1;
 const SAVE_DELAY_MS: u32 = 600;
 const SEARCH_ID: usize = 1;
+const PALETTE_ID: usize = 2;
 const MAX_SEARCH: usize = 1024;
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
+const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
 thread_local! {
     static WINDOW_THEME: Cell<Option<Theme>> = const { Cell::new(None) };
+    static WINDOW_COMPACT: Cell<bool> = const { Cell::new(false) };
+    static WINDOW_MINIMIZE_TO_TRAY: Cell<bool> = const { Cell::new(false) };
+    static ACTIVATE_MSG: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
+    static INSTANCE_GUARD: RefCell<Option<InstanceGuard>> = const { RefCell::new(None) };
+}
+
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn init() -> Self {
+        // SAFETY: Standard STA COM initialization for SHAutoComplete and ShellExecuteExW on the UI thread.
+        let hr = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self(hr >= 0)
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the successful CoInitializeEx call on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 struct MainWindow {
@@ -68,6 +118,28 @@ impl Drop for MainWindow {
 }
 
 pub fn run() -> Result<()> {
+    let launch_args = args::parse_os_args();
+    if let Some(ifeo_mode) = launch_args.ifeo {
+        let code = ifeo::run_cli_mode(ifeo_mode, launch_args.dry_run);
+        if code == 0 {
+            return Ok(());
+        }
+        std::process::exit(code);
+    }
+
+    actions_ui::wait_for_elevation_handoff();
+
+    match single_instance::acquire(CLASS_NAME, &launch_args) {
+        AcquireResult::Primary(guard) => {
+            INSTANCE_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        }
+        AcquireResult::Forwarded => return Ok(()),
+    }
+
+    let _com = ComApartment::init();
+    ACTIVATE_MSG.set(single_instance::activate_message());
+    TASKBAR_CREATED_MSG.set(tray::taskbar_created_message());
+
     // SAFETY: The pseudo-handle refers to the current thread and is valid for SetThreadPriority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let theme = Theme::current();
@@ -77,10 +149,18 @@ pub fn run() -> Result<()> {
     theme.apply_title_bar(window.hwnd);
 
     let settings = Settings::load();
-    if let Some(placement) = settings.placement {
+    if !settings.compact_mode
+        && let Some(placement) = settings.placement
+    {
         restore_placement(window.hwnd, placement);
     }
-    let app = RefCell::new(App::new(window.hwnd, settings, language, theme)?);
+    let app = RefCell::new(App::new(
+        window.hwnd,
+        settings,
+        launch_args,
+        language,
+        theme,
+    )?);
     // SAFETY: The cell stays in this stack frame until the HWND has its userdata cleared.
     // The WndProc only borrows it on this window's UI thread.
     unsafe {
@@ -98,7 +178,9 @@ pub fn run() -> Result<()> {
             SetWindowLongPtrW(window.hwnd, GWLP_USERDATA, 0);
         }
     }
+    app.borrow_mut().on_destroy();
     app.borrow_mut().save_settings(true);
+    INSTANCE_GUARD.with(|slot| *slot.borrow_mut() = None);
     result
 }
 
@@ -166,10 +248,33 @@ fn message_loop(hwnd: HWND, app: &RefCell<App>) -> Result<()> {
         }
         if message.hwnd == hwnd && message.message == SHOW_MENU {
             let pending = app.borrow_mut().take_menu();
-            if let Some((menu, point)) = pending
-                && let Some(command) = menu.open(hwnd, point)
+            if let Some(pending) = pending
+                && let Some(command) = pending.menu.open(hwnd, pending.point)
             {
-                app.borrow_mut().execute(command);
+                app.borrow_mut().execute_menu(command, pending.selection);
+            }
+            continue;
+        }
+        if message.hwnd == hwnd && message.message == SHOW_TRAY_MENU {
+            let (always_on_top, language) = {
+                let borrowed = app.borrow();
+                (borrowed.always_on_top(), borrowed.language())
+            };
+            if let Some(action) = tray::open_tray_menu(hwnd, always_on_top, language) {
+                match action {
+                    TrayAction::Show => app.borrow_mut().restore_from_tray(),
+                    TrayAction::ToggleAlwaysOnTop => {
+                        app.borrow_mut().execute(Command::ToggleAlwaysOnTop);
+                    }
+                    TrayAction::Exit => app.borrow_mut().execute(Command::CloseWindow),
+                }
+            }
+            continue;
+        }
+        if message.hwnd == hwnd && message.message == RUN_DIALOG {
+            let pending = app.borrow_mut().take_dialog();
+            if let Some(dialog) = pending {
+                run_pending_dialog(hwnd, app, dialog);
             }
             continue;
         }
@@ -189,6 +294,37 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     let searching = app.search_has_focus();
     let Modifiers { ctrl, shift } = modifiers();
     let key = message.wParam as u16;
+    if key == VK_ESCAPE && app.finish_picker(false) {
+        return true;
+    }
+    if message.message == WM_KEYDOWN && key == VK_K && ctrl {
+        app.execute(Command::OpenCommandPalette);
+        return true;
+    }
+    if app.palette_is_open() {
+        if message.message == WM_SYSKEYDOWN {
+            return false;
+        }
+        match key {
+            VK_UP => app.move_palette_selection(-1),
+            VK_DOWN => app.move_palette_selection(1),
+            VK_RETURN => app.accept_palette_selection(),
+            VK_ESCAPE => app.dismiss_palette(true),
+            _ => return false,
+        }
+        return true;
+    }
+    if app.is_compact() {
+        if key == VK_ESCAPE && !ctrl && !shift {
+            app.execute(Command::ToggleCompactMode);
+            return true;
+        }
+        if key == VK_F5 {
+            app.execute(Command::SampleNow);
+            return true;
+        }
+        return false;
+    }
     if message.message == WM_SYSKEYDOWN && key != VK_F10 {
         return false;
     }
@@ -198,7 +334,6 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
             Command::FocusSearch
         }
         VK_ESCAPE if !ctrl && !shift => Command::ClearSearch,
-        VK_K if ctrl => Command::OpenCommandPalette,
         VK_TAB if ctrl => {
             app.switch_tab();
             return true;
@@ -208,6 +343,10 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         VK_F5 => Command::SampleNow,
         VK_F10 if !shift => {
             app.open_overflow();
+            return true;
+        }
+        VK_APPS | VK_F10 if !searching => {
+            app.context_menu(POINT { x: -1, y: -1 });
             return true;
         }
         VK_DELETE if !searching => {
@@ -274,7 +413,14 @@ extern "system" fn window_proc(
             paint(hwnd);
             return 0;
         }
-        WM_SIZE | WM_MOVE => {
+        WM_SIZE => {
+            if wparam == SIZE_MINIMIZED as usize && WINDOW_MINIMIZE_TO_TRAY.get() {
+                post(hwnd, HIDE_TO_TRAY);
+            }
+            post(hwnd, GEOMETRY);
+            return 0;
+        }
+        WM_MOVE => {
             post(hwnd, GEOMETRY);
             return 0;
         }
@@ -283,8 +429,13 @@ extern "system" fn window_proc(
             unsafe {
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 let dpi = Dpi::new(GetDpiForWindow(hwnd));
-                info.ptMinTrackSize.x = dpi.pixels(m::MIN_WIDTH as f32);
-                info.ptMinTrackSize.y = dpi.pixels(m::MIN_HEIGHT as f32);
+                if WINDOW_COMPACT.get() {
+                    info.ptMinTrackSize.x = dpi.pixels(COMPACT_MIN_WIDTH);
+                    info.ptMinTrackSize.y = dpi.pixels(COMPACT_MIN_HEIGHT);
+                } else {
+                    info.ptMinTrackSize.x = dpi.pixels(m::MIN_WIDTH as f32);
+                    info.ptMinTrackSize.y = dpi.pixels(m::MIN_HEIGHT as f32);
+                }
             }
             return 0;
         }
@@ -318,7 +469,15 @@ extern "system" fn window_proc(
             post(hwnd, SEARCH_CHANGED);
             return 0;
         }
-        WM_CHAR if wparam >= 0x20 && wparam != 0x7f => {
+        WM_COMMAND if wparam & 0xffff == PALETTE_ID => {
+            match (wparam >> 16) as u32 {
+                EN_CHANGE => post(hwnd, PALETTE_CHANGED),
+                EN_KILLFOCUS => post(hwnd, PALETTE_BLUR),
+                _ => {}
+            }
+            return 0;
+        }
+        WM_CHAR if wparam >= 0x20 && wparam != 0x7f && !WINDOW_COMPACT.get() => {
             if wparam == usize::from(b'/')
                 && !with_app(hwnd, |app| app.search_has_focus()).unwrap_or(false)
             {
@@ -338,6 +497,9 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_LBUTTONDOWN => {
+            if with_app(hwnd, |app| app.finish_picker(true)).unwrap_or(false) {
+                return 0;
+            }
             mouse(
                 hwnd,
                 MouseEvent::Down(client_point(hwnd, lparam), modifiers()),
@@ -355,6 +517,10 @@ extern "system" fn window_proc(
         WM_CAPTURECHANGED => {
             post(hwnd, CAPTURE_LOST);
             return 0;
+        }
+        WM_SETCURSOR if with_app(hwnd, |app| app.picker_active()).unwrap_or_default() => {
+            actions_ui::crosshair();
+            return 1;
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             on_wheel(hwnd, wparam, message == WM_MOUSEHWHEEL);
@@ -382,18 +548,85 @@ extern "system" fn window_proc(
             with_app(hwnd, App::on_search_change);
             return 0;
         }
+        PALETTE_CHANGED => {
+            with_app(hwnd, App::on_palette_change);
+            return 0;
+        }
+        PALETTE_BLUR => {
+            with_app(hwnd, App::on_palette_blur);
+            return 0;
+        }
         SETTING_CHANGED => {
             with_app(hwnd, App::on_setting_change);
             return 0;
         }
         CAPTURE_LOST => {
-            mouse(hwnd, MouseEvent::CaptureLost);
+            with_app(hwnd, App::capture_lost);
+            return 0;
+        }
+        HIDE_TO_TRAY => {
+            with_app(hwnd, App::hide_to_tray);
+            return 0;
+        }
+        TRAY_CALLBACK => {
+            let event = (lparam & 0xffff) as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
+                    with_app(hwnd, App::restore_from_tray);
+                }
+                WM_CONTEXTMENU => {
+                    post(hwnd, SHOW_TRAY_MENU);
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        WM_COPYDATA => {
+            if let Some(event) = single_instance::decode_copy_data(lparam) {
+                with_app(hwnd, |app| match event {
+                    CopyDataEvent::SelectPid(pid) => app.on_forwarded_select_pid(pid),
+                    CopyDataEvent::RequestedTab(tab) => app.on_forwarded_tab(tab),
+                });
+            }
+            return 1;
+        }
+        actions_ui::REQUEST => {
+            if let Some(Some((ui, request, skip))) = with_app(hwnd, App::take_action_request) {
+                let effect = ui.run(request, skip);
+                with_app(hwnd, |app| app.apply_action_effect(effect));
+            }
+            return 0;
+        }
+        actions_ui::COMPLETED => {
+            if let Some(Some((ui, report))) = with_app(hwnd, App::take_action_report) {
+                let effect = ui.finish(report);
+                with_app(hwnd, |app| app.apply_action_effect(effect));
+            }
+            return 0;
+        }
+        WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
+            if let Some(lresult) = with_app(hwnd, |app| app.on_get_object(wparam, lparam)) {
+                return lresult;
+            }
+        }
+        WM_SETFOCUS => {
+            with_app(hwnd, App::on_focus_change);
+            return 0;
+        }
+        UIA_ACTION => {
+            if with_app(hwnd, App::process_uia_actions).is_none() {
+                post(hwnd, UIA_ACTION);
+            }
             return 0;
         }
         WM_CLOSE => {
+            // Release the single-instance mutex early so elevated relaunches (RestartAsAdmin)
+            // never race against the shutting-down instance.
+            INSTANCE_GUARD.with(|slot| *slot.borrow_mut() = None);
             with_app(hwnd, App::on_close);
         }
         WM_DESTROY => {
+            with_app(hwnd, App::on_destroy);
             // SAFETY: The window is being destroyed on the owning message-loop thread.
             unsafe { PostQuitMessage(0) };
             return 0;
@@ -401,6 +634,14 @@ extern "system" fn window_proc(
         WM_NCDESTROY => {
             // SAFETY: No later message may borrow the app through a destroyed HWND.
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        }
+        other if other != 0 && other == ACTIVATE_MSG.get() => {
+            with_app(hwnd, App::restore_from_tray);
+            return 0;
+        }
+        other if other != 0 && other == TASKBAR_CREATED_MSG.get() => {
+            with_app(hwnd, App::on_taskbar_created);
+            return 0;
         }
         _ => {}
     }
@@ -429,6 +670,116 @@ fn paint(hwnd: HWND) {
 
 pub fn set_theme(theme: Theme) {
     WINDOW_THEME.set(Some(theme));
+}
+
+pub fn set_compact_flag(compact: bool) {
+    WINDOW_COMPACT.set(compact);
+}
+
+pub fn set_minimize_to_tray_flag(enabled: bool) {
+    WINDOW_MINIMIZE_TO_TRAY.set(enabled);
+}
+
+pub fn set_topmost(hwnd: HWND, topmost: bool) {
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    // SAFETY: `hwnd` is live and `SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE` only changes z-order.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn enter_compact_size(hwnd: HWND) {
+    // SAFETY: Unmaximizes if needed and resizes the outer frame so the client area is ~300x180 DIP.
+    unsafe {
+        if IsZoomed(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        let dpi = dpi_for_window(hwnd);
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: dpi.pixels(COMPACT_WIDTH),
+            bottom: dpi.pixels(COMPACT_HEIGHT),
+        };
+        AdjustWindowRectExForDpi(&mut rect, style, 0, ex_style, dpi.value());
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn exit_compact_size(hwnd: HWND, placement: Option<Placement>) {
+    if let Some(placement) = placement {
+        restore_placement(hwnd, placement);
+        return;
+    }
+    // SAFETY: Restores default window dimensions when no prior placement was recorded.
+    unsafe {
+        let dpi = dpi_for_window(hwnd);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            dpi.pixels(m::DEFAULT_WIDTH as f32),
+            dpi.pixels(m::DEFAULT_HEIGHT as f32),
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+pub fn hide_window(hwnd: HWND) {
+    // SAFETY: Hides the live top-level window to the notification area.
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+pub fn restore_and_activate(hwnd: HWND) {
+    // SAFETY: Restores a hidden or minimized window and brings it to the foreground.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
+    let (language, theme, numbers, cpu) = {
+        let borrowed = app.borrow();
+        (
+            borrowed.language(),
+            borrowed.theme(),
+            borrowed.numbers(),
+            borrowed.self_cpu_percent(),
+        )
+    };
+    match dialog {
+        PendingDialog::NewTask => run_task::show_run_task_dialog(hwnd, language, theme),
+        PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
+        PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
+    }
 }
 
 fn background_color() -> u32 {
@@ -544,6 +895,9 @@ pub fn post_snapshot(hwnd: isize) {
 }
 pub fn post_menu(hwnd: HWND) {
     post(hwnd, SHOW_MENU);
+}
+pub fn post_dialog(hwnd: HWND) {
+    post(hwnd, RUN_DIALOG);
 }
 pub fn post_close(hwnd: HWND) {
     post(hwnd, WM_CLOSE);
@@ -671,7 +1025,15 @@ pub struct SearchEdit {
 
 impl SearchEdit {
     pub fn new(parent: HWND, language: Language) -> Result<Self> {
-        let cue = wide(language.get(Key::Search));
+        Self::with_cue(parent, SEARCH_ID, language.get(Key::Search))
+    }
+
+    pub fn palette(parent: HWND, language: Language) -> Result<Self> {
+        Self::with_cue(parent, PALETTE_ID, language.get(Key::PaletteCue))
+    }
+
+    fn with_cue(parent: HWND, id: usize, cue: &str) -> Result<Self> {
+        let cue = wide(cue);
         // SAFETY: The parent is live, both strings are terminated, and the edit control
         // copies the cue during the synchronous SendMessageW call.
         unsafe {
@@ -686,7 +1048,7 @@ impl SearchEdit {
                 0,
                 0,
                 parent,
-                SEARCH_ID as HMENU,
+                id as HMENU,
                 instance,
                 null(),
             );
@@ -770,8 +1132,16 @@ impl SearchEdit {
         };
     }
 
+    pub(crate) fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     pub fn invalidate(&self) {
         invalidate(self.hwnd);
+    }
+    pub fn set_visible(&self, visible: bool) {
+        // SAFETY: The child edit control HWND is live on this UI thread.
+        unsafe { ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE }) };
     }
     pub fn focus(&self) {
         focus(self.hwnd);
@@ -798,6 +1168,16 @@ impl SearchEdit {
     pub fn clear(&self) {
         // SAFETY: SetWindowTextW reads the static terminated empty string.
         unsafe { SetWindowTextW(self.hwnd, w!("")) };
+    }
+
+    pub fn set_text(&self, value: &str) {
+        let value = wide(value);
+        // SAFETY: Both synchronous messages use this edit HWND, and value is terminated.
+        unsafe {
+            SetWindowTextW(self.hwnd, value.as_ptr());
+            let end = GetWindowTextLengthW(self.hwnd);
+            SendMessageW(self.hwnd, EM_SETSEL, end as WPARAM, end as LPARAM);
+        }
     }
 
     pub fn forward_char(&self, wparam: WPARAM, lparam: LPARAM) {

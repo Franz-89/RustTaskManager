@@ -1,7 +1,9 @@
 use crate::{
     commands::{Refresh, Tab},
     metrics,
-    view_model::{Column, ColumnSetting, Mode, Sort, default_columns, normalize_width},
+    view_model::{
+        AUTO_NAME_WIDTH, Column, ColumnSetting, Mode, Sort, default_columns, normalize_width,
+    },
 };
 use std::{env, fmt::Write as _, fs, io, path::PathBuf};
 
@@ -22,6 +24,10 @@ pub struct Settings {
     pub sort: Sort,
     pub columns: Vec<ColumnSetting>,
     pub refresh: Refresh,
+    pub skip_end_task_confirmation: bool,
+    pub always_on_top: bool,
+    pub compact_mode: bool,
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +39,10 @@ impl Default for Settings {
             sort: Sort::default(),
             columns: default_columns(),
             refresh: Refresh::default(),
+            skip_end_task_confirmation: false,
+            always_on_top: false,
+            compact_mode: false,
+            minimize_to_tray: false,
         }
     }
 }
@@ -104,6 +114,14 @@ impl Settings {
                         settings.refresh = refresh;
                     }
                 }
+                ("actions", "skip_end_task_confirmation") => {
+                    set_bool(&mut settings.skip_end_task_confirmation, value);
+                }
+                ("integration", "always_on_top") => set_bool(&mut settings.always_on_top, value),
+                ("integration", "compact_mode") => set_bool(&mut settings.compact_mode, value),
+                ("integration", "minimize_to_tray") => {
+                    set_bool(&mut settings.minimize_to_tray, value);
+                }
                 ("columns", id) => {
                     if let Some(column) = parse_column(id, value) {
                         columns.retain(|entry: &ColumnSetting| entry.column != column.column);
@@ -158,11 +176,15 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
-            self.refresh.millis()
+            self.refresh.millis(),
+            u8::from(self.skip_end_task_confirmation),
+            u8::from(self.always_on_top),
+            u8::from(self.compact_mode),
+            u8::from(self.minimize_to_tray),
         );
         for ColumnSetting {
             column,
@@ -170,7 +192,13 @@ impl Settings {
             visible,
         } in &self.columns
         {
-            let _ = writeln!(text, "{}={width},{}", column.id(), u8::from(*visible));
+            let id = column.id();
+            let visible = u8::from(*visible);
+            if *column == Column::Name && *width == AUTO_NAME_WIDTH {
+                let _ = writeln!(text, "{id}=auto,{visible}");
+            } else {
+                let _ = writeln!(text, "{id}={width},{visible}");
+            }
         }
         text
     }
@@ -210,7 +238,11 @@ fn parse_column(id: &str, value: &str) -> Option<ColumnSetting> {
     };
     Some(ColumnSetting {
         column,
-        width: normalize_width(width.trim().parse().ok()?),
+        width: if column == Column::Name && width.trim() == "auto" {
+            AUTO_NAME_WIDTH
+        } else {
+            normalize_width(width.trim().parse().ok()?)
+        },
         visible: visible || column == Column::Name,
     })
 }
@@ -236,6 +268,10 @@ mod tests {
                 descending: true,
             },
             refresh: Refresh::Paused,
+            skip_end_task_confirmation: true,
+            always_on_top: true,
+            compact_mode: true,
+            minimize_to_tray: true,
             ..Settings::default()
         };
         settings.columns.swap(0, 3);

@@ -78,6 +78,14 @@ impl Chrome {
             .find_map(|&(tab, rect)| rect.contains(point).then_some(tab))
     }
 
+    pub(crate) fn tab_rects(&self) -> [(Tab, Rect); 2] {
+        self.tabs
+    }
+
+    pub(crate) fn status_rect(&self) -> Rect {
+        self.status
+    }
+
     pub fn paint(
         &self,
         gfx: &mut Graphics,
@@ -179,7 +187,7 @@ pub struct Status<'a> {
     pub hover_overflow: bool,
 }
 
-fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> String {
+pub(crate) fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> String {
     let Some(snapshot) = status.snapshot else {
         return String::new();
     };

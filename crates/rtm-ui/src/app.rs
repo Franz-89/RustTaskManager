@@ -1,15 +1,28 @@
 use crate::{
+    actions_ui::{self, Effect, Invocation, Selection},
     chrome::{Chrome, Status},
     commands::{Command, Refresh, Tab},
     format::NumberFormat,
     gfx::{self, Graphics},
-    menus::Menu,
-    metrics::Point,
+    history::from_centi_percent,
+    integration::{
+        args::{LaunchArgs, RequestedTab},
+        compact::CompactView,
+        explorer, ifeo,
+        tray::{TRAY_SAMPLES, TrayIcon},
+    },
+    menus::{Menu, OverflowState},
+    metrics::{Point, Rect},
+    palette::{Action as PaletteAction, Palette},
     settings::Settings,
     strings::Language,
-    table::{Capture, MouseEvent, PaintContext, Response},
+    table::{Capture, MouseEvent, PaintContext, Response, used_memory},
     theme::Theme,
-    view_model::{Column, ViewState, normalize_width},
+    uia::{
+        self, RowId, UiaAction, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaResourceItem, UiaRow,
+        UiaRowSummary, UiaTree,
+    },
+    view_model::{Column, Mode, RowKind, Section, ViewState},
     views::{View, performance::PerformanceView, processes::ProcessView},
     window::{self, SearchEdit},
 };
@@ -19,18 +32,28 @@ use rtm_core::{
 };
 use std::{sync::Arc, time::Duration};
 use windows_core::Result;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 const MINIMIZED_REFRESH: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingDialog {
+    NewTask,
+    ReplaceTaskManager,
+    About,
+}
 
 pub(crate) struct App {
     hwnd: HWND,
     search: SearchEdit,
+    palette: Option<Palette>,
     graphics: Option<Graphics>,
     sampler: Sampler,
     processes: ProcessView,
     performance: PerformanceView,
+    compact: CompactView,
     chrome: Chrome,
+    tray: Option<TrayIcon>,
     language: Language,
     numbers: NumberFormat,
     theme: Theme,
@@ -41,13 +64,43 @@ pub(crate) struct App {
     dirty: bool,
     presented: bool,
     hover_overflow: bool,
-    pending_menu: Option<(Menu, POINT)>,
+    pending_menu: Option<PendingMenu>,
+    pending_dialog: Option<PendingDialog>,
+    actions: actions_ui::State,
     settings_dirty: bool,
     placement: Option<crate::settings::Placement>,
+    always_on_top: bool,
+    compact_mode: bool,
+    minimize_to_tray: bool,
+    hidden_to_tray: bool,
+    requested_tab: Option<RequestedTab>,
+    uia: uia::Controller,
+}
+
+pub(crate) struct PendingMenu {
+    pub menu: Menu,
+    pub point: POINT,
+    pub selection: Option<Selection>,
 }
 
 impl App {
-    pub fn new(hwnd: HWND, settings: Settings, language: Language, theme: Theme) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        settings: Settings,
+        args: LaunchArgs,
+        language: Language,
+        theme: Theme,
+    ) -> Result<Self> {
+        let compact_mode = settings.compact_mode;
+        let always_on_top = settings.always_on_top;
+        let minimize_to_tray = settings.minimize_to_tray;
+        window::set_compact_flag(compact_mode);
+        window::set_minimize_to_tray_flag(minimize_to_tray);
+        if compact_mode {
+            window::enter_compact_size(hwnd);
+        }
+        window::set_topmost(hwnd, always_on_top || compact_mode);
+
         let geometry = window::geometry(hwnd);
         let graphics = if geometry.minimized {
             None
@@ -59,11 +112,15 @@ impl App {
             )?)
         };
         let search = SearchEdit::new(hwnd, language)?;
+        if compact_mode {
+            search.set_visible(false);
+        }
         let numbers = NumberFormat::current(language);
         let state = ViewState {
             mode: settings.mode,
             sort: settings.sort,
             columns: settings.columns,
+            language,
             windows_directory: window::windows_directory(),
             ..ViewState::default()
         };
@@ -81,28 +138,55 @@ impl App {
         if settings.refresh == Refresh::Paused {
             sampler.sample_now();
         }
+        let initial_tab = args
+            .requested_tab
+            .map_or(settings.tab, RequestedTab::into_tab);
+        let initial_placement = if compact_mode {
+            settings.placement
+        } else {
+            window::placement(hwnd, settings.placement)
+        };
+        let actions = actions_ui::State::new(settings.skip_end_task_confirmation, args.select_pid);
+        let tray = Some(TrayIcon::new(
+            hwnd,
+            window::TRAY_CALLBACK,
+            theme.graphs[0],
+            language,
+        ));
         let mut app = Self {
             hwnd,
             search,
+            palette: None,
             graphics,
             sampler,
             processes: ProcessView::new(state),
             performance: PerformanceView::default(),
+            compact: CompactView::default(),
             chrome: Chrome::default(),
+            tray,
             language,
             numbers,
             theme,
             geometry,
-            tab: settings.tab,
+            tab: initial_tab,
             refresh: settings.refresh,
             snapshot: None,
             dirty: true,
             presented: false,
             hover_overflow: false,
             pending_menu: None,
+            pending_dialog: None,
+            actions,
             settings_dirty: false,
-            placement: window::placement(hwnd, settings.placement),
+            placement: initial_placement,
+            always_on_top,
+            compact_mode,
+            minimize_to_tray,
+            hidden_to_tray: false,
+            requested_tab: args.requested_tab,
+            uia: uia::Controller::default(),
         };
+        app.performance.set_refresh(settings.refresh);
         app.measure_controls()?;
         app.layout();
         app.update_sampling();
@@ -113,8 +197,14 @@ impl App {
         if let Some(graphics) = &mut self.graphics {
             self.chrome.measure(graphics, self.language)?;
             self.processes.measure_controls(graphics, self.language)?;
+            self.performance.measure_controls(graphics, self.language)?;
             self.search
                 .update_font(self.geometry.dpi, graphics.variable_font());
+            if let Some(palette) = &mut self.palette {
+                palette
+                    .edit
+                    .update_font(self.geometry.dpi, graphics.variable_font());
+            }
         }
         Ok(())
     }
@@ -122,14 +212,25 @@ impl App {
     fn layout(&mut self) {
         let (width, height) = self.geometry.size;
         let dpi = self.geometry.dpi;
-        self.chrome
-            .layout(dpi.dips(width as i32), dpi.dips(height as i32));
+        let width_dips = dpi.dips(width as i32);
+        let height_dips = dpi.dips(height as i32);
+        self.chrome.layout(width_dips, height_dips);
         self.processes.layout(self.chrome.view, dpi);
         self.performance.layout(self.chrome.view, dpi);
-        self.search.place(self.chrome.search, dpi);
+        self.compact
+            .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
+        if !self.compact_mode {
+            self.search.place(self.chrome.search, dpi);
+        }
+        if let Some(palette) = &mut self.palette {
+            palette.layout(width_dips, height_dips, dpi);
+        }
     }
 
     fn view_mut(&mut self) -> &mut dyn View {
+        if self.compact_mode {
+            return &mut self.compact;
+        }
         match self.tab {
             Tab::Processes => &mut self.processes,
             Tab::Performance => &mut self.performance,
@@ -138,7 +239,7 @@ impl App {
 
     fn request_paint(&mut self) {
         self.dirty = true;
-        if !self.geometry.minimized {
+        if !self.geometry.minimized && !self.hidden_to_tray {
             window::invalidate(self.hwnd);
         }
     }
@@ -147,7 +248,29 @@ impl App {
         self.presented
     }
     pub fn search_has_focus(&self) -> bool {
-        self.search.has_focus()
+        !self.compact_mode && self.search.has_focus()
+    }
+    pub fn is_compact(&self) -> bool {
+        self.compact_mode
+    }
+    pub fn always_on_top(&self) -> bool {
+        self.always_on_top
+    }
+    pub fn language(&self) -> Language {
+        self.language
+    }
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+    pub fn numbers(&self) -> NumberFormat {
+        self.numbers.clone()
+    }
+    pub fn self_cpu_percent(&self) -> Option<f32> {
+        let pid = std::process::id();
+        self.snapshot
+            .as_ref()
+            .and_then(|snap| snap.process(pid))
+            .map(|p| p.cpu_percent)
     }
 
     fn paint_context(&self) -> PaintContext<'_> {
@@ -160,7 +283,11 @@ impl App {
     }
 
     pub fn paint(&mut self) {
-        if !self.dirty || self.geometry.minimized || self.snapshot.is_none() {
+        if !self.dirty
+            || self.geometry.minimized
+            || self.hidden_to_tray
+            || (self.snapshot.is_none() && self.palette.is_none())
+        {
             return;
         }
         self.dirty = false;
@@ -203,14 +330,25 @@ impl App {
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
         };
-        let view: &dyn View = match self.tab {
-            Tab::Processes => &self.processes,
-            Tab::Performance => &self.performance,
+        let compact_mode = self.compact_mode;
+        let view: &dyn View = if compact_mode {
+            &self.compact
+        } else {
+            match self.tab {
+                Tab::Processes => &self.processes,
+                Tab::Performance => &self.performance,
+            }
         };
         if let Some(graphics) = &mut self.graphics {
             graphics.frame(self.theme.background, |graphics| {
-                self.chrome.paint(graphics, &context, &status)?;
-                view.paint(graphics, &context)
+                if !compact_mode {
+                    self.chrome.paint(graphics, &context, &status)?;
+                }
+                view.paint(graphics, &context)?;
+                if let Some(palette) = &self.palette {
+                    palette.paint(graphics, &context)?;
+                }
+                Ok(())
             })?;
             self.presented = true;
         }
@@ -219,10 +357,12 @@ impl App {
 
     pub fn on_geometry(&mut self) {
         let next = window::geometry(self.hwnd);
-        let placement = window::placement(self.hwnd, self.placement);
-        if self.placement != placement {
-            self.placement = placement;
-            self.schedule_save();
+        if !self.compact_mode && !self.hidden_to_tray {
+            let placement = window::placement(self.hwnd, self.placement);
+            if self.placement != placement {
+                self.placement = placement;
+                self.schedule_save();
+            }
         }
         if next == self.geometry {
             return;
@@ -255,6 +395,7 @@ impl App {
         self.layout();
         self.prioritize_visible();
         self.request_paint();
+        self.sync_uia(false);
     }
 
     pub fn on_setting_change(&mut self) {
@@ -272,8 +413,12 @@ impl App {
                 graphics.clear_theme_cache();
             }
             self.search.invalidate();
+            if let Some(palette) = &self.palette {
+                palette.edit.invalidate();
+            }
         }
         self.request_paint();
+        self.sync_uia(false);
     }
 
     pub fn on_snapshot(&mut self) {
@@ -290,56 +435,88 @@ impl App {
         let gpu = self.processes.gpu_available();
         self.performance.on_snapshot(Arc::clone(&snapshot));
         self.processes.on_snapshot(Arc::clone(&snapshot));
+        self.compact.on_snapshot(Arc::clone(&snapshot));
         if gpu != self.processes.gpu_available() {
             self.processes.layout(self.chrome.view, self.geometry.dpi);
             self.update_sampling();
         }
+        self.update_tray(&snapshot);
+        let full = snapshot.mode == SamplingMode::Full;
         self.snapshot = Some(snapshot);
+        if full && let Some(pid) = self.actions.select_pid.take() {
+            self.select_pid(pid);
+        }
         self.prioritize_visible();
         self.request_paint();
+        self.sync_uia(false);
+    }
+
+    fn update_tray(&mut self, snapshot: &Snapshot) {
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        let mut cpu_buf = [0.0_f32; TRAY_SAMPLES];
+        let history = self.performance.history();
+        let range = history.cpu_total().fill_window(
+            history.total_samples(),
+            &mut cpu_buf,
+            from_centi_percent,
+        );
+        let fallback = [snapshot.system.cpu.total_percent];
+        let samples = if range.is_empty() {
+            &fallback[..]
+        } else {
+            &cpu_buf[range]
+        };
+        let used = used_memory(&snapshot.system);
+        let total = snapshot.system.memory.physical_total;
+        let mem_pct = if total > 0 {
+            (used as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        tray.update(
+            samples,
+            snapshot.system.cpu.total_percent,
+            mem_pct,
+            self.theme.graphs[0],
+            self.language,
+            &self.numbers,
+        );
     }
 
     fn update_sampling(&self) {
-        let minimized = self.geometry.minimized;
-        // Signature checks cost CPU and memory: run them only while the column is on screen.
+        let inactive = self.geometry.minimized || self.hidden_to_tray;
+        let show_processes = !inactive && !self.compact_mode && self.tab == Tab::Processes;
         self.sampler.set_signatures_enabled(
-            !minimized
-                && self.tab == Tab::Processes
-                && self
-                    .processes
-                    .state
-                    .columns
-                    .iter()
-                    .any(|column| column.column == Column::Signature && column.visible),
+            show_processes && self.processes.column_visible(Column::Signature),
         );
-        self.sampler.set_mode(if minimized {
+        self.sampler
+            .set_process_gpu(show_processes && self.processes.column_visible(Column::Gpu));
+        self.sampler
+            .set_cpu_frequency(!inactive && !self.compact_mode && self.tab == Tab::Performance);
+        self.sampler.set_mode(if inactive {
             SamplingMode::SystemOnly
         } else {
             SamplingMode::Full
         });
         self.sampler
             .set_interval(self.refresh.interval().map(|duration| {
-                if minimized {
+                if inactive {
                     duration.max(MINIMIZED_REFRESH)
                 } else {
                     duration
                 }
             }));
-        self.sampler.set_process_gpu(
-            !minimized
-                && self.tab == Tab::Processes
-                && self.processes.gpu_available()
-                && self
-                    .processes
-                    .state
-                    .columns
-                    .iter()
-                    .any(|column| column.column == Column::Gpu && column.visible),
-        );
     }
 
     fn prioritize_visible(&self) {
-        let keys = if !self.geometry.minimized && self.tab == Tab::Processes {
+        let inactive = self.geometry.minimized || self.hidden_to_tray;
+        let keys = if inactive {
+            Vec::new()
+        } else if self.compact_mode {
+            self.compact.visible_process_keys()
+        } else if self.tab == Tab::Processes {
             self.processes.visible_process_keys()
         } else {
             Vec::new()
@@ -364,6 +541,10 @@ impl App {
             sort: self.processes.state.sort,
             columns: self.processes.state.columns.clone(),
             refresh: self.refresh,
+            skip_end_task_confirmation: self.actions.skip_confirmation,
+            always_on_top: self.always_on_top,
+            compact_mode: self.compact_mode,
+            minimize_to_tray: self.minimize_to_tray,
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -371,17 +552,218 @@ impl App {
     }
 
     pub fn on_close(&mut self) {
-        self.placement = window::placement(self.hwnd, self.placement);
+        if !self.compact_mode && !self.hidden_to_tray {
+            self.placement = window::placement(self.hwnd, self.placement);
+        }
+    }
+
+    pub fn on_destroy(&mut self) {
+        self.uia.disconnect();
+        self.tray = None;
+    }
+
+    pub fn on_taskbar_created(&mut self) {
+        if let Some(tray) = &mut self.tray {
+            tray.readd();
+        }
+    }
+
+    pub fn hide_to_tray(&mut self) {
+        if !self.minimize_to_tray || self.hidden_to_tray {
+            return;
+        }
+        self.hidden_to_tray = true;
+        window::hide_window(self.hwnd);
+        self.update_sampling();
+    }
+
+    pub fn restore_from_tray(&mut self) {
+        let was_hidden = self.hidden_to_tray || self.geometry.minimized;
+        self.hidden_to_tray = false;
+        window::restore_and_activate(self.hwnd);
+        self.geometry = window::geometry(self.hwnd);
+        if was_hidden {
+            self.update_sampling();
+            self.sampler.sample_now();
+        }
+        self.request_paint();
+    }
+
+    pub fn on_forwarded_select_pid(&mut self, pid: u32) {
+        if self.compact_mode {
+            self.toggle_compact_mode();
+        }
+        if !self.select_pid(pid) {
+            self.actions.select_pid = Some(pid);
+            self.sampler.sample_now();
+        }
+    }
+
+    pub fn on_forwarded_tab(&mut self, tab: RequestedTab) {
+        self.requested_tab = Some(tab);
+        self.execute(Command::SwitchTab(tab.into_tab()));
+    }
+
+    #[allow(dead_code)]
+    pub fn requested_tab(&self) -> Option<RequestedTab> {
+        self.requested_tab
     }
 
     pub fn on_search_change(&mut self) {
         if self.processes.set_filter(self.search.text()) {
             self.prioritize_visible();
             self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    pub fn palette_is_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    fn open_palette(&mut self, input: Option<&str>) {
+        if self.actions.picking {
+            return;
+        }
+        if self.palette.is_none() {
+            let mut palette = match Palette::new(self.hwnd, self.language, self.search_has_focus())
+            {
+                Ok(palette) => palette,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return;
+                }
+            };
+            let (width, height) = self.geometry.size;
+            let dpi = self.geometry.dpi;
+            palette.edit.update_font(
+                dpi,
+                self.graphics.as_ref().is_some_and(Graphics::variable_font),
+            );
+            palette.layout(dpi.dips(width as i32), dpi.dips(height as i32), dpi);
+            self.palette = Some(palette);
+        }
+        if let Some(palette) = &self.palette {
+            if let Some(input) = input {
+                palette.edit.set_text(input);
+            }
+            palette.edit.focus();
+        }
+        self.on_palette_change();
+    }
+
+    pub fn dismiss_palette(&mut self, restore_focus: bool) {
+        if let Some(palette) = self.palette.take() {
+            let restore_search = palette.restore_search_focus && !self.compact_mode;
+            drop(palette);
+            if restore_focus {
+                if restore_search {
+                    self.search.focus();
+                } else {
+                    window::focus(self.hwnd);
+                }
+            }
+            self.request_paint();
+        }
+    }
+
+    pub fn on_palette_blur(&mut self) {
+        if self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| !palette.edit.has_focus())
+        {
+            self.dismiss_palette(false);
+        }
+    }
+
+    pub fn on_palette_change(&mut self) {
+        let context = PaintContext {
+            theme: &self.theme,
+            language: self.language,
+            numbers: &self.numbers,
+            dpi: self.geometry.dpi,
+        };
+        if let Some(palette) = &mut self.palette
+            && palette.refresh(self.processes.snapshot().map(Arc::as_ref), &context)
+        {
+            self.request_paint();
+        }
+    }
+
+    pub fn move_palette_selection(&mut self, delta: isize) {
+        if let Some(palette) = &mut self.palette {
+            palette.move_selection(delta);
+            self.request_paint();
+        }
+    }
+
+    pub fn accept_palette_selection(&mut self) {
+        self.on_palette_change();
+        if let Some(action) = self.palette.as_mut().and_then(Palette::take_selection) {
+            self.run_palette_action(action);
+        }
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction) {
+        if matches!(action, PaletteAction::PromptPort) {
+            self.open_palette(Some("port "));
+            return;
+        }
+        self.dismiss_palette(true);
+        match action {
+            PaletteAction::Command(command) => {
+                let tab = match command {
+                    Command::SwitchTab(tab) => Some(tab),
+                    Command::TogglePerCoreCpu => Some(Tab::Performance),
+                    Command::SetMode(_)
+                    | Command::FocusTable
+                    | Command::FocusSearch
+                    | Command::ClearSearch => Some(Tab::Processes),
+                    command
+                        if command.is_process_action()
+                            && command != Command::RestartAsAdministrator =>
+                    {
+                        Some(Tab::Processes)
+                    }
+                    _ => None,
+                };
+                if let Some(tab) = tab {
+                    if self.compact_mode {
+                        self.toggle_compact_mode();
+                    }
+                    self.execute(Command::SwitchTab(tab));
+                }
+                self.execute(command);
+            }
+            PaletteAction::Select(key) => {
+                if self
+                    .processes
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.process(key.pid))
+                    .is_some_and(|process| process.key == key)
+                {
+                    self.select_pid(key.pid);
+                }
+            }
+            PaletteAction::SelectOwner(pid) => self.on_forwarded_select_pid(pid),
+            PaletteAction::EndMatches(keys) => {
+                if let Some(selection) = self
+                    .processes
+                    .snapshot()
+                    .and_then(|snapshot| Selection::from_keys(Arc::clone(snapshot), &keys))
+                {
+                    self.execute_menu(Command::EndTask, Some(selection));
+                }
+            }
+            PaletteAction::PromptPort => {}
         }
     }
 
     pub fn start_search_with_char(&mut self, wparam: WPARAM, lparam: LPARAM) {
+        if !self.search_has_focus() && self.handle_performance_char(wparam) {
+            return;
+        }
         if !self.search_has_focus() {
             self.execute(Command::FocusSearch);
             self.search.select_all();
@@ -389,7 +771,39 @@ impl App {
         self.search.forward_char(wparam, lparam);
     }
 
+    fn handle_performance_char(&mut self, wparam: WPARAM) -> bool {
+        if self.tab == Tab::Performance
+            && matches!(wparam, 0x43 | 0x63)
+            && self.performance.is_cpu_selected()
+        {
+            self.execute(Command::TogglePerCoreCpu);
+            return true;
+        }
+        false
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) {
+        if self.actions.picking {
+            return;
+        }
+        if let Some(palette) = &mut self.palette {
+            if let MouseEvent::Down(point, _) = event {
+                if let Some(action) = palette.take_clicked(point) {
+                    self.run_palette_action(action);
+                } else if !palette.panel_bounds().contains(point) {
+                    self.dismiss_palette(true);
+                }
+            }
+            return;
+        }
+        if self.compact_mode {
+            if matches!(event, MouseEvent::Down(_, _)) {
+                window::focus(self.hwnd);
+            }
+            let response = self.compact.mouse(event);
+            self.apply_response(response);
+            return;
+        }
         if let MouseEvent::Down(point, _) = event {
             window::focus(self.hwnd);
             if let Some(tab) = self.chrome.tab_at(point) {
@@ -426,8 +840,20 @@ impl App {
         if response.changed {
             self.request_paint();
         }
+        if response.changed || response.visible_changed {
+            self.sync_uia(false);
+        }
         if let Some(command) = response.command {
             self.execute(command);
+        }
+    }
+
+    fn overflow_state(&self) -> OverflowState {
+        OverflowState {
+            always_on_top: self.always_on_top,
+            compact_mode: self.compact_mode,
+            minimize_to_tray: self.minimize_to_tray,
+            ifeo: ifeo::query_status(),
         }
     }
 
@@ -436,7 +862,8 @@ impl App {
             x: self.chrome.overflow.right,
             y: self.chrome.overflow.bottom,
         };
-        if let Some(menu) = Menu::overflow(self.refresh, &self.paint_context()) {
+        let state = self.overflow_state();
+        if let Some(menu) = Menu::overflow(self.refresh, &state, &self.paint_context()) {
             self.queue_menu(
                 menu,
                 window::client_to_screen(self.hwnd, point, self.geometry.dpi),
@@ -445,14 +872,22 @@ impl App {
     }
 
     pub fn context_menu(&mut self, screen: POINT) {
-        if self.tab != Tab::Processes {
+        if self.palette_is_open() {
             return;
         }
-        if screen.x == -1 && screen.y == -1 {
+        if self.compact_mode {
+            let state = self.overflow_state();
+            if let Some(menu) = Menu::overflow(self.refresh, &state, &self.paint_context()) {
+                self.queue_menu(menu, screen);
+            }
             return;
         }
-        let point = window::screen_to_client(self.hwnd, screen, self.geometry.dpi);
-        if self.processes.header_contains(point) {
+        if self.tab != Tab::Processes || self.actions.picking {
+            return;
+        }
+        let mouse = (screen.x != -1 || screen.y != -1)
+            .then(|| window::screen_to_client(self.hwnd, screen, self.geometry.dpi));
+        if mouse.is_some_and(|point| self.processes.header_contains(point)) {
             if let Some(menu) = Menu::columns(
                 &self.processes.state.columns,
                 self.processes.gpu_available(),
@@ -460,19 +895,196 @@ impl App {
             ) {
                 self.queue_menu(menu, screen);
             }
-        } else if self.processes.table.context_select(point) {
+        } else if let Some(point) = self.processes.context_target(mouse) {
             window::focus(self.hwnd);
             self.request_paint();
+            if let Some(selection) = Selection::from_view(&self.processes)
+                && let Some(menu) = Menu::process_actions(&selection, &self.paint_context())
+            {
+                self.pending_menu = Some(PendingMenu {
+                    menu,
+                    point: window::client_to_screen(self.hwnd, point, self.geometry.dpi),
+                    selection: Some(selection),
+                });
+                window::post_menu(self.hwnd);
+            }
         }
     }
 
     fn queue_menu(&mut self, menu: Menu, screen: POINT) {
-        self.pending_menu = Some((menu, screen));
+        self.pending_menu = Some(PendingMenu {
+            menu,
+            point: screen,
+            selection: None,
+        });
         window::post_menu(self.hwnd);
     }
 
-    pub fn take_menu(&mut self) -> Option<(Menu, POINT)> {
+    pub fn take_menu(&mut self) -> Option<PendingMenu> {
         self.pending_menu.take()
+    }
+
+    fn queue_dialog(&mut self, dialog: PendingDialog) {
+        self.pending_dialog = Some(dialog);
+        window::post_dialog(self.hwnd);
+    }
+
+    pub fn take_dialog(&mut self) -> Option<PendingDialog> {
+        self.pending_dialog.take()
+    }
+
+    fn toggle_compact_mode(&mut self) {
+        if !self.compact_mode {
+            self.placement = window::placement(self.hwnd, self.placement);
+            self.compact_mode = true;
+            window::set_compact_flag(true);
+            self.search.set_visible(false);
+            window::enter_compact_size(self.hwnd);
+            window::set_topmost(self.hwnd, true);
+        } else {
+            self.compact_mode = false;
+            window::set_compact_flag(false);
+            window::set_topmost(self.hwnd, self.always_on_top);
+            window::exit_compact_size(self.hwnd, self.placement);
+            self.search.set_visible(true);
+        }
+        self.geometry = window::geometry(self.hwnd);
+        if let Some(graphics) = &mut self.graphics
+            && let Err(error) = graphics.resize(self.geometry.size, self.geometry.dpi)
+        {
+            self.graphics = None;
+            self.presented = false;
+            if !gfx::is_device_lost(&error) {
+                eprintln!("{error}");
+            }
+        }
+        self.layout();
+        self.update_sampling();
+    }
+
+    pub fn execute_menu(&mut self, command: Command, selection: Option<Selection>) {
+        if let Some(selection) = selection
+            && command.is_process_action()
+            && command != Command::PickWindow
+        {
+            self.actions.queue(
+                self.hwnd,
+                Invocation {
+                    command,
+                    selection: Some(selection),
+                },
+            );
+        } else {
+            self.execute(command);
+        }
+    }
+
+    pub fn take_action_request(&mut self) -> Option<(actions_ui::Ui, Invocation, bool)> {
+        Some((
+            actions_ui::Ui {
+                hwnd: self.hwnd,
+                language: self.language,
+            },
+            self.actions.take_request()?,
+            self.actions.skip_confirmation,
+        ))
+    }
+
+    pub fn take_action_report(&mut self) -> Option<(actions_ui::Ui, actions_ui::Report)> {
+        Some((
+            actions_ui::Ui {
+                hwnd: self.hwnd,
+                language: self.language,
+            },
+            self.actions.take_report()?,
+        ))
+    }
+
+    pub fn apply_action_effect(&mut self, effect: Effect) {
+        if effect.skip_confirmation {
+            self.actions.skip_confirmation = true;
+            self.schedule_save();
+        }
+        if let Some(job) = effect.job {
+            self.actions.start(self.hwnd, job);
+        } else {
+            self.sampler.sample_now();
+        }
+    }
+
+    pub fn picker_active(&self) -> bool {
+        self.actions.picking
+    }
+
+    fn start_picker(&mut self) {
+        self.mouse(MouseEvent::Leave);
+        window::focus(self.hwnd);
+        window::capture(self.hwnd);
+        self.actions.picking = actions_ui::has_capture(self.hwnd);
+        if self.actions.picking {
+            actions_ui::crosshair();
+        }
+    }
+
+    pub fn finish_picker(&mut self, pick: bool) -> bool {
+        if !self.actions.picking {
+            return false;
+        }
+        let pid = pick.then(actions_ui::picked_pid).flatten();
+        self.actions.picking = false;
+        window::release_capture(self.hwnd);
+        actions_ui::reset_cursor();
+        if let Some(pid) = pid
+            && !self.select_pid(pid)
+        {
+            self.actions.select_pid = Some(pid);
+            self.sampler.sample_now();
+        }
+        true
+    }
+
+    pub fn capture_lost(&mut self) {
+        if !actions_ui::has_capture(self.hwnd) {
+            self.finish_picker(false);
+            self.mouse(MouseEvent::CaptureLost);
+        }
+    }
+
+    fn select_pid(&mut self, pid: u32) -> bool {
+        let Some(key) = self
+            .processes
+            .snapshot()
+            .and_then(|snapshot| snapshot.process(pid))
+            .map(|process| process.key)
+        else {
+            return false;
+        };
+        if self.compact_mode {
+            self.toggle_compact_mode();
+        }
+        self.execute(Command::SwitchTab(Tab::Processes));
+        if self.processes.state.mode != Mode::List
+            && !self
+                .processes
+                .table
+                .rows()
+                .iter()
+                .any(|row| row.key == Some(key))
+        {
+            self.execute(Command::SetMode(Mode::List));
+        }
+        let response = self.processes.table.select_process(key).or_else(|| {
+            self.search.clear();
+            self.processes.set_filter(String::new());
+            self.execute(Command::SetMode(Mode::List));
+            self.processes.table.select_process(key)
+        });
+        if let Some(response) = response {
+            self.apply_response(response);
+            window::focus(self.hwnd);
+            return true;
+        }
+        false
     }
 
     pub fn switch_tab(&mut self) {
@@ -485,10 +1097,46 @@ impl App {
 
     pub fn execute(&mut self, command: Command) {
         match command {
+            Command::OpenCommandPalette => {
+                if self.palette_is_open() {
+                    self.dismiss_palette(true);
+                } else {
+                    self.open_palette(None);
+                }
+                return;
+            }
+            Command::FindPortOwner(port) => {
+                self.open_palette(Some(&format!("port {port}")));
+                return;
+            }
+            Command::PickWindow => {
+                self.start_picker();
+                return;
+            }
+            command if command.is_process_action() => {
+                if self.tab == Tab::Processes && !self.compact_mode
+                    || command == Command::RestartAsAdministrator
+                {
+                    self.actions.queue(
+                        self.hwnd,
+                        Invocation {
+                            command,
+                            selection: Selection::from_view(&self.processes),
+                        },
+                    );
+                }
+                return;
+            }
             Command::SwitchTab(tab) if self.tab != tab => {
+                if self.tab == Tab::Processes
+                    && self.processes.mouse(MouseEvent::CaptureLost).changed
+                {
+                    window::release_capture(self.hwnd);
+                }
                 self.tab = tab;
                 let response = self.processes.mouse(MouseEvent::Leave);
                 self.apply_response(response);
+                let _ = self.performance.mouse(MouseEvent::Leave);
                 self.update_sampling();
             }
             Command::SetMode(mode) if self.processes.state.mode != mode => {
@@ -514,15 +1162,7 @@ impl App {
                 self.update_sampling();
             }
             Command::SetColumnWidth(column, width) => {
-                if let Some(setting) = self
-                    .processes
-                    .state
-                    .columns
-                    .iter_mut()
-                    .find(|setting| setting.column == column)
-                {
-                    setting.width = normalize_width(width);
-                }
+                self.processes.set_column_width(column, width);
                 self.processes.layout(self.chrome.view, self.geometry.dpi);
             }
             Command::MoveColumn(column, to) => {
@@ -535,6 +1175,7 @@ impl App {
             }
             Command::SetRefreshInterval(refresh) if self.refresh != refresh => {
                 self.refresh = refresh;
+                self.performance.set_refresh(refresh);
                 self.update_sampling();
             }
             Command::Pause => {
@@ -565,14 +1206,381 @@ impl App {
                 self.apply_response(response);
                 return;
             }
+            Command::TogglePerCoreCpu => {
+                if self.performance.toggle_per_core() {
+                    self.request_paint();
+                    self.sync_uia(false);
+                }
+                return;
+            }
             Command::CloseWindow => {
                 window::post_close(self.hwnd);
+                return;
+            }
+            Command::NewTask => {
+                self.queue_dialog(PendingDialog::NewTask);
+                return;
+            }
+            Command::RestartExplorer => {
+                explorer::restart_explorer();
+                return;
+            }
+            Command::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                window::set_topmost(self.hwnd, self.always_on_top || self.compact_mode);
+            }
+            Command::ToggleCompactMode => {
+                self.toggle_compact_mode();
+            }
+            Command::ToggleMinimizeToTray => {
+                self.minimize_to_tray = !self.minimize_to_tray;
+                window::set_minimize_to_tray_flag(self.minimize_to_tray);
+            }
+            Command::ToggleReplaceTaskManager => {
+                self.queue_dialog(PendingDialog::ReplaceTaskManager);
+                return;
+            }
+            Command::About => {
+                self.queue_dialog(PendingDialog::About);
                 return;
             }
             _ => return, // Commands implemented by the process actions, palette and integration tasks.
         }
         self.prioritize_visible();
         self.request_paint();
+        self.sync_uia(false);
         self.schedule_save();
+    }
+}
+
+// UI Automation integration (zero allocations until a UIA client sends WM_GETOBJECT).
+impl App {
+    pub fn on_get_object(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let hwnd = self.hwnd;
+        let search_hwnd = self.search.hwnd();
+        let tree = self.build_uia_tree();
+        self.uia
+            .handle_get_object(hwnd, search_hwnd, wparam, lparam, || tree)
+    }
+
+    pub fn on_focus_change(&mut self) {
+        self.sync_uia(true);
+    }
+
+    pub fn process_uia_actions(&mut self) {
+        if !self.uia.is_active() {
+            return;
+        }
+        let actions = self.uia.take_actions();
+        if actions.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut visible_changed = false;
+        for action in actions {
+            match action {
+                UiaAction::SelectTab(tab) => {
+                    self.execute(Command::SwitchTab(tab));
+                }
+                UiaAction::SelectMode(mode) => {
+                    self.execute(Command::SetMode(mode));
+                }
+                UiaAction::SortBy(column) => {
+                    self.execute(Command::SortBy(column));
+                }
+                UiaAction::OpenOverflow => {
+                    self.open_overflow();
+                }
+                UiaAction::SelectRow(key) => {
+                    if let Some(response) = self.processes.table.select_process(key) {
+                        window::focus(self.hwnd);
+                        self.apply_response(response);
+                    }
+                }
+                UiaAction::AddRowSelection(key) => {
+                    if self.processes.table.add_to_selection(key) {
+                        changed = true;
+                    }
+                }
+                UiaAction::RemoveRowSelection(key) => {
+                    if self.processes.table.remove_from_selection(key) {
+                        changed = true;
+                    }
+                }
+                UiaAction::SetExpanded(key, open) => {
+                    if self.processes.set_row_expanded(key, open) {
+                        changed = true;
+                        visible_changed = true;
+                    }
+                }
+                UiaAction::RealizeRow(row_id) => {
+                    let scrolled = match row_id {
+                        RowId::Process(key) => self.processes.table.ensure_row_visible(key),
+                        RowId::Section(section) => {
+                            self.processes.table.ensure_section_visible(section)
+                        }
+                    };
+                    if scrolled {
+                        changed = true;
+                        visible_changed = true;
+                    }
+                }
+                UiaAction::SelectResource(index) => {
+                    if self.performance.select_resource_index(index) {
+                        window::focus(self.hwnd);
+                        changed = true;
+                    }
+                }
+                UiaAction::SetPerCore(per_core) => {
+                    if self.performance.set_per_core(per_core) {
+                        changed = true;
+                    }
+                }
+                UiaAction::FocusSearch => {
+                    self.execute(Command::FocusSearch);
+                }
+                UiaAction::FocusTable => {
+                    window::focus(self.hwnd);
+                }
+            }
+        }
+        if visible_changed {
+            self.prioritize_visible();
+        }
+        if changed {
+            self.request_paint();
+        }
+        self.sync_uia(false);
+    }
+
+    fn sync_uia(&mut self, force_focus_event: bool) {
+        if !self.uia.is_active() {
+            return;
+        }
+        let tree = self.build_uia_tree();
+        self.uia.sync(|| tree, force_focus_event);
+    }
+
+    fn build_uia_tree(&self) -> UiaTree {
+        let context = self.paint_context();
+        let status = Status {
+            tab: self.tab,
+            refresh: self.refresh,
+            snapshot: self.snapshot.as_deref(),
+            matched_processes: (self.tab == Tab::Processes
+                && !self.processes.state.filter.trim().is_empty())
+            .then(|| self.processes.table.matched_processes()),
+            hover_overflow: self.hover_overflow,
+        };
+        let base_status = crate::chrome::status_text(&status, &context);
+        let refresh = crate::chrome::refresh_label(self.refresh, &context);
+        let status_text = if base_status.is_empty() {
+            refresh
+        } else {
+            format!("{base_status} · {refresh}")
+        };
+
+        let mut tree = UiaTree {
+            language: self.language,
+            dpi: self.geometry.dpi,
+            compact_mode: self.compact_mode,
+            tab: self.tab,
+            tabs: self.chrome.tab_rects(),
+            search_rect: self.chrome.search,
+            overflow_rect: self.chrome.overflow,
+            status_rect: self.chrome.status_rect(),
+            status_text,
+            mode: self.processes.state.mode,
+            mode_segments: self.processes.mode_segments(),
+            ..UiaTree::default()
+        };
+
+        if self.compact_mode {
+            let summary = self.compact.uia_summary(&context);
+            tree.compact_texts = summary.texts;
+            tree.compact_list_rect = summary.list_rect;
+            tree.compact_items = summary.items;
+            return tree;
+        }
+
+        match self.tab {
+            Tab::Processes => {
+                let table = &self.processes.table;
+                let snapshot = self.processes.snapshot().map(|s| s.as_ref());
+                let header_rect = table.header_rect();
+                let body_rect = table.body_rect();
+                tree.table_bounds = table.bounds();
+                tree.table_body = body_rect;
+                tree.table_header_rect = header_rect;
+                tree.focused_row = table.focus_key().map(RowId::Process);
+
+                let system = snapshot.map(|s| &s.system);
+                let io_rate = table.machine_io_rate();
+                tree.headers = table
+                    .column_headers()
+                    .map(|(col_index, column, raw_rect)| {
+                        let clipped = uia::clip_rect(raw_rect, header_rect);
+                        let offscreen = clipped.width() <= 0.0 || clipped.height() <= 0.0;
+                        UiaHeaderItem {
+                            column,
+                            col_index,
+                            name: crate::table::header_text(column, system, io_rate, &context)
+                                .into_owned(),
+                            rect: clipped,
+                            offscreen,
+                        }
+                    })
+                    .collect();
+
+                let rows = table.rows();
+                let selected_keys = table.selected_keys();
+                let visible_range = table.visible_rows();
+
+                tree.all_rows = rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row_index, row)| match row.kind {
+                        RowKind::Section(section) => {
+                            let key = match section {
+                                Section::Background => crate::strings::Key::BackgroundProcesses,
+                                Section::Windows => crate::strings::Key::WindowsProcesses,
+                            };
+                            Some(UiaRowSummary {
+                                id: RowId::Section(section),
+                                row_index,
+                                name: self.language.get(key).to_owned(),
+                                selected: false,
+                                expandable: false,
+                                open: false,
+                            })
+                        }
+                        RowKind::Process | RowKind::Group { .. } => {
+                            let key = row.key?;
+                            let process = snapshot.and_then(|snap| row.stats(snap))?;
+                            let name = crate::table::row_name_text(row, process, &self.numbers)
+                                .into_owned();
+                            Some(UiaRowSummary {
+                                id: RowId::Process(key),
+                                row_index,
+                                name,
+                                selected: selected_keys.contains(&key),
+                                expandable: row.expandable,
+                                open: row.open,
+                            })
+                        }
+                    })
+                    .collect();
+
+                tree.visible_rows = visible_range
+                    .filter_map(|row_index| {
+                        let row = rows.get(row_index)?;
+                        let raw_rect = table.row_rect(row_index);
+                        let clipped_row = uia::clip_rect(raw_rect, body_rect);
+                        match row.kind {
+                            RowKind::Section(section) => {
+                                let key = match section {
+                                    Section::Background => crate::strings::Key::BackgroundProcesses,
+                                    Section::Windows => crate::strings::Key::WindowsProcesses,
+                                };
+                                Some(UiaRow {
+                                    id: RowId::Section(section),
+                                    row_index,
+                                    name: self.language.get(key).to_owned(),
+                                    rect: clipped_row,
+                                    expandable: false,
+                                    open: false,
+                                    selected: false,
+                                    cells: Vec::new(),
+                                })
+                            }
+                            RowKind::Process | RowKind::Group { .. } => {
+                                let key = row.key?;
+                                let process = snapshot.and_then(|snap| row.stats(snap))?;
+                                let name = crate::table::row_name_text(row, process, &self.numbers)
+                                    .into_owned();
+                                let cells = tree
+                                    .headers
+                                    .iter()
+                                    .map(|header| {
+                                        let cell_raw = table
+                                            .cell_rect_for(header.col_index, raw_rect)
+                                            .unwrap_or(raw_rect);
+                                        let cell_clipped = uia::clip_rect(cell_raw, body_rect);
+                                        let text = if header.column == Column::Name {
+                                            name.clone()
+                                        } else {
+                                            crate::table::cell_text(
+                                                header.column,
+                                                row,
+                                                process,
+                                                &context,
+                                            )
+                                            .0
+                                            .into_owned()
+                                        };
+                                        UiaCell {
+                                            column: header.column,
+                                            text,
+                                            rect: cell_clipped,
+                                            offscreen: cell_clipped.width() <= 0.0
+                                                || cell_clipped.height() <= 0.0,
+                                        }
+                                    })
+                                    .collect();
+                                Some(UiaRow {
+                                    id: RowId::Process(key),
+                                    row_index,
+                                    name,
+                                    rect: clipped_row,
+                                    expandable: row.expandable,
+                                    open: row.open,
+                                    selected: selected_keys.contains(&key),
+                                    cells,
+                                })
+                            }
+                        }
+                    })
+                    .collect();
+            }
+            Tab::Performance => {
+                tree.sidebar_rect = self.performance.sidebar_bounds();
+                tree.perf_detail_rect = self.performance.detail_bounds();
+                let items = self.performance.resource_items(&context);
+                tree.selected_resource = items.iter().position(|item| item.2);
+                tree.resources = items
+                    .into_iter()
+                    .map(|(name, rect, selected, offscreen)| UiaResourceItem {
+                        name,
+                        rect,
+                        selected,
+                        offscreen,
+                    })
+                    .collect();
+                tree.cpu_toggle = self
+                    .performance
+                    .cpu_toggle_items(self.language)
+                    .map(|[a, b]| {
+                        [
+                            UiaCpuToggleItem {
+                                per_core: a.0,
+                                name: a.1,
+                                rect: a.2,
+                                selected: a.3,
+                            },
+                            UiaCpuToggleItem {
+                                per_core: b.0,
+                                name: b.1,
+                                rect: b.2,
+                                selected: b.3,
+                            },
+                        ]
+                    });
+                let (title, figures) = self.performance.detail_figures(&context);
+                tree.perf_detail_title = title;
+                tree.perf_figures = figures;
+            }
+        }
+
+        tree
     }
 }

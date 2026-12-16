@@ -1,0 +1,1412 @@
+//! Pure Rust UI Automation tree snapshot, navigation, hit-testing, and event diffing.
+#![allow(non_upper_case_globals)]
+
+use crate::{
+    commands::Tab,
+    metrics::{Dpi, Point, Rect},
+    strings::{Key, Language},
+    view_model::{Column, Mode, Section},
+};
+use rtm_core::model::ProcessKey;
+use windows::Win32::UI::Accessibility::{
+    ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+    ExpandCollapseState_LeafNode, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+    UIA_CONTROLTYPE_ID, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
+    UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UiaAppendRuntimeId, UiaRect,
+};
+
+/// Stable identity for a row in the process table (process/group or section header).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowId {
+    Process(ProcessKey),
+    Section(Section),
+}
+
+impl RowId {
+    pub(crate) fn automation_id(self) -> String {
+        match self {
+            Self::Process(key) => format!("row-{}-{}", key.pid, key.create_time),
+            Self::Section(Section::Background) => "section-background".to_owned(),
+            Self::Section(Section::Windows) => "section-windows".to_owned(),
+        }
+    }
+}
+
+/// Identifies a realized UI Automation fragment inside the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeId {
+    TabList,
+    TabItem(Tab),
+    SearchBox,
+    OverflowButton,
+    ModeSwitch,
+    ModeItem(Mode),
+    ProcessTable,
+    TableHeader,
+    HeaderItem(Column),
+    ProcessRow(RowId),
+    ProcessCell(RowId, Column),
+    StatusBar,
+    ResourceList,
+    ResourceItem(usize),
+    PerfDetails,
+    CpuGraphMode,
+    CpuGraphModeItem(bool),
+    PerfFigure(usize),
+    CompactText(usize),
+    CompactList,
+    CompactItem(usize),
+}
+
+/// Result of hit-testing a client DIP point against [`UiaTree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitResult {
+    /// The point landed on the native child `EDIT` search box.
+    SearchHwnd,
+    /// The point landed on a custom UIA fragment.
+    Node(NodeId),
+    /// The point landed on the window background.
+    Root,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaHeaderItem {
+    pub(crate) column: Column,
+    pub(crate) col_index: usize,
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) offscreen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaCell {
+    pub(crate) column: Column,
+    pub(crate) text: String,
+    pub(crate) rect: Rect,
+    pub(crate) offscreen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaRow {
+    pub(crate) id: RowId,
+    pub(crate) row_index: usize,
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) expandable: bool,
+    pub(crate) open: bool,
+    pub(crate) selected: bool,
+    pub(crate) cells: Vec<UiaCell>,
+}
+
+/// Lightweight summary of every row in the table (including off-viewport rows) for
+/// `IGridProvider::RowCount` and `IItemContainerProvider::FindItemByProperty`.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaRowSummary {
+    pub(crate) id: RowId,
+    pub(crate) row_index: usize,
+    pub(crate) name: String,
+    pub(crate) selected: bool,
+    pub(crate) expandable: bool,
+    pub(crate) open: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaResourceItem {
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+    pub(crate) offscreen: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaCpuToggleItem {
+    pub(crate) per_core: bool,
+    pub(crate) name: &'static str,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+}
+
+/// Immutable snapshot of the window's accessible UI tree. Built only when UIA is active.
+#[derive(Clone, Debug)]
+pub(crate) struct UiaTree {
+    pub(crate) language: Language,
+    pub(crate) dpi: Dpi,
+    pub(crate) compact_mode: bool,
+    pub(crate) tab: Tab,
+    pub(crate) tabs: [(Tab, Rect); 2],
+    pub(crate) search_rect: Rect,
+    pub(crate) overflow_rect: Rect,
+    pub(crate) status_rect: Rect,
+    pub(crate) status_text: String,
+    // Process view
+    pub(crate) mode: Mode,
+    pub(crate) mode_segments: [(Mode, Rect); 3],
+    pub(crate) table_bounds: Rect,
+    pub(crate) table_body: Rect,
+    pub(crate) table_header_rect: Rect,
+    pub(crate) headers: Vec<UiaHeaderItem>,
+    pub(crate) visible_rows: Vec<UiaRow>,
+    pub(crate) all_rows: Vec<UiaRowSummary>,
+    pub(crate) focused_row: Option<RowId>,
+    // Performance view
+    pub(crate) sidebar_rect: Rect,
+    pub(crate) resources: Vec<UiaResourceItem>,
+    pub(crate) selected_resource: Option<usize>,
+    pub(crate) perf_detail_rect: Rect,
+    pub(crate) perf_detail_title: String,
+    pub(crate) cpu_toggle: Option<[UiaCpuToggleItem; 2]>,
+    pub(crate) perf_figures: Vec<(String, Rect)>,
+    // Compact view
+    pub(crate) compact_texts: Vec<(String, Rect)>,
+    pub(crate) compact_list_rect: Rect,
+    pub(crate) compact_items: Vec<(String, Rect)>,
+}
+
+impl Default for UiaTree {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            dpi: Dpi::new(crate::metrics::DEFAULT_DPI),
+            compact_mode: false,
+            tab: Tab::Processes,
+            tabs: [
+                (Tab::Processes, Rect::default()),
+                (Tab::Performance, Rect::default()),
+            ],
+            search_rect: Rect::default(),
+            overflow_rect: Rect::default(),
+            status_rect: Rect::default(),
+            status_text: String::new(),
+            mode: Mode::App,
+            mode_segments: [
+                (Mode::App, Rect::default()),
+                (Mode::Tree, Rect::default()),
+                (Mode::List, Rect::default()),
+            ],
+            table_bounds: Rect::default(),
+            table_body: Rect::default(),
+            table_header_rect: Rect::default(),
+            headers: Vec::new(),
+            visible_rows: Vec::new(),
+            all_rows: Vec::new(),
+            focused_row: None,
+            sidebar_rect: Rect::default(),
+            resources: Vec::new(),
+            selected_resource: None,
+            perf_detail_rect: Rect::default(),
+            perf_detail_title: String::new(),
+            cpu_toggle: None,
+            perf_figures: Vec::new(),
+            compact_texts: Vec::new(),
+            compact_list_rect: Rect::default(),
+            compact_items: Vec::new(),
+        }
+    }
+}
+
+/// Property query parsed from a `VARIANT` for `IItemContainerProvider::FindItemByProperty`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PropertyQuery {
+    Any,
+    Name(String),
+    AutomationId(String),
+    IsSelected(bool),
+    Unsupported,
+}
+
+/// Selection delta calculated between two [`UiaTree`] snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SelectionDiff {
+    #[default]
+    None,
+    Single(RowId),
+    Invalidated {
+        focused: Option<RowId>,
+    },
+}
+
+/// Minimal set of UIA events to raise after updating from one [`UiaTree`] to the next.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeDiff {
+    pub(crate) root_structure_changed: bool,
+    pub(crate) tab_selected: Option<Tab>,
+    pub(crate) mode_selected: Option<Mode>,
+    pub(crate) table_structure_changed: bool,
+    pub(crate) expanded_changes: Vec<(RowId, bool)>,
+    pub(crate) row_selection_changed: SelectionDiff,
+    pub(crate) resource_list_structure_changed: bool,
+    pub(crate) resource_selected: Option<usize>,
+    pub(crate) perf_details_structure_changed: bool,
+    pub(crate) cpu_toggle_selected: Option<bool>,
+    pub(crate) status_text_changed: Option<(String, String)>,
+    pub(crate) focus_changed: Option<NodeId>,
+}
+
+impl UiaTree {
+    pub(crate) fn root_children(&self) -> Vec<NodeId> {
+        if self.compact_mode {
+            let mut children: Vec<NodeId> = (0..self.compact_texts.len())
+                .map(NodeId::CompactText)
+                .collect();
+            children.push(NodeId::CompactList);
+            return children;
+        }
+        match self.tab {
+            Tab::Processes => vec![
+                NodeId::TabList,
+                NodeId::SearchBox,
+                NodeId::OverflowButton,
+                NodeId::ModeSwitch,
+                NodeId::ProcessTable,
+                NodeId::StatusBar,
+            ],
+            Tab::Performance => vec![
+                NodeId::TabList,
+                NodeId::SearchBox,
+                NodeId::OverflowButton,
+                NodeId::ResourceList,
+                NodeId::PerfDetails,
+                NodeId::StatusBar,
+            ],
+        }
+    }
+
+    pub(crate) fn children(&self, node: NodeId) -> Vec<NodeId> {
+        match node {
+            NodeId::TabList => vec![
+                NodeId::TabItem(Tab::Processes),
+                NodeId::TabItem(Tab::Performance),
+            ],
+            NodeId::ModeSwitch => vec![
+                NodeId::ModeItem(Mode::App),
+                NodeId::ModeItem(Mode::Tree),
+                NodeId::ModeItem(Mode::List),
+            ],
+            NodeId::ProcessTable => {
+                let mut list = Vec::with_capacity(1 + self.visible_rows.len());
+                list.push(NodeId::TableHeader);
+                list.extend(self.visible_rows.iter().map(|r| NodeId::ProcessRow(r.id)));
+                list
+            }
+            NodeId::TableHeader => self
+                .headers
+                .iter()
+                .map(|h| NodeId::HeaderItem(h.column))
+                .collect(),
+            NodeId::ProcessRow(row_id) => self
+                .visible_row(row_id)
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|c| NodeId::ProcessCell(row_id, c.column))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            NodeId::ResourceList => (0..self.resources.len())
+                .map(NodeId::ResourceItem)
+                .collect(),
+            NodeId::PerfDetails => {
+                let mut list = Vec::with_capacity(
+                    usize::from(self.cpu_toggle.is_some()) + self.perf_figures.len(),
+                );
+                if self.cpu_toggle.is_some() {
+                    list.push(NodeId::CpuGraphMode);
+                }
+                list.extend((0..self.perf_figures.len()).map(NodeId::PerfFigure));
+                list
+            }
+            NodeId::CpuGraphMode => {
+                if self.cpu_toggle.is_some() {
+                    vec![
+                        NodeId::CpuGraphModeItem(false),
+                        NodeId::CpuGraphModeItem(true),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            NodeId::CompactList => (0..self.compact_items.len())
+                .map(NodeId::CompactItem)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Returns the parent fragment, or `None` when the parent is the window root.
+    pub(crate) fn parent(&self, node: NodeId) -> Option<NodeId> {
+        match node {
+            NodeId::TabList
+            | NodeId::SearchBox
+            | NodeId::OverflowButton
+            | NodeId::ModeSwitch
+            | NodeId::ProcessTable
+            | NodeId::StatusBar
+            | NodeId::ResourceList
+            | NodeId::PerfDetails
+            | NodeId::CompactText(_)
+            | NodeId::CompactList => None,
+            NodeId::TabItem(_) => Some(NodeId::TabList),
+            NodeId::ModeItem(_) => Some(NodeId::ModeSwitch),
+            NodeId::TableHeader | NodeId::ProcessRow(_) => Some(NodeId::ProcessTable),
+            NodeId::HeaderItem(_) => Some(NodeId::TableHeader),
+            NodeId::ProcessCell(row_id, _) => Some(NodeId::ProcessRow(row_id)),
+            NodeId::ResourceItem(_) => Some(NodeId::ResourceList),
+            NodeId::CpuGraphMode | NodeId::PerfFigure(_) => Some(NodeId::PerfDetails),
+            NodeId::CpuGraphModeItem(_) => Some(NodeId::CpuGraphMode),
+            NodeId::CompactItem(_) => Some(NodeId::CompactList),
+        }
+    }
+
+    pub(crate) fn first_child(&self, node: NodeId) -> Option<NodeId> {
+        self.children(node).into_iter().next()
+    }
+
+    pub(crate) fn last_child(&self, node: NodeId) -> Option<NodeId> {
+        self.children(node).into_iter().next_back()
+    }
+
+    pub(crate) fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let siblings = match self.parent(node) {
+            Some(parent) => self.children(parent),
+            None => self.root_children(),
+        };
+        let pos = siblings.iter().position(|&item| item == node)?;
+        siblings.get(pos + 1).copied()
+    }
+
+    pub(crate) fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
+        let siblings = match self.parent(node) {
+            Some(parent) => self.children(parent),
+            None => self.root_children(),
+        };
+        let pos = siblings.iter().position(|&item| item == node)?;
+        pos.checked_sub(1)
+            .and_then(|idx| siblings.get(idx).copied())
+    }
+
+    pub(crate) fn visible_row(&self, id: RowId) -> Option<&UiaRow> {
+        self.visible_rows.iter().find(|row| row.id == id)
+    }
+
+    pub(crate) fn row_summary(&self, id: RowId) -> Option<&UiaRowSummary> {
+        self.all_rows.iter().find(|row| row.id == id)
+    }
+
+    pub(crate) fn header_by_column(&self, column: Column) -> Option<&UiaHeaderItem> {
+        self.headers.iter().find(|h| h.column == column)
+    }
+
+    pub(crate) fn cell(&self, row_id: RowId, column: Column) -> Option<&UiaCell> {
+        self.visible_row(row_id)?
+            .cells
+            .iter()
+            .find(|c| c.column == column)
+    }
+
+    /// Returns the logical custom fragment that should report keyboard focus when the
+    /// main window holds Win32 focus.
+    pub(crate) fn focused_node(&self) -> Option<NodeId> {
+        if self.compact_mode {
+            return None;
+        }
+        match self.tab {
+            Tab::Processes => {
+                if let Some(row_id) = self.focused_row
+                    && self.visible_row(row_id).is_some()
+                {
+                    return Some(NodeId::ProcessRow(row_id));
+                }
+                Some(NodeId::ProcessTable)
+            }
+            Tab::Performance => {
+                if let Some(idx) = self.selected_resource
+                    && idx < self.resources.len()
+                {
+                    return Some(NodeId::ResourceItem(idx));
+                }
+                Some(NodeId::ResourceList)
+            }
+        }
+    }
+
+    pub(crate) fn hit_test(&self, point: Point) -> HitResult {
+        if self.compact_mode {
+            for (idx, (_, rect)) in self.compact_items.iter().enumerate() {
+                if rect.contains(point) {
+                    return HitResult::Node(NodeId::CompactItem(idx));
+                }
+            }
+            if self.compact_list_rect.contains(point) {
+                return HitResult::Node(NodeId::CompactList);
+            }
+            for (idx, (_, rect)) in self.compact_texts.iter().enumerate() {
+                if rect.contains(point) {
+                    return HitResult::Node(NodeId::CompactText(idx));
+                }
+            }
+            return HitResult::Root;
+        }
+
+        if self.search_rect.contains(point) {
+            return HitResult::SearchHwnd;
+        }
+        for &(tab, rect) in &self.tabs {
+            if rect.contains(point) {
+                return HitResult::Node(NodeId::TabItem(tab));
+            }
+        }
+        if self.overflow_rect.contains(point) {
+            return HitResult::Node(NodeId::OverflowButton);
+        }
+        if self.status_rect.contains(point) {
+            return HitResult::Node(NodeId::StatusBar);
+        }
+
+        match self.tab {
+            Tab::Processes => {
+                for &(mode, rect) in &self.mode_segments {
+                    if rect.contains(point) {
+                        return HitResult::Node(NodeId::ModeItem(mode));
+                    }
+                }
+                if self.table_header_rect.contains(point) {
+                    for header in &self.headers {
+                        if !header.offscreen && header.rect.contains(point) {
+                            return HitResult::Node(NodeId::HeaderItem(header.column));
+                        }
+                    }
+                    return HitResult::Node(NodeId::TableHeader);
+                }
+                if self.table_body.contains(point) {
+                    for row in &self.visible_rows {
+                        if row.rect.contains(point) {
+                            for cell in &row.cells {
+                                if !cell.offscreen && cell.rect.contains(point) {
+                                    return HitResult::Node(NodeId::ProcessCell(
+                                        row.id,
+                                        cell.column,
+                                    ));
+                                }
+                            }
+                            return HitResult::Node(NodeId::ProcessRow(row.id));
+                        }
+                    }
+                }
+                if self.table_bounds.contains(point) {
+                    return HitResult::Node(NodeId::ProcessTable);
+                }
+            }
+            Tab::Performance => {
+                if self.sidebar_rect.contains(point) {
+                    for (idx, item) in self.resources.iter().enumerate() {
+                        if !item.offscreen && item.rect.contains(point) {
+                            return HitResult::Node(NodeId::ResourceItem(idx));
+                        }
+                    }
+                    return HitResult::Node(NodeId::ResourceList);
+                }
+                if let Some(toggle) = &self.cpu_toggle {
+                    for item in toggle {
+                        if item.rect.contains(point) {
+                            return HitResult::Node(NodeId::CpuGraphModeItem(item.per_core));
+                        }
+                    }
+                }
+                for (idx, (_, rect)) in self.perf_figures.iter().enumerate() {
+                    if rect.contains(point) {
+                        return HitResult::Node(NodeId::PerfFigure(idx));
+                    }
+                }
+                if self.perf_detail_rect.contains(point) {
+                    return HitResult::Node(NodeId::PerfDetails);
+                }
+            }
+        }
+        HitResult::Root
+    }
+
+    pub(crate) fn control_type(&self, node: NodeId) -> UIA_CONTROLTYPE_ID {
+        match node {
+            NodeId::TabList | NodeId::ModeSwitch | NodeId::CpuGraphMode => UIA_TabControlTypeId,
+            NodeId::TabItem(_) | NodeId::ModeItem(_) | NodeId::CpuGraphModeItem(_) => {
+                UIA_TabItemControlTypeId
+            }
+            NodeId::SearchBox => windows::Win32::UI::Accessibility::UIA_EditControlTypeId,
+            NodeId::OverflowButton => UIA_ButtonControlTypeId,
+            NodeId::ProcessTable => UIA_DataGridControlTypeId,
+            NodeId::TableHeader => UIA_HeaderControlTypeId,
+            NodeId::HeaderItem(_) => UIA_HeaderItemControlTypeId,
+            NodeId::ProcessRow(RowId::Process(_)) => UIA_DataItemControlTypeId,
+            NodeId::ProcessRow(RowId::Section(_)) => UIA_GroupControlTypeId,
+            NodeId::ProcessCell(_, _) | NodeId::PerfFigure(_) | NodeId::CompactText(_) => {
+                UIA_TextControlTypeId
+            }
+            NodeId::StatusBar => UIA_StatusBarControlTypeId,
+            NodeId::ResourceList | NodeId::CompactList => UIA_ListControlTypeId,
+            NodeId::ResourceItem(_) | NodeId::CompactItem(_) => UIA_ListItemControlTypeId,
+            NodeId::PerfDetails => UIA_GroupControlTypeId,
+        }
+    }
+
+    pub(crate) fn name(&self, node: NodeId) -> String {
+        let lang = self.language;
+        match node {
+            NodeId::TabList => lang.get(Key::UiaTabs).to_owned(),
+            NodeId::TabItem(Tab::Processes) => lang.get(Key::Processes).to_owned(),
+            NodeId::TabItem(Tab::Performance) => lang.get(Key::Performance).to_owned(),
+            NodeId::SearchBox => lang.get(Key::Search).to_owned(),
+            NodeId::OverflowButton => lang.get(Key::UiaMoreOptions).to_owned(),
+            NodeId::ModeSwitch => lang.get(Key::UiaViewMode).to_owned(),
+            NodeId::ModeItem(mode) => lang.get(mode.label()).to_owned(),
+            NodeId::ProcessTable => lang.get(Key::Processes).to_owned(),
+            NodeId::TableHeader => lang.get(Key::UiaColumnHeaders).to_owned(),
+            NodeId::HeaderItem(col) => self
+                .header_by_column(col)
+                .map(|h| h.name.clone())
+                .unwrap_or_else(|| lang.get(col.label()).to_owned()),
+            NodeId::ProcessRow(row_id) => self
+                .visible_row(row_id)
+                .map(|r| r.name.clone())
+                .or_else(|| self.row_summary(row_id).map(|r| r.name.clone()))
+                .unwrap_or_default(),
+            NodeId::ProcessCell(row_id, col) => self
+                .cell(row_id, col)
+                .map(|c| c.text.clone())
+                .unwrap_or_default(),
+            NodeId::StatusBar => self.status_text.clone(),
+            NodeId::ResourceList => lang.get(Key::UiaResources).to_owned(),
+            NodeId::ResourceItem(idx) => self
+                .resources
+                .get(idx)
+                .map(|r| r.name.clone())
+                .unwrap_or_default(),
+            NodeId::PerfDetails => self.perf_detail_title.clone(),
+            NodeId::CpuGraphMode => lang.get(Key::UiaGraphView).to_owned(),
+            NodeId::CpuGraphModeItem(per_core) => self
+                .cpu_toggle
+                .as_ref()
+                .and_then(|t| t.iter().find(|item| item.per_core == per_core))
+                .map(|item| item.name.to_owned())
+                .unwrap_or_else(|| {
+                    lang.get(if per_core {
+                        Key::LogicalProcessors
+                    } else {
+                        Key::Overall
+                    })
+                    .to_owned()
+                }),
+            NodeId::PerfFigure(idx) => self
+                .perf_figures
+                .get(idx)
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default(),
+            NodeId::CompactText(idx) => self
+                .compact_texts
+                .get(idx)
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default(),
+            NodeId::CompactList => lang.get(Key::UiaTopProcesses).to_owned(),
+            NodeId::CompactItem(idx) => self
+                .compact_items
+                .get(idx)
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn automation_id(&self, node: NodeId) -> String {
+        match node {
+            NodeId::TabList => "TabList".to_owned(),
+            NodeId::TabItem(Tab::Processes) => "TabProcesses".to_owned(),
+            NodeId::TabItem(Tab::Performance) => "TabPerformance".to_owned(),
+            NodeId::SearchBox => "SearchBox".to_owned(),
+            NodeId::OverflowButton => "OverflowButton".to_owned(),
+            NodeId::ModeSwitch => "ModeSwitch".to_owned(),
+            NodeId::ModeItem(mode) => format!("Mode_{}", mode.id()),
+            NodeId::ProcessTable => "ProcessTable".to_owned(),
+            NodeId::TableHeader => "TableHeader".to_owned(),
+            NodeId::HeaderItem(col) => format!("Header_{}", col.id()),
+            NodeId::ProcessRow(row_id) => row_id.automation_id(),
+            NodeId::ProcessCell(row_id, col) => format!("{}_{}", row_id.automation_id(), col.id()),
+            NodeId::StatusBar => "StatusBar".to_owned(),
+            NodeId::ResourceList => "ResourceList".to_owned(),
+            NodeId::ResourceItem(idx) => format!("Resource_{idx}"),
+            NodeId::PerfDetails => "PerformanceDetails".to_owned(),
+            NodeId::CpuGraphMode => "CpuGraphMode".to_owned(),
+            NodeId::CpuGraphModeItem(false) => "CpuGraphOverall".to_owned(),
+            NodeId::CpuGraphModeItem(true) => "CpuGraphLogical".to_owned(),
+            NodeId::PerfFigure(idx) => format!("PerfFigure_{idx}"),
+            NodeId::CompactText(idx) => format!("CompactSummary_{idx}"),
+            NodeId::CompactList => "CompactTopProcesses".to_owned(),
+            NodeId::CompactItem(idx) => format!("CompactProcess_{idx}"),
+        }
+    }
+
+    pub(crate) fn dip_rect(&self, node: NodeId) -> Rect {
+        match node {
+            NodeId::TabList => union_rect(self.tabs[0].1, self.tabs[1].1),
+            NodeId::TabItem(tab) => self
+                .tabs
+                .iter()
+                .find(|&&(t, _)| t == tab)
+                .map_or(Rect::default(), |&(_, rect)| rect),
+            NodeId::SearchBox => self.search_rect,
+            NodeId::OverflowButton => self.overflow_rect,
+            NodeId::ModeSwitch => union_rect(
+                union_rect(self.mode_segments[0].1, self.mode_segments[1].1),
+                self.mode_segments[2].1,
+            ),
+            NodeId::ModeItem(mode) => self
+                .mode_segments
+                .iter()
+                .find(|&&(m, _)| m == mode)
+                .map_or(Rect::default(), |&(_, rect)| rect),
+            NodeId::ProcessTable => self.table_bounds,
+            NodeId::TableHeader => self.table_header_rect,
+            NodeId::HeaderItem(col) => self
+                .header_by_column(col)
+                .map_or(Rect::default(), |h| h.rect),
+            NodeId::ProcessRow(row_id) => {
+                self.visible_row(row_id).map_or(Rect::default(), |r| r.rect)
+            }
+            NodeId::ProcessCell(row_id, col) => {
+                self.cell(row_id, col).map_or(Rect::default(), |c| c.rect)
+            }
+            NodeId::StatusBar => self.status_rect,
+            NodeId::ResourceList => self.sidebar_rect,
+            NodeId::ResourceItem(idx) => self
+                .resources
+                .get(idx)
+                .map_or(Rect::default(), |r| clip_rect(r.rect, self.sidebar_rect)),
+            NodeId::PerfDetails => self.perf_detail_rect,
+            NodeId::CpuGraphMode => self
+                .cpu_toggle
+                .as_ref()
+                .map_or(Rect::default(), |t| union_rect(t[0].rect, t[1].rect)),
+            NodeId::CpuGraphModeItem(per_core) => self
+                .cpu_toggle
+                .as_ref()
+                .and_then(|t| t.iter().find(|item| item.per_core == per_core))
+                .map_or(Rect::default(), |item| item.rect),
+            NodeId::PerfFigure(idx) => self
+                .perf_figures
+                .get(idx)
+                .map_or(Rect::default(), |&(_, rect)| rect),
+            NodeId::CompactText(idx) => self
+                .compact_texts
+                .get(idx)
+                .map_or(Rect::default(), |&(_, rect)| rect),
+            NodeId::CompactList => self.compact_list_rect,
+            NodeId::CompactItem(idx) => self
+                .compact_items
+                .get(idx)
+                .map_or(Rect::default(), |&(_, rect)| rect),
+        }
+    }
+
+    pub(crate) fn is_offscreen(&self, node: NodeId) -> bool {
+        match node {
+            NodeId::HeaderItem(col) => self.header_by_column(col).is_none_or(|h| h.offscreen),
+            NodeId::ProcessRow(row_id) => self.visible_row(row_id).is_none(),
+            NodeId::ProcessCell(row_id, col) => self.cell(row_id, col).is_none_or(|c| c.offscreen),
+            NodeId::ResourceItem(idx) => self.resources.get(idx).is_none_or(|r| r.offscreen),
+            _ => {
+                let rect = self.dip_rect(node);
+                rect.width() <= 0.0 || rect.height() <= 0.0
+            }
+        }
+    }
+
+    pub(crate) fn is_keyboard_focusable(&self, node: NodeId) -> bool {
+        matches!(
+            node,
+            NodeId::TabItem(_)
+                | NodeId::OverflowButton
+                | NodeId::ModeItem(_)
+                | NodeId::ProcessTable
+                | NodeId::ProcessRow(RowId::Process(_))
+                | NodeId::ResourceList
+                | NodeId::ResourceItem(_)
+                | NodeId::CpuGraphModeItem(_)
+        )
+    }
+
+    pub(crate) fn is_selected(&self, node: NodeId) -> bool {
+        match node {
+            NodeId::TabItem(tab) => self.tab == tab,
+            NodeId::ModeItem(mode) => self.mode == mode,
+            NodeId::ProcessRow(row_id) => self
+                .visible_row(row_id)
+                .map(|r| r.selected)
+                .or_else(|| self.row_summary(row_id).map(|r| r.selected))
+                .unwrap_or(false),
+            NodeId::ResourceItem(idx) => self.resources.get(idx).is_some_and(|r| r.selected),
+            NodeId::CpuGraphModeItem(per_core) => self
+                .cpu_toggle
+                .as_ref()
+                .and_then(|t| t.iter().find(|item| item.per_core == per_core))
+                .is_some_and(|item| item.selected),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn expand_collapse_state(&self, row_id: RowId) -> ExpandCollapseState {
+        let Some(row) = self.visible_row(row_id) else {
+            return self
+                .row_summary(row_id)
+                .map_or(ExpandCollapseState_LeafNode, |r| {
+                    if !r.expandable {
+                        ExpandCollapseState_LeafNode
+                    } else if r.open {
+                        ExpandCollapseState_Expanded
+                    } else {
+                        ExpandCollapseState_Collapsed
+                    }
+                });
+        };
+        if !row.expandable {
+            ExpandCollapseState_LeafNode
+        } else if row.open {
+            ExpandCollapseState_Expanded
+        } else {
+            ExpandCollapseState_Collapsed
+        }
+    }
+
+    /// Searches `all_rows` starting after `start_after` (if any) for the first row matching
+    /// `query`. Returns `(row_id, is_currently_visible)`.
+    pub(crate) fn find_row_by_property(
+        &self,
+        start_after: Option<RowId>,
+        property_id: UIA_PROPERTY_ID,
+        query: &PropertyQuery,
+    ) -> Option<(RowId, bool)> {
+        let start_index = match start_after {
+            Some(id) => self.all_rows.iter().position(|r| r.id == id)? + 1,
+            None => 0,
+        };
+        let found = self.all_rows.get(start_index..)?.iter().find(|row| {
+            if property_id.0 == 0 {
+                return true;
+            }
+            match (property_id, query) {
+                (UIA_NamePropertyId, PropertyQuery::Name(needle)) => {
+                    row.name.eq_ignore_ascii_case(needle)
+                        || row.name.to_lowercase() == needle.to_lowercase()
+                }
+                (UIA_AutomationIdPropertyId, PropertyQuery::AutomationId(needle)) => {
+                    row.id.automation_id() == *needle
+                }
+                (UIA_SelectionItemIsSelectedPropertyId, PropertyQuery::IsSelected(want)) => {
+                    row.selected == *want
+                }
+                _ => false,
+            }
+        })?;
+        let visible = self.visible_row(found.id).is_some();
+        Some((found.id, visible))
+    }
+}
+
+/// Computes a deterministic, collision-free UIA runtime ID array (starting with `UiaAppendRuntimeId`)
+/// for any realized fragment node.
+pub(crate) fn runtime_id(node: NodeId) -> Vec<i32> {
+    let prefix = UiaAppendRuntimeId as i32;
+    match node {
+        NodeId::TabList => vec![prefix, 1],
+        NodeId::TabItem(Tab::Processes) => vec![prefix, 2, 0],
+        NodeId::TabItem(Tab::Performance) => vec![prefix, 2, 1],
+        NodeId::SearchBox => vec![prefix, 23],
+        NodeId::OverflowButton => vec![prefix, 3],
+        NodeId::ModeSwitch => vec![prefix, 4],
+        NodeId::ModeItem(Mode::App) => vec![prefix, 5, 0],
+        NodeId::ModeItem(Mode::Tree) => vec![prefix, 5, 1],
+        NodeId::ModeItem(Mode::List) => vec![prefix, 5, 2],
+        NodeId::ProcessTable => vec![prefix, 6],
+        NodeId::TableHeader => vec![prefix, 7],
+        NodeId::HeaderItem(col) => vec![prefix, 8, column_code(col)],
+        NodeId::ProcessRow(row_id) => row_runtime_id(row_id),
+        NodeId::ProcessCell(RowId::Process(key), col) => vec![
+            prefix,
+            11,
+            key.pid as i32,
+            (key.create_time & 0xFFFF_FFFF) as i32,
+            (key.create_time >> 32) as i32,
+            column_code(col),
+        ],
+        NodeId::ProcessCell(RowId::Section(section), col) => {
+            vec![prefix, 12, section_code(section), column_code(col)]
+        }
+        NodeId::StatusBar => vec![prefix, 13],
+        NodeId::ResourceList => vec![prefix, 14],
+        NodeId::ResourceItem(idx) => vec![prefix, 15, idx as i32],
+        NodeId::PerfDetails => vec![prefix, 16],
+        NodeId::CpuGraphMode => vec![prefix, 17],
+        NodeId::CpuGraphModeItem(per_core) => vec![prefix, 18, i32::from(per_core)],
+        NodeId::PerfFigure(idx) => vec![prefix, 19, idx as i32],
+        NodeId::CompactText(idx) => vec![prefix, 20, idx as i32],
+        NodeId::CompactList => vec![prefix, 21],
+        NodeId::CompactItem(idx) => vec![prefix, 22, idx as i32],
+    }
+}
+
+/// Runtime ID for a process/section row (shared between realized and virtualized row providers).
+pub(crate) fn row_runtime_id(row_id: RowId) -> Vec<i32> {
+    let prefix = UiaAppendRuntimeId as i32;
+    match row_id {
+        RowId::Process(key) => vec![
+            prefix,
+            9,
+            key.pid as i32,
+            (key.create_time & 0xFFFF_FFFF) as i32,
+            (key.create_time >> 32) as i32,
+        ],
+        RowId::Section(section) => vec![prefix, 10, section_code(section)],
+    }
+}
+
+fn section_code(section: Section) -> i32 {
+    match section {
+        Section::Background => 0,
+        Section::Windows => 1,
+    }
+}
+
+fn column_code(column: Column) -> i32 {
+    Column::ALL.iter().position(|&c| c == column).unwrap_or(0) as i32
+}
+
+/// Converts a client-relative DIP rectangle to a screen-coordinate [`UiaRect`] honoring DPI.
+pub(crate) fn dip_rect_to_screen_uia(rect: Rect, dpi: Dpi, client_origin: (i32, i32)) -> UiaRect {
+    let left = client_origin.0 + dpi.pixels(rect.left);
+    let top = client_origin.1 + dpi.pixels(rect.top);
+    let right = client_origin.0 + dpi.pixels(rect.right);
+    let bottom = client_origin.1 + dpi.pixels(rect.bottom);
+    UiaRect {
+        left: f64::from(left),
+        top: f64::from(top),
+        width: f64::from((right - left).max(0)),
+        height: f64::from((bottom - top).max(0)),
+    }
+}
+
+/// Clips `a` to the bounds of `b`, returning a zero-area rect if disjoint.
+pub(crate) fn clip_rect(a: Rect, b: Rect) -> Rect {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right).max(left);
+    let bottom = a.bottom.min(b.bottom).max(top);
+    Rect::new(left, top, right, bottom)
+}
+
+/// Returns the smallest rectangle enclosing both `a` and `b`.
+pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.width() <= 0.0 && a.height() <= 0.0 {
+        return b;
+    }
+    if b.width() <= 0.0 && b.height() <= 0.0 {
+        return a;
+    }
+    Rect::new(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
+/// Computes the minimal UIA events to emit when transitioning from `old` to `new`.
+pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool) -> TreeDiff {
+    let mut diff = TreeDiff::default();
+
+    if old.compact_mode != new.compact_mode || old.tab != new.tab {
+        diff.root_structure_changed = true;
+    }
+    if !new.compact_mode && old.tab != new.tab {
+        diff.tab_selected = Some(new.tab);
+    }
+    if !new.compact_mode
+        && old.status_text != new.status_text
+        && (!old.status_text.is_empty() || !new.status_text.is_empty())
+    {
+        diff.status_text_changed = Some((old.status_text.clone(), new.status_text.clone()));
+    }
+
+    if !new.compact_mode && new.tab == Tab::Processes {
+        if old.tab == Tab::Processes && old.mode != new.mode {
+            diff.mode_selected = Some(new.mode);
+        }
+        let visible_rows_changed = old.tab != Tab::Processes
+            || old.visible_rows.len() != new.visible_rows.len()
+            || old
+                .visible_rows
+                .iter()
+                .zip(&new.visible_rows)
+                .any(|(a, b)| a.id != b.id);
+        let columns_changed = old.headers.len() != new.headers.len()
+            || old
+                .headers
+                .iter()
+                .zip(&new.headers)
+                .any(|(a, b)| a.column != b.column);
+        if visible_rows_changed || columns_changed {
+            diff.table_structure_changed = true;
+        }
+
+        // Expand/collapse state flips on rows that remained visible.
+        for new_row in &new.visible_rows {
+            if new_row.expandable
+                && let Some(old_row) = old.visible_row(new_row.id)
+                && old_row.expandable
+                && old_row.open != new_row.open
+            {
+                diff.expanded_changes.push((new_row.id, new_row.open));
+            }
+        }
+
+        // Row selection changes.
+        let old_selected: Vec<RowId> = old
+            .all_rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.id)
+            .collect();
+        let new_selected: Vec<RowId> = new
+            .all_rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.id)
+            .collect();
+        if old_selected != new_selected {
+            if new_selected.len() == 1 && new.visible_row(new_selected[0]).is_some() {
+                diff.row_selection_changed = SelectionDiff::Single(new_selected[0]);
+            } else {
+                let focused = new
+                    .focused_row
+                    .filter(|&id| new.visible_row(id).is_some_and(|r| r.selected));
+                diff.row_selection_changed = SelectionDiff::Invalidated { focused };
+            }
+        }
+    }
+
+    if !new.compact_mode && new.tab == Tab::Performance {
+        let resources_changed = old.resources.len() != new.resources.len();
+        if resources_changed {
+            diff.resource_list_structure_changed = true;
+        }
+        if old.tab == Tab::Performance && old.selected_resource != new.selected_resource {
+            diff.resource_selected = new.selected_resource;
+            diff.perf_details_structure_changed = true;
+        } else if old.perf_figures.len() != new.perf_figures.len()
+            || old.cpu_toggle.is_some() != new.cpu_toggle.is_some()
+        {
+            diff.perf_details_structure_changed = true;
+        }
+        if let (Some(old_toggle), Some(new_toggle)) = (&old.cpu_toggle, &new.cpu_toggle)
+            && old_toggle[1].selected != new_toggle[1].selected
+        {
+            diff.cpu_toggle_selected = Some(new_toggle[1].selected);
+        }
+    }
+
+    if main_window_focused {
+        let old_focus = old.focused_node();
+        let new_focus = new.focused_node();
+        if old_focus != new_focus {
+            diff.focus_changed = new_focus;
+        }
+    }
+
+    diff
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn sample_key(pid: u32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            create_time: 100 + u64::from(pid),
+        }
+    }
+
+    fn sample_tree() -> UiaTree {
+        let k1 = sample_key(10);
+        let k2 = sample_key(20);
+        let k3 = sample_key(30);
+        UiaTree {
+            language: Language::English,
+            dpi: Dpi::new(144),
+            compact_mode: false,
+            tab: Tab::Processes,
+            tabs: [
+                (Tab::Processes, Rect::new(12.0, 0.0, 100.0, 44.0)),
+                (Tab::Performance, Rect::new(100.0, 0.0, 210.0, 44.0)),
+            ],
+            search_rect: Rect::new(760.0, 8.0, 1040.0, 36.0),
+            overflow_rect: Rect::new(1052.0, 8.0, 1080.0, 36.0),
+            status_rect: Rect::new(0.0, 696.0, 1100.0, 720.0),
+            status_text: "3 processes · CPU 12%".to_owned(),
+            mode: Mode::App,
+            mode_segments: [
+                (Mode::App, Rect::new(12.0, 52.0, 76.0, 78.0)),
+                (Mode::Tree, Rect::new(76.0, 52.0, 140.0, 78.0)),
+                (Mode::List, Rect::new(140.0, 52.0, 204.0, 78.0)),
+            ],
+            table_bounds: Rect::new(0.0, 86.0, 1100.0, 696.0),
+            table_body: Rect::new(0.0, 114.0, 1100.0, 696.0),
+            table_header_rect: Rect::new(0.0, 86.0, 1100.0, 114.0),
+            headers: vec![
+                UiaHeaderItem {
+                    column: Column::Name,
+                    col_index: 0,
+                    name: "Name".to_owned(),
+                    rect: Rect::new(0.0, 86.0, 300.0, 114.0),
+                    offscreen: false,
+                },
+                UiaHeaderItem {
+                    column: Column::Cpu,
+                    col_index: 1,
+                    name: "CPU 12%".to_owned(),
+                    rect: Rect::new(300.0, 86.0, 400.0, 114.0),
+                    offscreen: false,
+                },
+            ],
+            visible_rows: vec![
+                UiaRow {
+                    id: RowId::Process(k1),
+                    row_index: 0,
+                    name: "Chrome (2)".to_owned(),
+                    rect: Rect::new(0.0, 114.0, 1100.0, 138.0),
+                    expandable: true,
+                    open: false,
+                    selected: true,
+                    cells: vec![
+                        UiaCell {
+                            column: Column::Name,
+                            text: "Chrome (2)".to_owned(),
+                            rect: Rect::new(0.0, 114.0, 300.0, 138.0),
+                            offscreen: false,
+                        },
+                        UiaCell {
+                            column: Column::Cpu,
+                            text: "5.2%".to_owned(),
+                            rect: Rect::new(300.0, 114.0, 400.0, 138.0),
+                            offscreen: false,
+                        },
+                    ],
+                },
+                UiaRow {
+                    id: RowId::Process(k2),
+                    row_index: 1,
+                    name: "explorer.exe".to_owned(),
+                    rect: Rect::new(0.0, 138.0, 1100.0, 162.0),
+                    expandable: false,
+                    open: false,
+                    selected: false,
+                    cells: vec![
+                        UiaCell {
+                            column: Column::Name,
+                            text: "explorer.exe".to_owned(),
+                            rect: Rect::new(0.0, 138.0, 300.0, 162.0),
+                            offscreen: false,
+                        },
+                        UiaCell {
+                            column: Column::Cpu,
+                            text: "0.4%".to_owned(),
+                            rect: Rect::new(300.0, 138.0, 400.0, 162.0),
+                            offscreen: false,
+                        },
+                    ],
+                },
+            ],
+            all_rows: vec![
+                UiaRowSummary {
+                    id: RowId::Process(k1),
+                    row_index: 0,
+                    name: "Chrome (2)".to_owned(),
+                    selected: true,
+                    expandable: true,
+                    open: false,
+                },
+                UiaRowSummary {
+                    id: RowId::Process(k2),
+                    row_index: 1,
+                    name: "explorer.exe".to_owned(),
+                    selected: false,
+                    expandable: false,
+                    open: false,
+                },
+                UiaRowSummary {
+                    id: RowId::Process(k3),
+                    row_index: 2,
+                    name: "notepad.exe".to_owned(),
+                    selected: false,
+                    expandable: false,
+                    open: false,
+                },
+            ],
+            focused_row: Some(RowId::Process(k1)),
+            ..UiaTree::default()
+        }
+    }
+
+    #[test]
+    fn dip_to_screen_uia_honors_dpi_and_negative_monitor_origin() {
+        let dpi = Dpi::new(144); // 150%
+        let rect = Rect::new(10.0, 20.0, 110.0, 44.0);
+        let uia = dip_rect_to_screen_uia(rect, dpi, (-1920, 100));
+        assert_eq!(uia.left, -1905.0);
+        assert_eq!(uia.top, 130.0);
+        assert_eq!(uia.width, 150.0);
+        assert_eq!(uia.height, 36.0);
+    }
+
+    #[test]
+    fn tree_navigation_covers_tabs_modes_table_and_status() {
+        let tree = sample_tree();
+        let top = tree.root_children();
+        assert_eq!(
+            top,
+            vec![
+                NodeId::TabList,
+                NodeId::SearchBox,
+                NodeId::OverflowButton,
+                NodeId::ModeSwitch,
+                NodeId::ProcessTable,
+                NodeId::StatusBar,
+            ]
+        );
+        assert_eq!(tree.next_sibling(NodeId::TabList), Some(NodeId::SearchBox));
+        assert_eq!(
+            tree.next_sibling(NodeId::SearchBox),
+            Some(NodeId::OverflowButton)
+        );
+        assert_eq!(
+            tree.prev_sibling(NodeId::StatusBar),
+            Some(NodeId::ProcessTable)
+        );
+        assert_eq!(tree.prev_sibling(NodeId::TabList), None);
+
+        let table_children = tree.children(NodeId::ProcessTable);
+        assert_eq!(table_children.len(), 3); // header + 2 visible rows (3rd is virtualized)
+        assert_eq!(table_children[0], NodeId::TableHeader);
+        assert_eq!(
+            tree.parent(NodeId::ProcessCell(
+                RowId::Process(sample_key(10)),
+                Column::Cpu
+            )),
+            Some(NodeId::ProcessRow(RowId::Process(sample_key(10))))
+        );
+    }
+
+    #[test]
+    fn hit_testing_identifies_search_cells_headers_and_chrome() {
+        let tree = sample_tree();
+        assert_eq!(
+            tree.hit_test(Point { x: 800.0, y: 20.0 }),
+            HitResult::SearchHwnd
+        );
+        assert_eq!(
+            tree.hit_test(Point { x: 50.0, y: 20.0 }),
+            HitResult::Node(NodeId::TabItem(Tab::Processes))
+        );
+        assert_eq!(
+            tree.hit_test(Point { x: 350.0, y: 120.0 }),
+            HitResult::Node(NodeId::ProcessCell(
+                RowId::Process(sample_key(10)),
+                Column::Cpu
+            ))
+        );
+        assert_eq!(
+            tree.hit_test(Point { x: 100.0, y: 710.0 }),
+            HitResult::Node(NodeId::StatusBar)
+        );
+    }
+
+    #[test]
+    fn find_row_by_property_finds_offscreen_virtualized_rows() {
+        let tree = sample_tree();
+        let found = tree.find_row_by_property(
+            None,
+            UIA_NamePropertyId,
+            &PropertyQuery::Name("NOTEPAD.EXE".to_owned()),
+        );
+        assert_eq!(found, Some((RowId::Process(sample_key(30)), false)));
+
+        let first = tree.find_row_by_property(None, UIA_PROPERTY_ID(0), &PropertyQuery::Any);
+        assert_eq!(first, Some((RowId::Process(sample_key(10)), true)));
+        let second = tree.find_row_by_property(
+            Some(RowId::Process(sample_key(10))),
+            UIA_PROPERTY_ID(0),
+            &PropertyQuery::Any,
+        );
+        assert_eq!(second, Some((RowId::Process(sample_key(20)), true)));
+    }
+
+    #[test]
+    fn runtime_ids_are_unique_across_nodes() {
+        let tree = sample_tree();
+        let mut seen = HashSet::new();
+        let mut queue = tree.root_children();
+        while let Some(node) = queue.pop() {
+            let rid = runtime_id(node);
+            assert_eq!(rid[0], UiaAppendRuntimeId as i32);
+            assert!(seen.insert(rid), "duplicate runtime id for {node:?}");
+            queue.extend(tree.children(node));
+        }
+    }
+
+    #[test]
+    fn diff_detects_focus_selection_structure_expand_and_status_changes() {
+        let old = sample_tree();
+        let mut new = old.clone();
+        let k1 = RowId::Process(sample_key(10));
+        let k2 = RowId::Process(sample_key(20));
+
+        // Identical trees produce no events.
+        assert_eq!(diff_trees(&old, &new, true), TreeDiff::default());
+
+        // Move keyboard focus and selection to k2, expand k1, update status bar.
+        new.focused_row = Some(k2);
+        new.visible_rows[0].selected = false;
+        new.visible_rows[0].open = true;
+        new.visible_rows[1].selected = true;
+        new.all_rows[0].selected = false;
+        new.all_rows[0].open = true;
+        new.all_rows[1].selected = true;
+        new.status_text = "3 processes · CPU 18%".to_owned();
+
+        let diff = diff_trees(&old, &new, true);
+        assert_eq!(diff.focus_changed, Some(NodeId::ProcessRow(k2)));
+        assert_eq!(diff.row_selection_changed, SelectionDiff::Single(k2));
+        assert_eq!(diff.expanded_changes, vec![(k1, true)]);
+        assert!(!diff.table_structure_changed);
+        assert_eq!(
+            diff.status_text_changed,
+            Some((
+                "3 processes · CPU 12%".to_owned(),
+                "3 processes · CPU 18%".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn performance_view_navigation_and_diffs_work() {
+        let mut tree = UiaTree {
+            language: Language::English,
+            tab: Tab::Performance,
+            sidebar_rect: Rect::new(0.0, 44.0, 240.0, 696.0),
+            resources: vec![
+                UiaResourceItem {
+                    name: "CPU: 12%".to_owned(),
+                    rect: Rect::new(0.0, 44.0, 240.0, 108.0),
+                    selected: true,
+                    offscreen: false,
+                },
+                UiaResourceItem {
+                    name: "Memory: 8/16 GB (50%)".to_owned(),
+                    rect: Rect::new(0.0, 108.0, 240.0, 172.0),
+                    selected: false,
+                    offscreen: false,
+                },
+            ],
+            selected_resource: Some(0),
+            perf_detail_rect: Rect::new(256.0, 56.0, 1084.0, 684.0),
+            perf_detail_title: "CPU".to_owned(),
+            cpu_toggle: Some([
+                UiaCpuToggleItem {
+                    per_core: false,
+                    name: "Overall",
+                    rect: Rect::new(860.0, 56.0, 940.0, 82.0),
+                    selected: true,
+                },
+                UiaCpuToggleItem {
+                    per_core: true,
+                    name: "Logical processors",
+                    rect: Rect::new(940.0, 56.0, 1080.0, 82.0),
+                    selected: false,
+                },
+            ]),
+            perf_figures: vec![
+                (
+                    "Utilization: 12.3%".to_owned(),
+                    Rect::new(256.0, 580.0, 450.0, 630.0),
+                ),
+                (
+                    "Speed: 3.40 GHz".to_owned(),
+                    Rect::new(462.0, 580.0, 650.0, 630.0),
+                ),
+            ],
+            ..UiaTree::default()
+        };
+
+        assert_eq!(
+            tree.root_children(),
+            vec![
+                NodeId::TabList,
+                NodeId::SearchBox,
+                NodeId::OverflowButton,
+                NodeId::ResourceList,
+                NodeId::PerfDetails,
+                NodeId::StatusBar,
+            ]
+        );
+        assert_eq!(
+            tree.children(NodeId::ResourceList),
+            vec![NodeId::ResourceItem(0), NodeId::ResourceItem(1)]
+        );
+        assert_eq!(
+            tree.children(NodeId::PerfDetails),
+            vec![
+                NodeId::CpuGraphMode,
+                NodeId::PerfFigure(0),
+                NodeId::PerfFigure(1),
+            ]
+        );
+        assert_eq!(tree.focused_node(), Some(NodeId::ResourceItem(0)));
+        assert_eq!(
+            tree.hit_test(Point { x: 300.0, y: 600.0 }),
+            HitResult::Node(NodeId::PerfFigure(0))
+        );
+
+        let mut next = tree.clone();
+        next.resources[0].selected = false;
+        next.resources[1].selected = true;
+        next.selected_resource = Some(1);
+        next.cpu_toggle = None;
+        let diff = diff_trees(&tree, &next, true);
+        assert_eq!(diff.resource_selected, Some(1));
+        assert!(diff.perf_details_structure_changed);
+        assert_eq!(diff.focus_changed, Some(NodeId::ResourceItem(1)));
+
+        // Switching to compact mode emits root structure changed.
+        tree.compact_mode = true;
+        tree.compact_texts = vec![
+            ("CPU: 12%".to_owned(), Rect::new(10.0, 8.0, 290.0, 32.0)),
+            ("Memory: 50%".to_owned(), Rect::new(10.0, 38.0, 290.0, 62.0)),
+        ];
+        assert_eq!(
+            tree.root_children(),
+            vec![
+                NodeId::CompactText(0),
+                NodeId::CompactText(1),
+                NodeId::CompactList,
+            ]
+        );
+    }
+
+    #[test]
+    fn scrolling_visible_rows_triggers_table_structure_changed() {
+        let old = sample_tree();
+        let mut scrolled = old.clone();
+        scrolled.visible_rows.remove(0);
+        let diff = diff_trees(&old, &scrolled, true);
+        assert!(diff.table_structure_changed);
+    }
+}

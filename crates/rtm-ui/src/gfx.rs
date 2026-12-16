@@ -51,7 +51,7 @@ impl TextStyle {
     fn numeric(self) -> bool {
         matches!(
             self,
-            Self::Numeric | Self::NumericHeader | Self::TabularBody
+            Self::Numeric | Self::NumericHeader | Self::TabularBody | Self::Large
         )
     }
 }
@@ -422,6 +422,371 @@ impl Surface {
             std::slice::from_raw_parts_mut(self.bits.add(index * self.stride), self.width as usize)
         }
     }
+    /// Exposes the surface pixel memory as a pure [`Canvas`] for the duration of a call.
+    fn as_canvas(&mut self) -> Canvas<'_> {
+        // SAFETY: `bits` points to `height` rows of `stride >= width` pixels owned by the GDI
+        // bitmap behind the target, which outlives the returned borrow.
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(self.bits, self.stride * self.height as usize)
+        };
+        Canvas {
+            pixels,
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            bottom_up: self.bottom_up,
+        }
+    }
+}
+
+/// Pure slice-backed pixel buffer used by graph rasterizers so they can be unit-tested
+/// without a Win32 DIB or DirectWrite target.
+struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    stride: usize,
+    width: i32,
+    height: i32,
+    bottom_up: bool,
+}
+
+impl Canvas<'_> {
+    fn bounds(&self) -> Px {
+        Px {
+            left: 0,
+            top: 0,
+            right: self.width,
+            bottom: self.height,
+        }
+    }
+
+    fn row(&mut self, y: i32) -> &mut [u32] {
+        debug_assert!(y >= 0 && y < self.height);
+        let index = if self.bottom_up {
+            (self.height - 1 - y) as usize
+        } else {
+            y as usize
+        };
+        let start = index * self.stride;
+        &mut self.pixels[start..start + self.width as usize]
+    }
+
+    fn blend_span(&mut self, y: i32, x0: i32, x1: i32, color: u32, alpha: u32) {
+        if alpha == 0 || x0 >= x1 {
+            return;
+        }
+        let row = &mut self.row(y)[x0 as usize..x1 as usize];
+        if alpha >= 255 {
+            row.fill(color);
+        } else {
+            let (sr, sg, sb) = unpack_rgb(color);
+            for dst in row {
+                *dst = fast_blend(*dst, sr, sg, sb, alpha);
+            }
+        }
+    }
+
+    fn stroke_rect(&mut self, rect: Px, clip: Px, color: u32) {
+        let bounds = clip.intersect(self.bounds());
+        if rect.is_empty() || bounds.is_empty() {
+            return;
+        }
+        let x0 = rect.left.max(bounds.left);
+        let x1 = rect.right.min(bounds.right);
+        if x0 < x1 {
+            if rect.top >= bounds.top && rect.top < bounds.bottom {
+                self.blend_span(rect.top, x0, x1, color, 255);
+            }
+            let bottom = rect.bottom - 1;
+            if bottom > rect.top && bottom >= bounds.top && bottom < bounds.bottom {
+                self.blend_span(bottom, x0, x1, color, 255);
+            }
+        }
+        let y0 = (rect.top + 1).max(bounds.top);
+        let y1 = (rect.bottom - 1).min(bounds.bottom);
+        if y0 < y1 {
+            let left_in = rect.left >= bounds.left && rect.left < bounds.right;
+            let right_x = rect.right - 1;
+            let right_in = right_x > rect.left && right_x >= bounds.left && right_x < bounds.right;
+            for y in y0..y1 {
+                let row = self.row(y);
+                if left_in {
+                    row[rect.left as usize] = color;
+                }
+                if right_in {
+                    row[right_x as usize] = color;
+                }
+            }
+        }
+    }
+
+    fn horizontal_grid(&mut self, rect: Px, clip: Px, divisions: usize, color: u32, alpha: u32) {
+        if divisions < 2 || alpha == 0 {
+            return;
+        }
+        let visible = rect.intersect(clip).intersect(self.bounds());
+        if visible.is_empty() {
+            return;
+        }
+        let span = (rect.bottom - rect.top - 1).max(0) as f32;
+        for step in 1..divisions {
+            let y = rect.top + (span * step as f32 / divisions as f32).round() as i32;
+            if y >= visible.top && y < visible.bottom {
+                self.blend_span(y, visible.left, visible.right, color, alpha);
+            }
+        }
+    }
+
+    fn polyline_area(
+        &mut self,
+        points: &[Point],
+        baseline_y: f32,
+        clip: Px,
+        color: u32,
+        alpha: u32,
+        top_y: &mut Vec<f32>,
+    ) {
+        let clip = clip.intersect(self.bounds());
+        if points.len() < 2 || clip.is_empty() || alpha == 0 {
+            return;
+        }
+        let (mut min_xf, mut max_xf) = (f32::INFINITY, f32::NEG_INFINITY);
+        for p in points {
+            min_xf = min_xf.min(p.x);
+            max_xf = max_xf.max(p.x);
+        }
+        let x_min = (min_xf.floor() as i32).max(clip.left);
+        let x_max = (max_xf.ceil() as i32).min(clip.right);
+        if x_min >= x_max {
+            return;
+        }
+        let cols = (x_max - x_min) as usize;
+        top_y.clear();
+        top_y.resize(cols, f32::INFINITY);
+
+        for segment in points.windows(2) {
+            let (a, b) = if segment[0].x <= segment[1].x {
+                (segment[0], segment[1])
+            } else {
+                (segment[1], segment[0])
+            };
+            let c0 = (a.x.floor() as i32).max(x_min);
+            let c1 = (b.x.floor() as i32 + 1).min(x_max);
+            if c0 >= c1 {
+                continue;
+            }
+            let dx = b.x - a.x;
+            if dx.abs() < 1e-4 {
+                let min_y = a.y.min(b.y);
+                for col in c0..c1 {
+                    let slot = &mut top_y[(col - x_min) as usize];
+                    if min_y < *slot {
+                        *slot = min_y;
+                    }
+                }
+            } else {
+                let inv_dx = 1.0 / dx;
+                let dy = b.y - a.y;
+                for col in c0..c1 {
+                    let t = ((col as f32 + 0.5 - a.x) * inv_dx).clamp(0.0, 1.0);
+                    let y = a.y + dy * t;
+                    let slot = &mut top_y[(col - x_min) as usize];
+                    if y < *slot {
+                        *slot = y;
+                    }
+                }
+            }
+        }
+
+        let mut min_y = f32::INFINITY;
+        for &y in top_y.iter() {
+            if y < min_y {
+                min_y = y;
+            }
+        }
+        if !min_y.is_finite() {
+            return;
+        }
+        let y_start = (min_y.floor() as i32).max(clip.top);
+        let y_end = (baseline_y.ceil() as i32).min(clip.bottom);
+        if y_start >= y_end {
+            return;
+        }
+
+        let (sr, sg, sb) = unpack_rgb(color);
+        let pre_r = sr * alpha + 128;
+        let pre_g = sg * alpha + 128;
+        let pre_b = sb * alpha + 128;
+        let inv_a = 255 - alpha;
+        for y in y_start..y_end {
+            let yf = y as f32;
+            let y1f = (y + 1) as f32;
+            let row_bottom = y1f.min(baseline_y);
+            let full_cov = (row_bottom - yf).clamp(0.0, 1.0);
+            let full_row = full_cov >= 0.999;
+            let row = &mut self.row(y)[x_min as usize..x_max as usize];
+            for (dst, &ty) in row.iter_mut().zip(top_y.iter()) {
+                if ty >= row_bottom {
+                    continue;
+                }
+                if full_row && ty <= yf {
+                    let d = *dst;
+                    let r = {
+                        let x = pre_r + ((d >> 16) & 0xff) * inv_a;
+                        (x + (x >> 8)) >> 8
+                    };
+                    let g = {
+                        let x = pre_g + ((d >> 8) & 0xff) * inv_a;
+                        (x + (x >> 8)) >> 8
+                    };
+                    let b = {
+                        let x = pre_b + (d & 0xff) * inv_a;
+                        (x + (x >> 8)) >> 8
+                    };
+                    *dst = (r << 16) | (g << 8) | b;
+                } else {
+                    let cov = if ty <= yf {
+                        full_cov
+                    } else {
+                        (row_bottom - ty).clamp(0.0, 1.0)
+                    };
+                    let eff = (alpha as f32 * cov + 0.5) as u32;
+                    if eff > 0 {
+                        *dst = fast_blend(*dst, sr, sg, sb, eff);
+                    }
+                }
+            }
+        }
+    }
+
+    fn polyline(
+        &mut self,
+        points: &[Point],
+        width_px: f32,
+        clip: Px,
+        color: u32,
+        dash_px: Option<(f32, f32)>,
+    ) {
+        let clip = clip.intersect(self.bounds());
+        if points.len() < 2 || clip.is_empty() {
+            return;
+        }
+        let width = width_px.max(1.0);
+        let (sr, sg, sb) = unpack_rgb(color);
+        let mut dist_along = 0.0_f32;
+
+        for segment in points.windows(2) {
+            let (x0, y0) = (segment[0].x, segment[0].y);
+            let (x1, y1) = (segment[1].x, segment[1].y);
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len_sq = dx * dx + dy * dy;
+            if len_sq < 1e-6 {
+                continue;
+            }
+            let seg_len = len_sq.sqrt();
+
+            // Quick reject outside clip bounds.
+            let pad = width + 2.0;
+            if x0.max(x1) + pad < clip.left as f32
+                || x0.min(x1) - pad > clip.right as f32
+                || y0.max(y1) + pad < clip.top as f32
+                || y0.min(y1) - pad > clip.bottom as f32
+            {
+                dist_along += seg_len;
+                continue;
+            }
+
+            // Step along the major axis using exact 1D interval coverage on the minor axis
+            // (generalized Xiaolin Wu): zero sqrt/div in the pixel loop and uniform optical
+            // thickness at every angle and DPI scale.
+            let steep = dy.abs() > dx.abs();
+            let (a0, b0, a1, b1, a_clip0, a_clip1, b_clip0, b_clip1) = if steep {
+                (y0, x0, y1, x1, clip.top, clip.bottom, clip.left, clip.right)
+            } else {
+                (x0, y0, x1, y1, clip.left, clip.right, clip.top, clip.bottom)
+            };
+            let reversed = a0 > a1;
+            let (a_start, b_start, a_end, b_end) = if reversed {
+                (a1, b1, a0, b0)
+            } else {
+                (a0, b0, a1, b1)
+            };
+
+            let da = a_end - a_start;
+            let slope = (b_end - b_start) / da;
+            let step_len = (1.0 + slope * slope).sqrt();
+            let half_b = 0.5 * width * step_len;
+
+            let i_start = (a_start.floor() as i32).max(a_clip0);
+            let i_end = ((a_end - 1e-5).floor() as i32 + 1).min(a_clip1);
+            let mut b = b_start + (i_start as f32 + 0.5 - a_start) * slope;
+
+            for a in i_start..i_end {
+                let a_cov = (a_end.min((a + 1) as f32) - a_start.max(a as f32)).clamp(0.0, 1.0);
+                if a_cov > 0.0 {
+                    let draw = match dash_px {
+                        Some((dash, gap)) => {
+                            let period = dash + gap;
+                            if period > 0.0 {
+                                let along = if reversed {
+                                    (a_end - (a as f32 + 0.5)).max(0.0) * step_len
+                                } else {
+                                    ((a as f32 + 0.5) - a_start).max(0.0) * step_len
+                                };
+                                (dist_along + along) % period <= dash
+                            } else {
+                                true
+                            }
+                        }
+                        None => true,
+                    };
+                    if draw {
+                        let b_lo = b - half_b;
+                        let b_hi = b + half_b;
+                        // clip bounds are >= 0, so truncating positive floats avoids libm calls.
+                        let p0 = if b_lo <= 0.0 {
+                            b_clip0
+                        } else {
+                            (b_lo as i32).max(b_clip0)
+                        };
+                        let p1 = if b_hi <= 0.0 {
+                            0
+                        } else {
+                            let f = b_hi as i32;
+                            (if b_hi > f as f32 { f + 1 } else { f }).min(b_clip1)
+                        };
+                        let scale_cov = a_cov * 255.0;
+                        if !steep {
+                            for py in p0..p1 {
+                                let cov = b_hi.min((py + 1) as f32) - b_lo.max(py as f32);
+                                let alpha = (cov * scale_cov + 0.5) as u32;
+                                if alpha >= 255 {
+                                    self.row(py)[a as usize] = color;
+                                } else if alpha > 0 {
+                                    let row = self.row(py);
+                                    row[a as usize] =
+                                        fast_blend(row[a as usize], sr, sg, sb, alpha);
+                                }
+                            }
+                        } else if p0 < p1 {
+                            let row = self.row(a);
+                            for px in p0..p1 {
+                                let cov = b_hi.min((px + 1) as f32) - b_lo.max(px as f32);
+                                let alpha = (cov * scale_cov + 0.5) as u32;
+                                if alpha >= 255 {
+                                    row[px as usize] = color;
+                                } else if alpha > 0 {
+                                    row[px as usize] =
+                                        fast_blend(row[px as usize], sr, sg, sb, alpha);
+                                }
+                            }
+                        }
+                    }
+                }
+                b += slope;
+            }
+            dist_along += seg_len;
+        }
+    }
 }
 
 pub struct Graphics {
@@ -434,6 +799,8 @@ pub struct Graphics {
     size: (u32, u32),
     dpi: Dpi,
     text: Text,
+    graph_y: Vec<f32>,
+    graph_pts: Vec<Point>,
 }
 
 impl Graphics {
@@ -466,6 +833,8 @@ impl Graphics {
             size,
             dpi,
             text,
+            graph_y: Vec::new(),
+            graph_pts: Vec::new(),
         })
     }
 
@@ -605,6 +974,127 @@ impl Graphics {
         }
         let alpha = (opacity.min(1.0) * 255.0).round() as u32;
         self.blend_rect(self.to_pixels(rect), pixel(color), alpha);
+        Ok(())
+    }
+
+    /// Draws a 1-pixel border around `rect`, clipped to the current clip rectangle.
+    pub fn stroke_rect(&mut self, rect: Rect, color: Color) -> Result<()> {
+        let px = self.to_pixels(rect);
+        let clip = self.clip;
+        self.surface.as_canvas().stroke_rect(px, clip, pixel(color));
+        Ok(())
+    }
+
+    /// Draws `divisions - 1` evenly spaced interior horizontal 1-pixel grid lines
+    /// inside `rect`, clipped to `rect` and the current clip rectangle.
+    pub fn horizontal_grid(
+        &mut self,
+        rect: Rect,
+        divisions: usize,
+        color: Color,
+        opacity: f32,
+    ) -> Result<()> {
+        if divisions < 2 || opacity <= 0.0 {
+            return Ok(());
+        }
+        let px = self.to_pixels(rect);
+        let clip = self.clip;
+        let alpha = (opacity.min(1.0) * 255.0).round() as u32;
+        self.surface
+            .as_canvas()
+            .horizontal_grid(px, clip, divisions, pixel(color), alpha);
+        Ok(())
+    }
+
+    /// Draws an alpha-blended filled area under `points` down to `baseline_y` (in DIPs),
+    /// clipped to `clip_rect`.
+    pub fn polyline_area(
+        &mut self,
+        clip_rect: Rect,
+        points: &[Point],
+        baseline_y: f32,
+        color: Color,
+        opacity: f32,
+    ) -> Result<()> {
+        if points.len() < 2 || opacity <= 0.0 {
+            return Ok(());
+        }
+        let scale = self.dpi.scale();
+        let clip = self.clip.intersect(self.to_pixels(clip_rect));
+        if clip.is_empty() {
+            return Ok(());
+        }
+        self.graph_pts.clear();
+        self.graph_pts.extend(points.iter().map(|p| Point {
+            x: p.x * scale,
+            y: p.y * scale,
+        }));
+        let alpha = (opacity.min(1.0) * 255.0).round() as u32;
+        let mut canvas = self.surface.as_canvas();
+        canvas.polyline_area(
+            &self.graph_pts,
+            baseline_y * scale,
+            clip,
+            pixel(color),
+            alpha,
+            &mut self.graph_y,
+        );
+        Ok(())
+    }
+
+    /// Draws an anti-aliased polyline through `points` (in DIPs), clipped to `clip_rect`.
+    pub fn polyline(
+        &mut self,
+        clip_rect: Rect,
+        points: &[Point],
+        width: f32,
+        color: Color,
+    ) -> Result<()> {
+        self.polyline_styled(clip_rect, points, width, color, None)
+    }
+
+    /// Draws an anti-aliased dashed polyline through `points` (in DIPs), clipped to `clip_rect`.
+    pub fn polyline_dashed(
+        &mut self,
+        clip_rect: Rect,
+        points: &[Point],
+        width: f32,
+        color: Color,
+        dash: f32,
+        gap: f32,
+    ) -> Result<()> {
+        self.polyline_styled(clip_rect, points, width, color, Some((dash, gap)))
+    }
+
+    fn polyline_styled(
+        &mut self,
+        clip_rect: Rect,
+        points: &[Point],
+        width: f32,
+        color: Color,
+        dash: Option<(f32, f32)>,
+    ) -> Result<()> {
+        if points.len() < 2 {
+            return Ok(());
+        }
+        let scale = self.dpi.scale();
+        let clip = self.clip.intersect(self.to_pixels(clip_rect));
+        if clip.is_empty() {
+            return Ok(());
+        }
+        self.graph_pts.clear();
+        self.graph_pts.extend(points.iter().map(|p| Point {
+            x: p.x * scale,
+            y: p.y * scale,
+        }));
+        let dash_px = dash.map(|(d, g)| ((d * scale).max(1.0), (g * scale).max(1.0)));
+        self.surface.as_canvas().polyline(
+            &self.graph_pts,
+            width * scale,
+            clip,
+            pixel(color),
+            dash_px,
+        );
         Ok(())
     }
 
@@ -805,23 +1295,73 @@ fn pixel(color: Color) -> u32 {
     (u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)
 }
 
-fn blend(destination: u32, source: u32, alpha: u32) -> u32 {
-    let channel = |shift: u32| {
-        let (d, s) = ((destination >> shift) & 0xff, (source >> shift) & 0xff);
-        (s * alpha + d * (255 - alpha) + 127) / 255
+#[inline]
+fn unpack_rgb(color: u32) -> (u32, u32, u32) {
+    ((color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff)
+}
+
+#[inline]
+fn fast_blend(destination: u32, src_r: u32, src_g: u32, src_b: u32, alpha: u32) -> u32 {
+    let inv = 255 - alpha;
+    let dr = (destination >> 16) & 0xff;
+    let dg = (destination >> 8) & 0xff;
+    let db = destination & 0xff;
+    let r = {
+        let x = src_r * alpha + dr * inv + 128;
+        (x + (x >> 8)) >> 8
     };
-    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    let g = {
+        let x = src_g * alpha + dg * inv + 128;
+        (x + (x >> 8)) >> 8
+    };
+    let b = {
+        let x = src_b * alpha + db * inv + 128;
+        (x + (x >> 8)) >> 8
+    };
+    (r << 16) | (g << 8) | b
+}
+
+fn blend(destination: u32, source: u32, alpha: u32) -> u32 {
+    let (sr, sg, sb) = unpack_rgb(source);
+    fast_blend(destination, sr, sg, sb, alpha)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_canvas(pixels: &mut [u32], width: i32, height: i32) -> Canvas<'_> {
+        Canvas {
+            pixels,
+            stride: width as usize,
+            width,
+            height,
+            bottom_up: false,
+        }
+    }
+
     #[test]
     fn blends_channels_by_alpha() {
         assert_eq!(blend(0x0000_0000, 0x00ff_ffff, 255), 0x00ff_ffff);
         assert_eq!(blend(0x00ff_ffff, 0x0000_0000, 0), 0x00ff_ffff);
         assert_eq!(blend(0x0000_0000, 0x00ff_8000, 128), 0x0080_4000);
+        // Verify fast_blend matches exact integer rounding across full alpha range.
+        for alpha in 0..=255 {
+            for &(dst, src) in &[
+                (0x0012_3456, 0x00fe_dcba),
+                (0x00ff_ffff, 0x0000_0000),
+                (0x0000_0000, 0x00ff_ffff),
+            ] {
+                let exact = {
+                    let ch = |shift: u32| {
+                        let (d, s) = ((dst >> shift) & 0xff, (src >> shift) & 0xff);
+                        (s * alpha + d * (255 - alpha) + 127) / 255
+                    };
+                    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+                };
+                assert_eq!(blend(dst, src, alpha), exact, "alpha={alpha}");
+            }
+        }
     }
 
     #[test]
@@ -863,5 +1403,222 @@ mod tests {
             })
             .is_empty()
         );
+    }
+
+    #[test]
+    fn horizontal_grid_draws_interior_lines_clipped_to_rect() {
+        let mut pixels = vec![0x0000_0000; 20 * 21];
+        let rect = Px {
+            left: 2,
+            top: 0,
+            right: 18,
+            bottom: 21,
+        };
+        let clip = Px {
+            left: 4,
+            top: 0,
+            right: 14,
+            bottom: 21,
+        };
+        let mut canvas = test_canvas(&mut pixels, 20, 21);
+        canvas.horizontal_grid(rect, clip, 4, 0x00ff_ffff, 255);
+
+        // Interior lines at y = 5, 10, 15 only within x in 4..14.
+        for y in 0..21 {
+            let expected_row = matches!(y, 5 | 10 | 15);
+            for x in 0..20 {
+                let expected = if expected_row && (4..14).contains(&x) {
+                    0x00ff_ffff
+                } else {
+                    0
+                };
+                assert_eq!(pixels[(y * 20 + x) as usize], expected, "at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn polyline_area_fills_under_segments_and_respects_clip() {
+        let mut pixels = vec![0x0000_0000; 20 * 20];
+        let clip = Px {
+            left: 2,
+            top: 2,
+            right: 18,
+            bottom: 16,
+        };
+        let points = [
+            Point { x: 0.0, y: 10.0 },
+            Point { x: 10.0, y: 10.0 },
+            Point { x: 20.0, y: 10.0 },
+        ];
+        let mut scratch = Vec::new();
+        let mut canvas = test_canvas(&mut pixels, 20, 20);
+        canvas.polyline_area(&points, 18.0, clip, 0x0000_ff00, 128, &mut scratch);
+
+        // Above y = 10 is untouched.
+        assert_eq!(pixels[9 * 20 + 5], 0);
+        // Inside clip and below y = 10 is alpha-blended.
+        let expected = blend(0, 0x0000_ff00, 128);
+        assert_eq!(pixels[10 * 20 + 5], expected);
+        assert_eq!(pixels[15 * 20 + 10], expected);
+        // Outside clip (left, right, bottom) stays untouched.
+        assert_eq!(pixels[12 * 20 + 1], 0);
+        assert_eq!(pixels[12 * 20 + 18], 0);
+        assert_eq!(pixels[16 * 20 + 10], 0);
+    }
+
+    #[test]
+    fn polyline_draws_antialiased_segments_clipped_to_rect() {
+        let mut pixels = vec![0x0000_0000; 32 * 32];
+        let clip = Px {
+            left: 4,
+            top: 4,
+            right: 28,
+            bottom: 28,
+        };
+        let points = [
+            Point { x: 0.0, y: 10.5 },
+            Point { x: 16.5, y: 10.5 },
+            Point { x: 31.5, y: 25.5 },
+        ];
+        let mut canvas = test_canvas(&mut pixels, 32, 32);
+        canvas.polyline(&points, 1.0, clip, 0x00ff_0000, None);
+
+        // Crisp horizontal segment centered on row 10.
+        assert_eq!(pixels[10 * 32 + 10], 0x00ff_0000);
+        assert_eq!(pixels[9 * 32 + 10], 0);
+        assert_eq!(pixels[11 * 32 + 10], 0);
+        // Clipped left/right stay untouched.
+        assert_eq!(pixels[10 * 32 + 3], 0);
+        assert_eq!(pixels[25 * 32 + 29], 0);
+        // Diagonal segment lights pixel centers on the diagonal and has anti-aliased neighbors.
+        assert_eq!(pixels[17 * 32 + 23], 0x00ff_0000);
+        let neighbor = pixels[18 * 32 + 23] >> 16;
+        assert!(
+            neighbor > 0 && neighbor < 255,
+            "expected partial AA coverage, got {neighbor}"
+        );
+    }
+
+    #[test]
+    fn stroke_rect_and_dashed_polyline_clip_properly() {
+        let mut pixels = vec![0x0000_0000; 24 * 12];
+        let clip = Px {
+            left: 2,
+            top: 2,
+            right: 22,
+            bottom: 10,
+        };
+        {
+            let mut canvas = test_canvas(&mut pixels, 24, 12);
+            canvas.stroke_rect(clip, clip, 0x00ff_ffff);
+        }
+        assert_eq!(pixels[2 * 24 + 2], 0x00ff_ffff);
+        assert_eq!(pixels[9 * 24 + 21], 0x00ff_ffff);
+        assert_eq!(pixels[5 * 24 + 10], 0);
+
+        let line = [Point { x: 2.0, y: 5.5 }, Point { x: 22.0, y: 5.5 }];
+        {
+            let mut canvas = test_canvas(&mut pixels, 24, 12);
+            canvas.polyline(&line, 1.0, clip, 0x0000_ff00, Some((4.0, 4.0)));
+        }
+        let lit = (3..21)
+            .filter(|&x| pixels[5 * 24 + x] == 0x0000_ff00)
+            .count();
+        assert!(lit > 4 && lit < 15, "expected dashed pixels, got {lit}");
+    }
+
+    #[test]
+    fn renders_twelve_per_core_graphs_and_sparklines_on_1100x720() {
+        let mut pixels = vec![0x00ff_ffff_u32; 1100 * 720];
+        let mut scratch = Vec::new();
+        // Realistic 60-point and 120-point CPU traces (smooth waves + spikes).
+        let make_trace = |n: usize| -> Vec<Point> {
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 * 0.25;
+                    let y = 55.0 + 25.0 * t.sin() + 12.0 * (t * 2.7).cos();
+                    Point {
+                        x: i as f32,
+                        y: y.clamp(5.0, 95.0),
+                    }
+                })
+                .collect()
+        };
+        for count in [60_usize, 120] {
+            let points = make_trace(count);
+            let mut scaled = vec![Point::default(); count];
+            let frames = 50;
+            let mut area_ns = 0_u128;
+            let mut line_ns = 0_u128;
+            let total_start = std::time::Instant::now();
+            for _ in 0..frames {
+                let mut canvas = test_canvas(&mut pixels, 1100, 720);
+                // 7 sparklines (72x48)
+                for s in 0..7 {
+                    let rect = Px {
+                        left: 12,
+                        top: 52 + s * 64,
+                        right: 84,
+                        bottom: 100 + s * 64,
+                    };
+                    for (dst, src) in scaled.iter_mut().zip(&points) {
+                        dst.x = rect.left as f32 + src.x * (72.0 / (count - 1) as f32);
+                        dst.y = rect.top as f32 + src.y * (48.0 / 100.0);
+                    }
+                    let t0 = std::time::Instant::now();
+                    canvas.polyline_area(
+                        &scaled,
+                        rect.bottom as f32,
+                        rect,
+                        0x0000_67c0,
+                        51,
+                        &mut scratch,
+                    );
+                    area_ns += t0.elapsed().as_nanos();
+                    let t1 = std::time::Instant::now();
+                    canvas.polyline(&scaled, 1.0, rect, 0x0000_67c0, None);
+                    line_ns += t1.elapsed().as_nanos();
+                    canvas.stroke_rect(rect, rect, 0x00e4_e5e8);
+                }
+                // 12 per-core graphs (4x3 grid inside 828x480)
+                for core in 0..12 {
+                    let c = core % 4;
+                    let r = core / 4;
+                    let rect = Px {
+                        left: 256 + c * 207,
+                        top: 100 + r * 160,
+                        right: 256 + c * 207 + 201,
+                        bottom: 100 + r * 160 + 154,
+                    };
+                    for (dst, src) in scaled.iter_mut().zip(&points) {
+                        dst.x = rect.left as f32 + src.x * (201.0 / (count - 1) as f32);
+                        dst.y = rect.top as f32 + src.y * (154.0 / 100.0);
+                    }
+                    canvas.horizontal_grid(rect, rect, 2, 0x00e4_e5e8, 180);
+                    let t0 = std::time::Instant::now();
+                    canvas.polyline_area(
+                        &scaled,
+                        rect.bottom as f32,
+                        rect,
+                        0x0000_67c0,
+                        51,
+                        &mut scratch,
+                    );
+                    area_ns += t0.elapsed().as_nanos();
+                    let t1 = std::time::Instant::now();
+                    canvas.polyline(&scaled, 1.0, rect, 0x0000_67c0, None);
+                    line_ns += t1.elapsed().as_nanos();
+                    canvas.stroke_rect(rect, rect, 0x00e4_e5e8);
+                }
+            }
+            let total_us = total_start.elapsed().as_micros() / frames;
+            eprintln!(
+                "12 per-core + 7 sparklines ({count} pts): total={total_us} us/frame (area={} us, line={} us)",
+                area_ns / 1000 / frames,
+                line_ns / 1000 / frames
+            );
+        }
+        assert!(pixels.iter().any(|&p| p != 0x00ff_ffff));
     }
 }

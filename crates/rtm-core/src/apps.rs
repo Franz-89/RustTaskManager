@@ -483,6 +483,7 @@ mod tests {
             peak_working_set: 0,
             handle_count: 0,
             thread_count: 1,
+            suspended: false,
             io_total: IoCounters::default(),
             io_rates: IoRates::default(),
             gpu: None,
