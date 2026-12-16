@@ -34,7 +34,7 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 - [x] Profilo release snello: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`
 - [x] Manifest dell'applicazione: DPI PerMonitorV2, `asInvoker`, Common Controls v6, codepage UTF-8
 - [x] Aggiungere `.gitignore`, `README.md` e licenza
-- [ ] CI su GitHub Actions: `cargo fmt --check`, `clippy -D warnings`, test, build release con dimensione dell'eseguibile nel riepilogo (workflow scritto, da verificare al primo push)
+- [x] CI su GitHub Actions: `cargo fmt --check`, `clippy -D warnings`, test, build release con dimensione dell'eseguibile nel riepilogo
 
 ### 0.2 Banco di misura
 
