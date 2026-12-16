@@ -3,39 +3,59 @@
 //! Writes or removes `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution
 //! Options\taskmgr.exe` value `Debugger = "<full path of rtm.exe>"`.
 //! Elevation is requested on demand via `ShellExecuteExW` (`runas`) invoking `--ifeo on|off`.
+//!
+//! Because the registered program is started by Windows with whatever rights the caller
+//! asks for (including elevated ones), `rtm.exe` is only accepted when it lives in a
+//! folder ordinary users cannot write to: the Program Files folders on a fixed drive,
+//! checked on the final path (no UNC, no junction or short-name escape).
 
 use super::{
-    args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated, show_error_dialog,
+    ComGuard, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated, post_error,
+    show_error_dialog,
 };
 use crate::strings::{Key, Language, wide};
 use std::{
     env,
+    ffi::OsString,
     mem::size_of,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
 };
 use windows_sys::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-            ERROR_INVALID_DATA, ERROR_SUCCESS, GetLastError, HWND,
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME,
+            ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_TIMEOUT,
+            GetLastError, HWND, WAIT_OBJECT_0,
+        },
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+            GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
         },
         System::{
+            Com::CoTaskMemFree,
+            Environment::ExpandEnvironmentStringsW,
             Registry::{
-                HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
+                HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ,
                 REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
                 RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
             },
-            Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+            Threading::{GetExitCodeProcess, WaitForSingleObject},
         },
         UI::{
             Shell::{
-                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+                FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+                KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                SHGetKnownFolderPath, ShellExecuteExW,
             },
             WindowsAndMessaging::SW_HIDE,
         },
     },
-    core::PCWSTR,
+    core::{GUID, PCWSTR},
     w,
 };
 
@@ -44,6 +64,11 @@ pub const IFEO_SUBKEY_DISPLAY: &str =
 const IFEO_SUBKEY: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe");
 const DEBUGGER_VALUE: PCWSTR = w!("Debugger");
+const DRIVE_FIXED: u32 = 3;
+/// How long the unelevated instance waits for the elevated helper after UAC consent.
+const HELPER_TIMEOUT_MS: u32 = 60_000;
+
+static TOGGLE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Current state of the Task Manager IFEO `Debugger` registry value relative to this executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,55 +86,148 @@ pub enum IfeoStatus {
 pub enum UnsafePathReason {
     TempDirectory,
     DebugBuild,
+    /// A UNC path or a network share.
+    NetworkPath,
+    /// Removable, optical, RAM or otherwise not a fixed local drive.
+    NotFixedDrive,
+    /// Not inside a Program Files folder, so users may be able to replace the file.
+    NotProtectedFolder,
+    /// The final path could not be determined.
+    Unresolvable,
+}
+
+/// A `Debugger` registry value as stored and with environment variables expanded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebuggerValue {
+    pub raw: String,
+    pub expanded: String,
+}
+
+impl DebuggerValue {
+    /// A plain `REG_SZ` value, which needs no expansion.
+    pub fn plain(text: &str) -> Self {
+        Self {
+            raw: text.to_owned(),
+            expanded: text.to_owned(),
+        }
+    }
+}
+
+/// Removes a `\\?\` prefix from a path in UTF-16, mapping `\\?\UNC\server\share` to
+/// `\\server\share` and leaving other paths untouched.
+pub fn strip_verbatim_wide(path: &[u16]) -> Vec<u16> {
+    let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+    let (verbatim, unc, device) = (units(r"\\?\"), units(r"\\?\UNC\"), units(r"\??\"));
+    if let Some(rest) = path.strip_prefix(unc.as_slice()) {
+        let mut stripped = units(r"\\");
+        stripped.extend_from_slice(rest);
+        stripped
+    } else if let Some(rest) = path
+        .strip_prefix(verbatim.as_slice())
+        .or_else(|| path.strip_prefix(device.as_slice()))
+    {
+        rest.to_vec()
+    } else {
+        path.to_vec()
+    }
+}
+
+fn strip_verbatim(path: &str) -> String {
+    let wide: Vec<u16> = path.encode_utf16().collect();
+    String::from_utf16_lossy(&strip_verbatim_wide(&wide))
 }
 
 /// Normalizes an executable path for case-insensitive comparison.
 pub fn normalize_exe_path(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
-    let without_verbatim = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix(r"\??\"))
-        .unwrap_or(trimmed);
-    without_verbatim.replace('/', "\\").to_ascii_lowercase()
+    strip_verbatim(trimmed)
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+/// The quoted `Debugger` value for `exe` as NUL-terminated UTF-16, built from the
+/// wide path itself so no character is lost to a lossy conversion.
+pub fn debugger_value_wide(exe: &Path) -> Vec<u16> {
+    let path = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
+    let quote = u16::from(b'"');
+    let mut value = vec![quote];
+    value.extend(path);
+    value.push(quote);
+    value.push(0);
+    value
 }
 
 /// Formats the quoted `Debugger` registry value string for `exe`.
 pub fn format_debugger_value(exe: &Path) -> String {
-    let display = exe.display().to_string();
-    let clean = display.strip_prefix(r"\\?\").unwrap_or(&display);
-    format!("\"{clean}\"")
+    let value = debugger_value_wide(exe);
+    String::from_utf16_lossy(&value[..value.len() - 1])
 }
 
-/// Compares a raw IFEO `Debugger` value against `current_exe`.
-pub fn compare_debugger_value(raw_value: Option<&str>, current_exe: &Path) -> IfeoStatus {
-    let Some(raw) = raw_value.map(str::trim).filter(|s| !s.is_empty()) else {
+/// Compares a `Debugger` value against `current_exe`, using the expanded text.
+pub fn compare_debugger_value(value: Option<&DebuggerValue>, current_exe: &Path) -> IfeoStatus {
+    let Some(value) = value.filter(|value| !value.raw.trim().is_empty()) else {
         return IfeoStatus::Disabled;
     };
     let current_norm = normalize_exe_path(&current_exe.display().to_string());
-    let value_norm = normalize_exe_path(raw);
-    if !current_norm.is_empty() && value_norm == current_norm {
+    if !current_norm.is_empty() && normalize_exe_path(&value.expanded) == current_norm {
         IfeoStatus::EnabledByUs
     } else {
-        IfeoStatus::EnabledByOther(raw.to_owned())
+        IfeoStatus::EnabledByOther(value.raw.trim().to_owned())
     }
 }
 
-/// Refuses enabling IFEO when running from a temporary folder or from `target\debug`.
-pub fn validate_exe_path(exe: &Path, temp_dirs: &[PathBuf]) -> Result<(), UnsafePathReason> {
+/// What a registry change has to do once the current value is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Write,
+    Delete,
+    Nothing,
+}
+
+/// Decide the registry operation. A foreign `Debugger` value is only replaced on
+/// `force` (the UI sets it after the user confirmed) and is never deleted.
+fn plan_change(mode: IfeoMode, status: &IfeoStatus, force: bool) -> Result<Change, u32> {
+    match (mode, status) {
+        (IfeoMode::Enable, IfeoStatus::Disabled | IfeoStatus::EnabledByUs) => Ok(Change::Write),
+        (IfeoMode::Enable, IfeoStatus::EnabledByOther(_)) if force => Ok(Change::Write),
+        (IfeoMode::Disable, IfeoStatus::EnabledByUs) => Ok(Change::Delete),
+        (IfeoMode::Disable, IfeoStatus::Disabled) => Ok(Change::Nothing),
+        (_, IfeoStatus::EnabledByOther(_)) => Err(ERROR_ALREADY_EXISTS),
+    }
+}
+
+/// Whether `norm` (normalized, lowercase) is `dir` or inside it.
+fn is_inside(norm: &str, dir: &str) -> bool {
+    let dir = dir.trim_end_matches('\\');
+    !dir.is_empty()
+        && (norm == dir
+            || norm
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('\\')))
+}
+
+/// Decides whether `exe` (already resolved to its final path) may be registered:
+/// a drive-letter path, not in a temporary folder or a debug build, and inside one
+/// of `protected_dirs`. Drive type is checked separately by the caller.
+pub fn validate_exe_path(
+    exe: &Path,
+    temp_dirs: &[PathBuf],
+    protected_dirs: &[PathBuf],
+) -> Result<(), UnsafePathReason> {
     let norm = normalize_exe_path(&exe.display().to_string());
     if norm.is_empty() {
-        return Err(UnsafePathReason::TempDirectory);
+        return Err(UnsafePathReason::Unresolvable);
+    }
+    if norm.starts_with("\\\\") {
+        return Err(UnsafePathReason::NetworkPath);
+    }
+    let bytes = norm.as_bytes();
+    if !(bytes.len() >= 3 && bytes[0].is_ascii_lowercase() && &bytes[1..3] == b":\\") {
+        return Err(UnsafePathReason::Unresolvable);
     }
 
     for temp in temp_dirs {
-        let temp_norm = normalize_exe_path(&temp.display().to_string());
-        let temp_clean = temp_norm.trim_end_matches('\\');
-        if !temp_clean.is_empty()
-            && (norm == temp_clean
-                || norm
-                    .strip_prefix(temp_clean)
-                    .is_some_and(|rest| rest.starts_with('\\')))
-        {
+        if is_inside(&norm, &normalize_exe_path(&temp.display().to_string())) {
             return Err(UnsafePathReason::TempDirectory);
         }
     }
@@ -136,38 +254,60 @@ pub fn validate_exe_path(exe: &Path, temp_dirs: &[PathBuf]) -> Result<(), Unsafe
 
     // Refuse cargo debug build outputs: `target\debug` or `target\<triple>\debug`.
     for i in 0..components.len() {
-        if components[i] == "target" {
-            if components.get(i + 1).is_some_and(|c| c == "debug") {
-                return Err(UnsafePathReason::DebugBuild);
-            }
-            if components.get(i + 2).is_some_and(|c| c == "debug") {
-                return Err(UnsafePathReason::DebugBuild);
-            }
+        if components[i] == "target"
+            && (components.get(i + 1).is_some_and(|c| c == "debug")
+                || components.get(i + 2).is_some_and(|c| c == "debug"))
+        {
+            return Err(UnsafePathReason::DebugBuild);
         }
     }
 
-    Ok(())
+    let protected = protected_dirs
+        .iter()
+        .any(|dir| is_inside(&norm, &normalize_exe_path(&dir.display().to_string())));
+    if protected {
+        Ok(())
+    } else {
+        Err(UnsafePathReason::NotProtectedFolder)
+    }
+}
+
+fn reason_text(reason: Result<(), UnsafePathReason>) -> &'static str {
+    match reason {
+        Ok(()) => "allowed",
+        Err(UnsafePathReason::TempDirectory) => "refused (temporary folder)",
+        Err(UnsafePathReason::DebugBuild) => "refused (target\\debug build)",
+        Err(UnsafePathReason::NetworkPath) => "refused (network path)",
+        Err(UnsafePathReason::NotFixedDrive) => "refused (not a fixed drive)",
+        Err(UnsafePathReason::NotProtectedFolder) => "refused (not under Program Files)",
+        Err(UnsafePathReason::Unresolvable) => "refused (path cannot be resolved)",
+    }
 }
 
 /// Builds a human-readable dry-run report describing the exact registry operation that would run.
-pub fn format_dry_run_report(mode: IfeoMode, exe: &Path, temp_dirs: &[PathBuf]) -> String {
+pub fn format_dry_run_report(
+    mode: IfeoMode,
+    exe: &Path,
+    validation: Result<(), UnsafePathReason>,
+    status: Option<&IfeoStatus>,
+    force: bool,
+) -> String {
+    let current = match status {
+        Some(IfeoStatus::Disabled) => "none".to_owned(),
+        Some(IfeoStatus::EnabledByUs) => "this executable".to_owned(),
+        Some(IfeoStatus::EnabledByOther(other)) => format!("another program: {other}"),
+        None => "unreadable".to_owned(),
+    };
     match mode {
-        IfeoMode::Enable => {
-            let validation = match validate_exe_path(exe, temp_dirs) {
-                Ok(()) => "allowed",
-                Err(UnsafePathReason::TempDirectory) => "refused (temporary folder)",
-                Err(UnsafePathReason::DebugBuild) => "refused (target\\debug build)",
-            };
-            format!(
-                "[dry-run] IFEO Enable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: SET REG_SZ value \"Debugger\"\n  Data: {}\n  Path check: {validation}",
-                format_debugger_value(exe)
-            )
-        }
-        IfeoMode::Disable => {
-            format!(
-                "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\""
-            )
-        }
+        IfeoMode::Enable => format!(
+            "[dry-run] IFEO Enable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: SET REG_SZ value \"Debugger\"\n  Data: {}\n  Path check: {}\n  Current value: {current}\n  Overwrite foreign value: {}",
+            format_debugger_value(exe),
+            reason_text(validation),
+            if force { "yes (--force)" } else { "no" },
+        ),
+        IfeoMode::Disable => format!(
+            "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\" (only when it is ours)\n  Current value: {current}"
+        ),
     }
 }
 
@@ -183,16 +323,154 @@ fn known_temp_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Reads the live IFEO status for `taskmgr.exe` without requiring administrator rights.
-pub fn query_status() -> IfeoStatus {
-    let Ok(exe) = env::current_exe() else {
-        return IfeoStatus::Disabled;
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let mut path = null_mut();
+    // SAFETY: The folder ID is a static GUID and the output receives a CoTaskMem string.
+    let result = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut path) };
+    if result < 0 || path.is_null() {
+        return None;
+    }
+    // SAFETY: On success the string is NUL-terminated; it is freed right after the copy.
+    let folder = unsafe {
+        let mut len = 0;
+        while *path.add(len) != 0 {
+            len += 1;
+        }
+        let folder = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)));
+        CoTaskMemFree(path.cast());
+        folder
     };
-    let raw = read_debugger_value();
-    compare_debugger_value(raw.as_deref(), &exe)
+    Some(folder)
 }
 
-fn read_debugger_value() -> Option<String> {
+/// The Program Files folders, from the known-folder service (the registry, not the
+/// process environment, so a caller cannot redirect them).
+fn protected_dirs() -> Vec<PathBuf> {
+    [
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramFilesX64,
+    ]
+    .into_iter()
+    .filter_map(known_folder)
+    .collect()
+}
+
+/// The final path of this executable with every link, junction and 8.3 short name
+/// resolved, in `\\?\` form.
+fn final_exe_path() -> Option<PathBuf> {
+    let exe = wide(&env::current_exe().ok()?.display().to_string());
+    // SAFETY: The path is terminated; the handle is only used to ask for its final path.
+    let handle = unsafe {
+        CreateFileW(
+            exe.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle as isize == -1 {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: The handle is live and the buffer is writable for its stated length.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    } as usize;
+    // SAFETY: The handle was opened above.
+    unsafe { CloseHandle(handle) };
+    (len > 0 && len < buffer.len()).then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+fn drive_is_fixed(path: &Path) -> bool {
+    let normalized = strip_verbatim(&path.display().to_string());
+    let Some(root) = normalized.get(..3) else {
+        return false;
+    };
+    let root = wide(root);
+    // SAFETY: The root is a terminated drive root such as `C:\`.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// Resolves this executable and checks it may be registered. Returns the path to
+/// register (the final path, without the `\\?\` prefix).
+pub fn checked_exe_path() -> Result<PathBuf, UnsafePathReason> {
+    let resolved = final_exe_path().ok_or(UnsafePathReason::Unresolvable)?;
+    let plain = PathBuf::from(strip_verbatim(&resolved.display().to_string()));
+    // Reject network paths before asking about the drive type of a share.
+    if normalize_exe_path(&plain.display().to_string()).starts_with("\\\\") {
+        return Err(UnsafePathReason::NetworkPath);
+    }
+    if !drive_is_fixed(&plain) {
+        return Err(UnsafePathReason::NotFixedDrive);
+    }
+    validate_exe_path(&plain, &known_temp_dirs(), &protected_dirs())?;
+    Ok(plain)
+}
+
+/// The path this executable is compared with: its final path when resolvable.
+fn identity_path() -> Option<PathBuf> {
+    final_exe_path().or_else(|| env::current_exe().ok())
+}
+
+/// Reads the live IFEO status for `taskmgr.exe` without requiring administrator rights.
+/// A registry read error is reported as an error, never as "disabled".
+pub fn query_status_checked() -> Result<IfeoStatus, u32> {
+    let exe = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
+    Ok(compare_debugger_value(
+        read_debugger_value()?.as_ref(),
+        &exe,
+    ))
+}
+
+/// Status for the menu, where an unreadable value is shown as a foreign one so the
+/// menu never offers to overwrite something it could not read.
+pub fn query_status() -> IfeoStatus {
+    match query_status_checked() {
+        Ok(status) => status,
+        Err(code) => IfeoStatus::EnabledByOther(format_win32_error(code)),
+    }
+}
+
+/// Decodes registry string data: everything up to the first NUL.
+fn decode_registry_string(units: &[u16]) -> String {
+    let end = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+pub(super) fn expand_environment(text: &str) -> Option<String> {
+    let source = wide(text);
+    let mut buffer = vec![0u16; 1024];
+    for _ in 0..2 {
+        // SAFETY: The source is terminated and the buffer has the stated capacity.
+        let needed = unsafe {
+            ExpandEnvironmentStringsW(source.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        if needed == 0 {
+            return None;
+        }
+        if needed <= buffer.len() {
+            return Some(decode_registry_string(&buffer[..needed]));
+        }
+        buffer.resize(needed, 0);
+    }
+    None
+}
+
+/// Reads the `Debugger` value. `Ok(None)` means the key or value does not exist;
+/// every other failure is an `Err` carrying the Win32 error.
+pub fn read_debugger_value() -> Result<Option<DebuggerValue>, u32> {
     let mut hkey = null_mut();
     // SAFETY: IFEO_SUBKEY is static NUL-terminated; `hkey` receives the opened handle.
     let status = unsafe {
@@ -204,14 +482,25 @@ fn read_debugger_value() -> Option<String> {
             &mut hkey,
         )
     };
-    if status != ERROR_SUCCESS {
-        return None;
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
     }
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    let result = read_value(hkey);
+    // SAFETY: `hkey` was opened by RegOpenKeyExW above.
+    unsafe { RegCloseKey(hkey) };
+    result
+}
 
+fn read_value(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+) -> Result<Option<DebuggerValue>, u32> {
     let mut reg_type = 0u32;
     let mut byte_len = 0u32;
-    // SAFETY: Querying size with null data buffer is safe on the live registry handle.
-    let query = unsafe {
+    // SAFETY: Querying size with a null data buffer is allowed on the live handle.
+    let size = unsafe {
         RegQueryValueExW(
             hkey,
             DEBUGGER_VALUE,
@@ -221,10 +510,18 @@ fn read_debugger_value() -> Option<String> {
             &mut byte_len,
         )
     };
-    let value = if query == ERROR_SUCCESS && reg_type == REG_SZ && byte_len >= 2 {
-        let mut units = vec![0u16; (byte_len as usize).div_ceil(2)];
-        let mut actual_bytes = (units.len() * 2) as u32;
-        // SAFETY: `units` is writable for `actual_bytes` bytes.
+    if size == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if size != ERROR_SUCCESS && size != ERROR_MORE_DATA {
+        return Err(size);
+    }
+    // The value may grow between the size query and the read, so retry a few times.
+    let mut capacity = byte_len as usize;
+    for _ in 0..4 {
+        let mut units = vec![0u16; capacity.div_ceil(2) + 1];
+        let mut actual = (units.len() * 2) as u32;
+        // SAFETY: `units` is writable for `actual` bytes.
         let read = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -232,42 +529,48 @@ fn read_debugger_value() -> Option<String> {
                 null(),
                 &mut reg_type,
                 units.as_mut_ptr().cast(),
-                &mut actual_bytes,
+                &mut actual,
             )
         };
-        if read == ERROR_SUCCESS && reg_type == REG_SZ {
-            let count = (actual_bytes as usize) / 2;
-            let trimmed = units[..count.min(units.len())]
-                .iter()
-                .copied()
-                .take_while(|&c| c != 0)
-                .collect::<Vec<_>>();
-            Some(String::from_utf16_lossy(&trimmed))
-        } else {
-            None
+        match read {
+            ERROR_SUCCESS => {
+                let count = ((actual as usize) / 2).min(units.len());
+                return Ok(Some(match reg_type {
+                    REG_SZ => DebuggerValue::plain(&decode_registry_string(&units[..count])),
+                    REG_EXPAND_SZ => {
+                        let raw = decode_registry_string(&units[..count]);
+                        let expanded = expand_environment(&raw).unwrap_or_else(|| raw.clone());
+                        DebuggerValue { raw, expanded }
+                    }
+                    other => {
+                        DebuggerValue::plain(&format!("(unsupported registry value type {other})"))
+                    }
+                }));
+            }
+            ERROR_MORE_DATA => capacity = (actual as usize).max(capacity * 2),
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            error => return Err(error),
         }
-    } else {
-        None
-    };
-
-    // SAFETY: `hkey` was opened by RegOpenKeyExW above.
-    unsafe { RegCloseKey(hkey) };
-    value
+    }
+    Err(ERROR_MORE_DATA)
 }
 
 /// Runs the non-UI `--ifeo on|off` helper mode. Returns the process exit code (0 on success).
 /// When `dry_run` is `true`, nothing is written to the registry; the planned operation is printed.
-pub fn run_cli_mode(mode: IfeoMode, dry_run: bool) -> i32 {
-    let Ok(exe) = env::current_exe() else {
-        eprintln!("Could not determine current executable path.");
-        return 1;
-    };
-    let temp_dirs = known_temp_dirs();
+pub fn run_cli_mode(mode: IfeoMode, dry_run: bool, force: bool) -> i32 {
     if dry_run {
-        println!("{}", format_dry_run_report(mode, &exe, &temp_dirs));
+        let (exe, validation) = match checked_exe_path() {
+            Ok(path) => (path, Ok(())),
+            Err(reason) => (env::current_exe().unwrap_or_default(), Err(reason)),
+        };
+        let status = query_status_checked().ok();
+        println!(
+            "{}",
+            format_dry_run_report(mode, &exe, validation, status.as_ref(), force)
+        );
         return 0;
     }
-    match apply_registry_change(mode, &exe, &temp_dirs) {
+    match apply_registry_change(mode, force) {
         Ok(()) => 0,
         Err(code) => {
             eprintln!("IFEO change failed: {}", format_win32_error(code));
@@ -276,157 +579,190 @@ pub fn run_cli_mode(mode: IfeoMode, dry_run: bool) -> i32 {
     }
 }
 
-fn apply_registry_change(mode: IfeoMode, exe: &Path, temp_dirs: &[PathBuf]) -> Result<(), u32> {
-    match mode {
-        IfeoMode::Enable => {
-            if validate_exe_path(exe, temp_dirs).is_err() {
-                return Err(ERROR_INVALID_DATA);
-            }
-            let mut hkey = null_mut();
-            // SAFETY: Static NUL-terminated subkey; `hkey` receives the opened/created key handle.
-            let status = unsafe {
-                RegCreateKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    IFEO_SUBKEY,
-                    0,
-                    null(),
-                    REG_OPTION_NON_VOLATILE,
-                    KEY_SET_VALUE | KEY_WOW64_64KEY,
-                    null(),
-                    &mut hkey,
-                    null_mut(),
-                )
-            };
-            if status != ERROR_SUCCESS {
-                return Err(status);
-            }
-            let data = wide(&format_debugger_value(exe));
-            // SAFETY: `hkey` is live and `data` is a NUL-terminated UTF-16 buffer of exact byte length.
-            let set_status = unsafe {
-                RegSetValueExW(
-                    hkey,
-                    DEBUGGER_VALUE,
-                    0,
-                    REG_SZ,
-                    data.as_ptr().cast(),
-                    (data.len() * size_of::<u16>()) as u32,
-                )
-            };
-            // SAFETY: `hkey` was created/opened above.
-            unsafe { RegCloseKey(hkey) };
-            if set_status == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(set_status)
-            }
+fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
+    let identity = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
+    let status = compare_debugger_value(read_debugger_value()?.as_ref(), &identity);
+    match plan_change(mode, &status, force)? {
+        Change::Nothing => Ok(()),
+        Change::Write => {
+            let exe = checked_exe_path().map_err(|_| ERROR_BAD_PATHNAME)?;
+            write_debugger(&exe)
         }
-        IfeoMode::Disable => {
-            let mut hkey = null_mut();
-            // SAFETY: Static NUL-terminated subkey; `hkey` receives the opened handle.
-            let status = unsafe {
-                RegOpenKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    IFEO_SUBKEY,
-                    0,
-                    KEY_SET_VALUE | KEY_WOW64_64KEY,
-                    &mut hkey,
-                )
-            };
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            if status != ERROR_SUCCESS {
-                return Err(status);
-            }
-            // SAFETY: `hkey` is live and DEBUGGER_VALUE is a static NUL-terminated string.
-            let del_status = unsafe { RegDeleteValueW(hkey, DEBUGGER_VALUE) };
-            // SAFETY: `hkey` was opened above.
-            unsafe { RegCloseKey(hkey) };
-            if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(del_status)
-            }
-        }
+        Change::Delete => delete_debugger(),
     }
 }
 
-/// Handles `Command::ToggleReplaceTaskManager` from the UI, showing validation/confirmation
-/// dialogs and elevating via `--ifeo on|off` when needed.
-pub fn toggle_from_ui(owner: HWND, language: Language) {
-    let status = query_status();
-    let title = language.get(Key::ReplaceTaskManager);
+fn write_debugger(exe: &Path) -> Result<(), u32> {
+    let mut hkey = null_mut();
+    // SAFETY: Static NUL-terminated subkey; `hkey` receives the opened/created key handle.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            IFEO_SUBKEY,
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    let data = debugger_value_wide(exe);
+    // SAFETY: `hkey` is live and `data` is a NUL-terminated UTF-16 buffer of exact byte length.
+    let set_status = unsafe {
+        RegSetValueExW(
+            hkey,
+            DEBUGGER_VALUE,
+            0,
+            REG_SZ,
+            data.as_ptr().cast(),
+            (data.len() * size_of::<u16>()) as u32,
+        )
+    };
+    // SAFETY: `hkey` was created/opened above.
+    unsafe { RegCloseKey(hkey) };
+    if set_status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(set_status)
+    }
+}
 
-    let mode = match status {
-        IfeoStatus::EnabledByUs => IfeoMode::Disable,
-        IfeoStatus::Disabled => {
-            let Ok(exe) = env::current_exe() else {
-                return;
-            };
-            if let Err(reason) = validate_exe_path(&exe, &known_temp_dirs()) {
-                show_unsafe_path_dialog(owner, language, reason);
-                return;
-            }
-            let confirmed = confirm_task_dialog(
+fn delete_debugger() -> Result<(), u32> {
+    let mut hkey = null_mut();
+    // SAFETY: Static NUL-terminated subkey; `hkey` receives the opened handle.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            IFEO_SUBKEY,
+            0,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    // SAFETY: `hkey` is live and DEBUGGER_VALUE is a static NUL-terminated string.
+    let del_status = unsafe { RegDeleteValueW(hkey, DEBUGGER_VALUE) };
+    // SAFETY: `hkey` was opened above.
+    unsafe { RegCloseKey(hkey) };
+    if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(del_status)
+    }
+}
+
+/// Handles `Command::ToggleReplaceTaskManager` from the UI. Dialogs and the cheap
+/// checks run here on the UI thread; the registry write or the elevated helper (UAC
+/// and the wait for it) run on a worker thread that reports errors back to the UI.
+pub fn toggle_from_ui(owner: HWND, language: Language) {
+    let title = language.get(Key::ReplaceTaskManager);
+    let status = match query_status_checked() {
+        Ok(status) => status,
+        Err(code) => {
+            show_error_dialog(
                 owner,
                 title,
-                language.get(Key::IfeoEnableTitle),
-                language.get(Key::IfeoEnableBody),
-                language.get(Key::IfeoEnableButton),
-                false,
+                language.get(Key::IfeoErrorTitle),
+                &format_win32_error(code),
             );
-            if !confirmed {
+            return;
+        }
+    };
+
+    let (mode, force) = match status {
+        IfeoStatus::EnabledByUs => (IfeoMode::Disable, false),
+        IfeoStatus::Disabled => {
+            if !confirm_enable(owner, language, None) {
                 return;
             }
-            IfeoMode::Enable
+            (IfeoMode::Enable, false)
         }
         IfeoStatus::EnabledByOther(other) => {
-            let Ok(exe) = env::current_exe() else {
-                return;
-            };
-            if let Err(reason) = validate_exe_path(&exe, &known_temp_dirs()) {
-                show_unsafe_path_dialog(owner, language, reason);
+            if !confirm_enable(owner, language, Some(&other)) {
                 return;
             }
+            (IfeoMode::Enable, true)
+        }
+    };
+
+    if TOGGLE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let owner_id = owner as isize;
+    let failed_title = language.get(Key::IfeoErrorTitle);
+    let changed = language.get(Key::IfeoChangedBody);
+    let spawned = thread::Builder::new()
+        .name("rtm-ifeo".to_owned())
+        .spawn(move || {
+            let _com = ComGuard::init();
+            let result = if is_elevated() {
+                apply_registry_change(mode, force)
+            } else {
+                launch_elevated_helper(owner_id as HWND, mode, force)
+            };
+            TOGGLE_RUNNING.store(false, Ordering::Release);
+            if let Err(code) = result
+                && code != ERROR_CANCELLED
+            {
+                let message = if code == ERROR_ALREADY_EXISTS {
+                    changed.to_owned()
+                } else {
+                    format_win32_error(code)
+                };
+                post_error(owner_id, title, failed_title, &message);
+            }
+        });
+    if spawned.is_err() {
+        TOGGLE_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Validate the location and ask the user. `other` is a foreign `Debugger` value
+/// that will be replaced.
+fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool {
+    let title = language.get(Key::ReplaceTaskManager);
+    if let Err(reason) = checked_exe_path() {
+        show_unsafe_path_dialog(owner, language, reason);
+        return false;
+    }
+    match other {
+        None => confirm_task_dialog(
+            owner,
+            title,
+            language.get(Key::IfeoEnableTitle),
+            language.get(Key::IfeoEnableBody),
+            language.get(Key::IfeoEnableButton),
+            false,
+        ),
+        Some(other) => {
             let body = format!(
                 "{}\n{}\n\n{}",
                 language.get(Key::IfeoOtherCurrent),
                 other,
                 language.get(Key::IfeoEnableBody),
             );
-            let confirmed = confirm_task_dialog(
+            confirm_task_dialog(
                 owner,
                 title,
                 language.get(Key::IfeoOtherTitle),
                 &body,
                 language.get(Key::IfeoOverwriteButton),
                 true,
-            );
-            if !confirmed {
-                return;
-            }
-            IfeoMode::Enable
+            )
         }
-    };
-
-    let result = if is_elevated() {
-        let Ok(exe) = env::current_exe() else {
-            return;
-        };
-        apply_registry_change(mode, &exe, &known_temp_dirs())
-    } else {
-        launch_elevated_helper(owner, mode)
-    };
-
-    if let Err(code) = result
-        && code != ERROR_CANCELLED
-    {
-        show_error_dialog(
-            owner,
-            title,
-            language.get(Key::IfeoErrorTitle),
-            &format_win32_error(code),
-        );
     }
 }
 
@@ -434,6 +770,10 @@ fn show_unsafe_path_dialog(owner: HWND, language: Language, reason: UnsafePathRe
     let body = match reason {
         UnsafePathReason::TempDirectory => language.get(Key::IfeoUnsafeTempBody),
         UnsafePathReason::DebugBuild => language.get(Key::IfeoUnsafeDebugBody),
+        UnsafePathReason::NetworkPath
+        | UnsafePathReason::NotFixedDrive
+        | UnsafePathReason::NotProtectedFolder
+        | UnsafePathReason::Unresolvable => language.get(Key::IfeoUnsafeLocationBody),
     };
     show_error_dialog(
         owner,
@@ -443,13 +783,25 @@ fn show_unsafe_path_dialog(owner: HWND, language: Language, reason: UnsafePathRe
     );
 }
 
-fn launch_elevated_helper(owner: HWND, mode: IfeoMode) -> Result<(), u32> {
+/// The command-line arguments of the elevated helper.
+fn helper_arguments(mode: IfeoMode, force: bool) -> String {
+    let mut arguments = match mode {
+        IfeoMode::Enable => "--ifeo on".to_owned(),
+        IfeoMode::Disable => "--ifeo off".to_owned(),
+    };
+    if force {
+        arguments.push_str(" --force");
+    }
+    arguments
+}
+
+/// Runs the helper elevated and waits for it, at most [`HELPER_TIMEOUT_MS`] after
+/// the user consented. Runs on a worker thread.
+fn launch_elevated_helper(owner: HWND, mode: IfeoMode, force: bool) -> Result<(), u32> {
     let exe = env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
-    let file = wide(&exe.display().to_string());
-    let params = wide(match mode {
-        IfeoMode::Enable => "--ifeo on",
-        IfeoMode::Disable => "--ifeo off",
-    });
+    let mut file = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
+    file.push(0);
+    let params = wide(&helper_arguments(mode, force));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -471,102 +823,267 @@ fn launch_elevated_helper(owner: HWND, mode: IfeoMode) -> Result<(), u32> {
     }
 
     // SAFETY: SEE_MASK_NOCLOSEPROCESS grants ownership of `info.hProcess`; we wait for the
-    // elevated helper to finish, read its exit code, and close the handle.
-    let exit_code = unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let mut code = 1u32;
-        GetExitCodeProcess(info.hProcess, &mut code);
+    // elevated helper for a bounded time, read its exit code, and close the handle.
+    let outcome = unsafe {
+        let outcome = if WaitForSingleObject(info.hProcess, HELPER_TIMEOUT_MS) == WAIT_OBJECT_0 {
+            let mut code = 1u32;
+            GetExitCodeProcess(info.hProcess, &mut code);
+            code
+        } else {
+            ERROR_TIMEOUT
+        };
         CloseHandle(info.hProcess);
-        code
+        outcome
     };
-    if exit_code == 0 {
-        Ok(())
-    } else {
-        Err(exit_code)
-    }
+    if outcome == 0 { Ok(()) } else { Err(outcome) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const PROGRAM_FILES: &str = r"C:\Program Files";
+
+    fn protected() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from(PROGRAM_FILES),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ]
+    }
+
+    fn temps() -> Vec<PathBuf> {
+        vec![PathBuf::from(r"C:\Users\alice\AppData\Local\Temp")]
+    }
+
+    fn check(path: &str) -> Result<(), UnsafePathReason> {
+        validate_exe_path(Path::new(path), &temps(), &protected())
+    }
+
     #[test]
     fn compares_debugger_values_case_insensitively_with_quotes() {
         let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let value = |text: &str| DebuggerValue::plain(text);
 
         assert_eq!(compare_debugger_value(None, exe), IfeoStatus::Disabled);
         assert_eq!(
-            compare_debugger_value(Some("  "), exe),
+            compare_debugger_value(Some(&value("  ")), exe),
             IfeoStatus::Disabled
         );
         assert_eq!(
-            compare_debugger_value(Some(r#""c:\program files\rusttaskmanager\RTM.EXE""#), exe),
+            compare_debugger_value(
+                Some(&value(r#""c:\program files\rusttaskmanager\RTM.EXE""#)),
+                exe
+            ),
             IfeoStatus::EnabledByUs
         );
         assert_eq!(
-            compare_debugger_value(Some(r"\\?\C:\Program Files\RustTaskManager\rtm.exe"), exe),
+            compare_debugger_value(
+                Some(&value(r"\\?\C:\Program Files\RustTaskManager\rtm.exe")),
+                exe
+            ),
             IfeoStatus::EnabledByUs
         );
         assert_eq!(
-            compare_debugger_value(Some(r#""C:\Tools\procexp64.exe""#), exe),
+            compare_debugger_value(Some(&value(r#""C:\Tools\procexp64.exe""#)), exe),
             IfeoStatus::EnabledByOther(r#""C:\Tools\procexp64.exe""#.to_owned())
         );
     }
 
     #[test]
-    fn refuses_temp_and_target_debug_paths_but_allows_stable_paths() {
-        let temps = vec![PathBuf::from(r"C:\Users\alice\AppData\Local\Temp")];
+    fn expanded_values_are_compared_but_the_raw_text_is_shown() {
+        let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let ours = DebuggerValue {
+            raw: r"%ProgramFiles%\RustTaskManager\rtm.exe".to_owned(),
+            expanded: r"C:\Program Files\RustTaskManager\rtm.exe".to_owned(),
+        };
+        assert_eq!(
+            compare_debugger_value(Some(&ours), exe),
+            IfeoStatus::EnabledByUs
+        );
+        let other = DebuggerValue {
+            raw: r"%ProgramFiles%\SystemInformer\SystemInformer.exe".to_owned(),
+            expanded: r"C:\Program Files\SystemInformer\SystemInformer.exe".to_owned(),
+        };
+        assert_eq!(
+            compare_debugger_value(Some(&other), exe),
+            IfeoStatus::EnabledByOther(other.raw.clone())
+        );
+    }
+
+    #[test]
+    fn registry_strings_stop_at_the_first_nul() {
+        let units: Vec<u16> = "ab\0cd".encode_utf16().collect();
+        assert_eq!(decode_registry_string(&units), "ab");
+        assert_eq!(decode_registry_string(&units[..2]), "ab");
+        assert_eq!(decode_registry_string(&[]), "");
+    }
+
+    #[test]
+    fn requires_a_protected_fixed_local_folder() {
+        assert_eq!(check(r"C:\Program Files\RustTaskManager\rtm.exe"), Ok(()));
+        assert_eq!(check(r"\\?\C:\Program Files (x86)\RTM\rtm.exe"), Ok(()));
+        // Case differences must not matter.
+        assert_eq!(check(r"c:\PROGRAM FILES\RTM\rtm.exe"), Ok(()));
+        assert_eq!(
+            check(r"C:\Users\alice\Downloads\rtm.exe"),
+            Err(UnsafePathReason::NotProtectedFolder)
+        );
+        assert_eq!(
+            check(r"C:\WebDev\RustTaskManager\target\release\rtm.exe"),
+            Err(UnsafePathReason::NotProtectedFolder)
+        );
+        assert_eq!(
+            check(r"C:\Program Files Evil\rtm.exe"),
+            Err(UnsafePathReason::NotProtectedFolder)
+        );
+    }
+
+    #[test]
+    fn refuses_network_unresolved_temp_and_debug_paths() {
+        assert_eq!(
+            check(r"\\nas\tools\rtm.exe"),
+            Err(UnsafePathReason::NetworkPath)
+        );
+        assert_eq!(
+            check(r"\\?\UNC\nas\tools\rtm.exe"),
+            Err(UnsafePathReason::NetworkPath)
+        );
+        assert_eq!(check(""), Err(UnsafePathReason::Unresolvable));
+        assert_eq!(check(r"rtm.exe"), Err(UnsafePathReason::Unresolvable));
+        assert_eq!(
+            check(r"C:\Users\alice\AppData\Local\Temp\rtm.exe"),
+            Err(UnsafePathReason::TempDirectory)
+        );
+        assert_eq!(
+            check(r"C:\Windows\Temp\sub\rtm.exe"),
+            Err(UnsafePathReason::TempDirectory)
+        );
+        assert_eq!(
+            check(r"C:\WebDev\RustTaskManager\target\debug\rtm.exe"),
+            Err(UnsafePathReason::DebugBuild)
+        );
+        assert_eq!(
+            check(r"C:\WebDev\RustTaskManager\target\x86_64-pc-windows-msvc\debug\rtm.exe"),
+            Err(UnsafePathReason::DebugBuild)
+        );
+        // Even inside a protected folder, a temp folder inside it stays refused.
+        assert_eq!(
+            validate_exe_path(
+                Path::new(r"C:\Program Files\Sub\rtm.exe"),
+                &[PathBuf::from(r"C:\Program Files\Sub")],
+                &protected()
+            ),
+            Err(UnsafePathReason::TempDirectory)
+        );
+    }
+
+    #[test]
+    fn debugger_value_strips_the_verbatim_prefix_correctly() {
+        let wide_text = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let strip = |text: &str| String::from_utf16_lossy(&strip_verbatim_wide(&wide_text(text)));
+        assert_eq!(
+            strip(r"\\?\C:\Program Files\rtm.exe"),
+            r"C:\Program Files\rtm.exe"
+        );
+        assert_eq!(strip(r"\\?\UNC\nas\tools\rtm.exe"), r"\\nas\tools\rtm.exe");
+        assert_eq!(strip(r"C:\plain\rtm.exe"), r"C:\plain\rtm.exe");
+        assert_eq!(strip(r"\\nas\tools\rtm.exe"), r"\\nas\tools\rtm.exe");
 
         assert_eq!(
-            validate_exe_path(
-                Path::new(r"C:\Users\alice\AppData\Local\Temp\rtm.exe"),
-                &temps
-            ),
-            Err(UnsafePathReason::TempDirectory)
+            format_debugger_value(Path::new(r"\\?\C:\Program Files\RTM\rtm.exe")),
+            r#""C:\Program Files\RTM\rtm.exe""#
         );
         assert_eq!(
-            validate_exe_path(Path::new(r"C:\Windows\Temp\sub\rtm.exe"), &[]),
-            Err(UnsafePathReason::TempDirectory)
+            format_debugger_value(Path::new(r"\\?\UNC\nas\tools\rtm.exe")),
+            r#""\\nas\tools\rtm.exe""#
+        );
+        let value = debugger_value_wide(Path::new(r"C:\Pröjekt\rtm.exe"));
+        assert_eq!(value.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16_lossy(&value[..value.len() - 1]),
+            "\"C:\\Pröjekt\\rtm.exe\""
         );
         assert_eq!(
-            validate_exe_path(
-                Path::new(r"C:\WebDev\RustTaskManager\target\debug\rtm.exe"),
-                &temps
-            ),
-            Err(UnsafePathReason::DebugBuild)
+            normalize_exe_path(r"\\?\UNC\NAS\Tools\rtm.exe"),
+            r"\\nas\tools\rtm.exe"
+        );
+    }
+
+    #[test]
+    fn foreign_values_are_never_deleted_or_silently_overwritten() {
+        let other = IfeoStatus::EnabledByOther("x".into());
+        assert_eq!(
+            plan_change(IfeoMode::Enable, &IfeoStatus::Disabled, false),
+            Ok(Change::Write)
         );
         assert_eq!(
-            validate_exe_path(
-                Path::new(r"C:\WebDev\RustTaskManager\target\x86_64-pc-windows-msvc\debug\rtm.exe"),
-                &temps
-            ),
-            Err(UnsafePathReason::DebugBuild)
+            plan_change(IfeoMode::Enable, &IfeoStatus::EnabledByUs, false),
+            Ok(Change::Write)
         );
         assert_eq!(
-            validate_exe_path(
-                Path::new(r"C:\Program Files\RustTaskManager\rtm.exe"),
-                &temps
-            ),
-            Ok(())
+            plan_change(IfeoMode::Enable, &other, false),
+            Err(ERROR_ALREADY_EXISTS)
         );
         assert_eq!(
-            validate_exe_path(
-                Path::new(r"C:\WebDev\RustTaskManager\target\release\rtm.exe"),
-                &temps
-            ),
-            Ok(())
+            plan_change(IfeoMode::Enable, &other, true),
+            Ok(Change::Write)
         );
+        assert_eq!(
+            plan_change(IfeoMode::Disable, &IfeoStatus::EnabledByUs, false),
+            Ok(Change::Delete)
+        );
+        assert_eq!(
+            plan_change(IfeoMode::Disable, &IfeoStatus::Disabled, false),
+            Ok(Change::Nothing)
+        );
+        // --force never makes Disable delete someone else's value.
+        assert_eq!(
+            plan_change(IfeoMode::Disable, &other, true),
+            Err(ERROR_ALREADY_EXISTS)
+        );
+    }
+
+    #[test]
+    fn helper_arguments_carry_force_only_when_requested() {
+        assert_eq!(helper_arguments(IfeoMode::Enable, false), "--ifeo on");
+        assert_eq!(
+            helper_arguments(IfeoMode::Enable, true),
+            "--ifeo on --force"
+        );
+        assert_eq!(helper_arguments(IfeoMode::Disable, false), "--ifeo off");
     }
 
     #[test]
     fn formats_dry_run_reports_cleanly() {
         let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
-        let on = format_dry_run_report(IfeoMode::Enable, exe, &[]);
+        let on = format_dry_run_report(
+            IfeoMode::Enable,
+            exe,
+            Ok(()),
+            Some(&IfeoStatus::Disabled),
+            false,
+        );
         assert!(on.contains("Image File Execution Options\\taskmgr.exe"));
         assert!(on.contains("\"C:\\Program Files\\RustTaskManager\\rtm.exe\""));
         assert!(on.contains("allowed"));
 
-        let off = format_dry_run_report(IfeoMode::Disable, exe, &[]);
+        let refused = format_dry_run_report(
+            IfeoMode::Enable,
+            exe,
+            Err(UnsafePathReason::NotProtectedFolder),
+            None,
+            false,
+        );
+        assert!(refused.contains("not under Program Files"));
+        assert!(refused.contains("unreadable"));
+
+        let off = format_dry_run_report(
+            IfeoMode::Disable,
+            exe,
+            Ok(()),
+            Some(&IfeoStatus::EnabledByUs),
+            false,
+        );
         assert!(off.contains("DELETE"));
         assert!(off.contains("Debugger"));
     }

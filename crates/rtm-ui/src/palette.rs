@@ -235,6 +235,8 @@ const COMMANDS: &[(Command, Key)] = &[
     (Command::NewTask, Key::NewTask),
     (Command::SwitchTab(Tab::Processes), Key::Processes),
     (Command::SwitchTab(Tab::Performance), Key::Performance),
+    (Command::SwitchTab(Tab::Diagnosis), Key::Diagnosis),
+    (Command::ToggleRecordInBackground, Key::RecordInBackground),
     (Command::FocusSearch, Key::PaletteFocusSearch),
     (Command::SampleNow, Key::PaletteSampleNow),
     (Command::PickWindow, Key::PickWindow),

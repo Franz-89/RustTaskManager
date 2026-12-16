@@ -1,3 +1,4 @@
+pub mod diagnosis;
 pub mod performance;
 pub mod processes;
 

@@ -1,9 +1,9 @@
 use crate::{
     actions_ui,
     app::{App, PendingDialog},
-    commands::{Command, Navigation},
+    commands::{Command, Navigation, Tab},
     integration::{
-        about, args,
+        self, about, args,
         compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
         ifeo, run_task,
         single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
@@ -37,7 +37,7 @@ use windows_sys::{
             Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE},
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow},
             Input::KeyboardAndMouse::*,
-            Shell::NIN_SELECT,
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIN_SELECT},
             WindowsAndMessaging::*,
         },
     },
@@ -58,12 +58,18 @@ pub const TRAY_CALLBACK: u32 = WM_APP + 10;
 const HIDE_TO_TRAY: u32 = WM_APP + 11;
 const SHOW_TRAY_MENU: u32 = WM_APP + 12;
 const RUN_DIALOG: u32 = WM_APP + 13;
+const WHO_RESULT: u32 = WM_APP + 14;
+/// Sent with `WM_DROPFILES` by Explorer; both must pass UIPI for an elevated window.
+const WM_COPYGLOBALDATA: u32 = 0x0049;
 pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
 const SAVE_TIMER: usize = 1;
 const SAVE_DELAY_MS: u32 = 600;
 const SEARCH_ID: usize = 1;
 const PALETTE_ID: usize = 2;
+const PORT_ID: usize = 3;
 const MAX_SEARCH: usize = 1024;
+/// Files taken from one drop.
+const MAX_DROPPED: usize = 32;
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
@@ -120,14 +126,14 @@ impl Drop for MainWindow {
 pub fn run() -> Result<()> {
     let launch_args = args::parse_os_args();
     if let Some(ifeo_mode) = launch_args.ifeo {
-        let code = ifeo::run_cli_mode(ifeo_mode, launch_args.dry_run);
+        let code = ifeo::run_cli_mode(ifeo_mode, launch_args.dry_run, launch_args.force);
         if code == 0 {
             return Ok(());
         }
         std::process::exit(code);
     }
 
-    actions_ui::wait_for_elevation_handoff();
+    actions_ui::wait_for_elevation_handoff(launch_args.restart_from);
 
     match single_instance::acquire(CLASS_NAME, &launch_args) {
         AcquireResult::Primary(guard) => {
@@ -146,6 +152,7 @@ pub fn run() -> Result<()> {
     set_theme(theme);
     let language = Language::current();
     let window = show_window(language)?;
+    single_instance::allow_forwarded_messages(window.hwnd);
     theme.apply_title_bar(window.hwnd);
 
     let settings = Settings::load();
@@ -301,6 +308,18 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         app.execute(Command::OpenCommandPalette);
         return true;
     }
+    if app.port_has_focus() && !app.palette_is_open() {
+        // The port field of the Diagnosis tab is a plain edit: only Enter, Esc and the
+        // tab keys are ours.
+        match key {
+            VK_RETURN => app.execute(Command::QueryPort),
+            VK_ESCAPE => app.execute(Command::FocusTable),
+            VK_TAB if ctrl => app.switch_tab(),
+            VK_TAB => app.execute(Command::FocusTable),
+            _ => return false,
+        }
+        return true;
+    }
     if app.palette_is_open() {
         if message.message == WM_SYSKEYDOWN {
             return false;
@@ -338,6 +357,12 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
             app.switch_tab();
             return true;
         }
+        VK_1 | VK_2 | VK_3 if ctrl && !shift => {
+            let tab = Tab::ALL[usize::from(key - VK_1)];
+            app.execute(Command::SwitchTab(tab));
+            return true;
+        }
+        VK_RETURN if !searching && app.on_diagnosis_tab() => Command::Navigate(Navigation::Toggle),
         VK_TAB if searching => Command::FocusTable,
         VK_TAB => Command::FocusSearch,
         VK_F5 => Command::SampleNow,
@@ -582,13 +607,31 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_COPYDATA => {
-            if let Some(event) = single_instance::decode_copy_data(lparam) {
-                with_app(hwnd, |app| match event {
-                    CopyDataEvent::SelectPid(pid) => app.on_forwarded_select_pid(pid),
-                    CopyDataEvent::RequestedTab(tab) => app.on_forwarded_tab(tab),
-                });
+            // wParam names the sender's window; a sender that is not one of our own
+            // instances is ignored.
+            if single_instance::sender_is_genuine(wparam) {
+                // SAFETY: lparam is the LPARAM of the WM_COPYDATA message being handled.
+                if let Some(event) = unsafe { single_instance::decode_copy_data(lparam) } {
+                    with_app(hwnd, |app| match event {
+                        CopyDataEvent::SelectProcess(key) => app.on_forwarded_select(key),
+                        CopyDataEvent::RequestedTab(tab) => app.on_forwarded_tab(tab),
+                    });
+                }
             }
             return 1;
+        }
+        WHO_RESULT => {
+            with_app(hwnd, App::on_who_result);
+            return 0;
+        }
+        WM_DROPFILES => {
+            let paths = take_dropped_files(wparam as HDROP);
+            with_app(hwnd, |app| app.on_files_dropped(paths));
+            return 0;
+        }
+        integration::ASYNC_RESULT => {
+            integration::show_pending_errors(hwnd);
+            return 0;
         }
         actions_ui::REQUEST => {
             if let Some(Some((ui, request, skip))) = with_app(hwnd, App::take_action_request) {
@@ -779,6 +822,11 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
         PendingDialog::NewTask => run_task::show_run_task_dialog(hwnd, language, theme),
         PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
         PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
+        PendingDialog::BrowseFile => {
+            if let Some(path) = crate::who::pick_file(hwnd, language.get(Key::WhoBrowseTitle)) {
+                app.borrow_mut().on_files_dropped(vec![path]);
+            }
+        }
     }
 }
 
@@ -899,8 +947,49 @@ pub fn post_menu(hwnd: HWND) {
 pub fn post_dialog(hwnd: HWND) {
     post(hwnd, RUN_DIALOG);
 }
+pub fn post_who_result(hwnd: isize) {
+    post(hwnd as HWND, WHO_RESULT);
+}
 pub fn post_close(hwnd: HWND) {
     post(hwnd, WM_CLOSE);
+}
+
+/// Lets the window receive dropped files, also from a non-elevated Explorer when this
+/// process is elevated.
+pub fn accept_file_drops(hwnd: HWND) {
+    // SAFETY: The window belongs to this process and thread; the optional filter output is
+    // null. DragAcceptFiles only sets an extended style.
+    unsafe {
+        for message in [WM_DROPFILES, WM_COPYGLOBALDATA] {
+            ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, null_mut());
+        }
+        DragAcceptFiles(hwnd, 1);
+    }
+}
+
+/// Reads the paths of a `WM_DROPFILES` drop (at most [`MAX_DROPPED`]) and releases it.
+fn take_dropped_files(drop: HDROP) -> Vec<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut paths = Vec::new();
+    // SAFETY: `drop` is the HDROP of the WM_DROPFILES being handled. A null buffer asks for
+    // the count; the name buffers are sized from the reported lengths plus the terminator,
+    // and the drop is released once with DragFinish.
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, null_mut(), 0) as usize;
+        for index in 0..count.min(MAX_DROPPED) {
+            let length = DragQueryFileW(drop, index as u32, null_mut(), 0) as usize;
+            let mut buffer = vec![0_u16; length + 1];
+            let copied =
+                DragQueryFileW(drop, index as u32, buffer.as_mut_ptr(), buffer.len() as u32);
+            if copied > 0 {
+                paths.push(std::path::PathBuf::from(std::ffi::OsString::from_wide(
+                    &buffer[..copied as usize],
+                )));
+            }
+        }
+        DragFinish(drop);
+    }
+    paths
 }
 
 pub fn invalidate(hwnd: HWND) {
@@ -1030,6 +1119,22 @@ impl SearchEdit {
 
     pub fn palette(parent: HWND, language: Language) -> Result<Self> {
         Self::with_cue(parent, PALETTE_ID, language.get(Key::PaletteCue))
+    }
+
+    /// The port field of the Diagnosis tab: digits only, at most five.
+    pub fn port(parent: HWND) -> Result<Self> {
+        let edit = Self::with_cue(parent, PORT_ID, "80")?;
+        // SAFETY: The edit was just created on this thread; the limit is an integer.
+        unsafe {
+            SendMessageW(edit.hwnd, EM_SETLIMITTEXT, 5, 0);
+            SetWindowLongPtrW(
+                edit.hwnd,
+                GWL_STYLE,
+                GetWindowLongPtrW(edit.hwnd, GWL_STYLE) | ES_NUMBER as isize,
+            );
+            ShowWindow(edit.hwnd, SW_HIDE);
+        }
+        Ok(edit)
     }
 
     fn with_cue(parent: HWND, id: usize, cue: &str) -> Result<Self> {

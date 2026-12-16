@@ -16,6 +16,7 @@ use crate::{
     commands::Tab,
     metrics::{Dpi, Point},
     view_model::{Column, Mode},
+    views::diagnosis::ButtonKind,
     window,
 };
 use rtm_core::model::ProcessKey;
@@ -70,6 +71,11 @@ pub(crate) enum UiaAction {
     SetPerCore(bool),
     FocusSearch,
     FocusTable,
+    SelectFinding(usize),
+    InvokeFindingButton(usize, ButtonKind),
+    InvokeResultButton(usize, ButtonKind),
+    InvokeBrowse,
+    InvokeFindPort,
 }
 
 /// Thread-safe bridge shared between [`Controller`] on the UI thread and all live COM providers.
@@ -420,6 +426,21 @@ impl Controller {
             // SAFETY: `item` is a valid provider for the selected resource list item.
             let _ =
                 unsafe { UiaRaiseAutomationEvent(&item, UIA_SelectionItem_ElementSelectedEventId) };
+        }
+
+        if diff.diagnosis_structure_changed {
+            for node in [NodeId::DiagFindings, NodeId::DiagResults] {
+                let list = make_node_simple(Arc::clone(bridge), node);
+                // SAFETY: `list` is a valid provider and `null_mut()`/0 is valid for `ChildrenInvalidated`.
+                let _ = unsafe {
+                    UiaRaiseStructureChangedEvent(
+                        &list,
+                        StructureChangeType_ChildrenInvalidated,
+                        null_mut(),
+                        0,
+                    )
+                };
+            }
         }
 
         if diff.perf_details_structure_changed {

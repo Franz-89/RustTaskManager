@@ -19,7 +19,8 @@ use windows::{
 };
 
 /// Layouts kept between frames; the cache grows to cover a frame's layouts when more are shown.
-const LAYOUT_CAPACITY: usize = 192;
+/// Each cached DirectWrite layout holds about 15 KB of private memory, so the floor is small.
+const LAYOUT_CAPACITY: usize = 32;
 const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
 const STANDARD_FONT: PCWSTR = w!("Segoe UI");
 
@@ -219,11 +220,11 @@ impl Text {
     }
 
     /// Drops the least recently used layouts beyond the capacity. The capacity covers one
-    /// and a half frames of layouts so a large window does not rebuild them every frame.
+    /// frame of layouts plus a small margin, so a large window does not rebuild them every frame.
     fn evict(&mut self) {
         let frame_layouts = (self.usage - self.frame_start) as usize;
         self.frame_start = self.usage;
-        let capacity = LAYOUT_CAPACITY.max(frame_layouts + frame_layouts / 2);
+        let capacity = LAYOUT_CAPACITY.max(frame_layouts + frame_layouts / 8);
         if self.layout_count <= capacity {
             return;
         }

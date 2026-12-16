@@ -39,6 +39,7 @@ dependencies = [
 name = "rtm-core"
 version = "0.0.1"
 dependencies = [
+ "windows",
  "windows-sys",
 ]
 

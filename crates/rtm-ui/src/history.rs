@@ -10,12 +10,41 @@
 //! with 12 logical cores, 2 disks, 2 network interfaces, and 1 GPU, the full buffer occupies
 //! roughly 340 KB (well under the 1.5 MB budget). Series grow lazily up to `capacity` so
 //! startup memory stays negligible.
+//!
+//! # Per-process top lists
+//!
+//! Every sample also keeps the [`TOP_N`] busiest processes for each of CPU, private memory,
+//! disk I/O and GPU. A process is stored as a `u16` index into an interned table of
+//! `(ProcessKey, name)` entries; values are quantized (CPU and GPU in 0.01% as `u16`, memory
+//! in KiB and I/O in KiB/s as `u32`). Table entries are reference counted and freed when the
+//! ring buffer overwrites the last sample that mentions them, so the history of an hour stays
+//! below [`MAX_BYTES`] (about 2 MB when full) whatever the process churn.
 
-use rtm_core::model::{Snapshot, SystemStats};
-use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc, time::Duration};
+use rtm_core::model::{ProcessKey, ProcessStats, Snapshot, SystemStats};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    mem::size_of,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Default ring buffer capacity: 1 hour at 1 sample/second.
 pub const CAPACITY: usize = 3_600;
+
+/// Processes kept per metric and sample.
+pub const TOP_N: usize = 20;
+
+/// Size budget of a full history (system counters plus per-process top lists).
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Wall-clock resolution of a sample time: tenths of a second.
+const TIME_UNIT_MS: u64 = 100;
+
+/// Marks an unused slot in a top list.
+const NO_PROCESS: u16 = u16::MAX;
 
 /// Compact representation of a percentage in `[0.0, 100.0]` as hundredths (`0..=10_000`).
 pub fn to_centi_percent(percent: f32) -> u16 {
@@ -252,12 +281,326 @@ impl GpuHistory {
     }
 }
 
+/// The per-process metrics kept in the top lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProcessMetric {
+    /// Share of the whole machine; values are hundredths of a percent.
+    Cpu,
+    /// Private bytes; values are KiB.
+    Memory,
+    /// Disk read plus write rate; values are KiB/s.
+    Io,
+    /// Busiest GPU engine; values are hundredths of a percent.
+    Gpu,
+}
+
+impl ProcessMetric {
+    pub const ALL: [Self; 4] = [Self::Cpu, Self::Memory, Self::Io, Self::Gpu];
+}
+
+/// Quantizes a CPU or GPU percentage to hundredths of a percent.
+pub fn quantize_percent(percent: f32) -> u16 {
+    to_centi_percent(percent)
+}
+
+/// Quantizes bytes to whole KiB (rounded down, saturating).
+pub fn quantize_kib(bytes: u64) -> u32 {
+    u32::try_from(bytes / 1024).unwrap_or(u32::MAX)
+}
+
+/// Quantizes a rate in bytes per second to whole KiB/s.
+pub fn quantize_rate(bytes_per_sec: f64) -> u32 {
+    if bytes_per_sec.is_finite() && bytes_per_sec > 0.0 {
+        (bytes_per_sec / 1024.0).min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
+
+/// One process of a top list, with its quantized value (see [`ProcessMetric`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopEntry {
+    pub key: ProcessKey,
+    pub name: Arc<str>,
+    pub value: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Interned {
+    key: ProcessKey,
+    name: Arc<str>,
+    refs: u32,
+}
+
+/// Table of the processes the top lists refer to, indexed by `u16`.
+#[derive(Clone, Debug, Default)]
+struct Interner {
+    entries: Vec<Option<Interned>>,
+    by_key: HashMap<ProcessKey, u16>,
+    free: Vec<u16>,
+}
+
+impl Interner {
+    /// Adds a reference to `key`, creating the entry if needed. `None` when the table is full.
+    fn acquire(&mut self, key: ProcessKey, name: &Arc<str>) -> Option<u16> {
+        if let Some(&index) = self.by_key.get(&key) {
+            if let Some(Some(entry)) = self.entries.get_mut(usize::from(index)) {
+                entry.refs += 1;
+            }
+            return Some(index);
+        }
+        let entry = Interned {
+            key,
+            name: Arc::clone(name),
+            refs: 1,
+        };
+        let index = if let Some(index) = self.free.pop() {
+            self.entries[usize::from(index)] = Some(entry);
+            index
+        } else {
+            let index = u16::try_from(self.entries.len())
+                .ok()
+                .filter(|&index| index != NO_PROCESS)?;
+            self.entries.push(Some(entry));
+            index
+        };
+        self.by_key.insert(key, index);
+        Some(index)
+    }
+
+    fn release(&mut self, index: u16) {
+        let Some(slot) = self.entries.get_mut(usize::from(index)) else {
+            return;
+        };
+        let Some(entry) = slot else {
+            return;
+        };
+        entry.refs = entry.refs.saturating_sub(1);
+        if entry.refs == 0 {
+            self.by_key.remove(&entry.key);
+            *slot = None;
+            self.free.push(index);
+        }
+    }
+
+    fn get(&self, index: u16) -> Option<&Interned> {
+        self.entries.get(usize::from(index))?.as_ref()
+    }
+
+    fn live(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let mut bytes = self.entries.capacity() * size_of::<Option<Interned>>()
+            + self.by_key.capacity() * (size_of::<ProcessKey>() + size_of::<u16>() + 8)
+            + self.free.capacity() * size_of::<u16>();
+        for entry in self.entries.iter().flatten() {
+            // Names are shared with the snapshots that are alive; count them anyway.
+            bytes += entry.name.len() + 2 * size_of::<usize>();
+        }
+        bytes
+    }
+}
+
+/// Ring of top lists for one metric: `TOP_N` (index, value) slots per sample.
+#[derive(Clone, Debug, Default)]
+struct TopRing<V> {
+    indices: Vec<u16>,
+    values: Vec<V>,
+}
+
+/// Slots allocated at a time while the ring is filling.
+const GROW_SLOTS: usize = 128;
+
+impl<V: Copy + Default + TryFrom<u32> + Into<u32>> TopRing<V> {
+    /// Stores the sample in ring slot `slot`, releasing what the slot held before.
+    fn store(&mut self, slot: usize, entries: &[(u16, u32)], interner: &mut Interner) {
+        let start = slot * TOP_N;
+        if start == self.indices.len() {
+            if self.indices.len() == self.indices.capacity() {
+                self.indices.reserve_exact(GROW_SLOTS * TOP_N);
+                self.values.reserve_exact(GROW_SLOTS * TOP_N);
+            }
+            self.indices.resize(start + TOP_N, NO_PROCESS);
+            self.values.resize(start + TOP_N, V::default());
+        } else {
+            for &old in &self.indices[start..start + TOP_N] {
+                if old != NO_PROCESS {
+                    interner.release(old);
+                }
+            }
+        }
+        for offset in 0..TOP_N {
+            match entries.get(offset) {
+                Some(&(index, value)) => {
+                    self.indices[start + offset] = index;
+                    self.values[start + offset] = V::try_from(value).unwrap_or_default();
+                }
+                None => {
+                    self.indices[start + offset] = NO_PROCESS;
+                    self.values[start + offset] = V::default();
+                }
+            }
+        }
+    }
+
+    fn read(&self, slot: usize, interner: &Interner, out: &mut Vec<TopEntry>) {
+        let start = slot * TOP_N;
+        let Some(indices) = self.indices.get(start..start + TOP_N) else {
+            return;
+        };
+        for (offset, &index) in indices.iter().enumerate() {
+            if index == NO_PROCESS {
+                break;
+            }
+            if let Some(entry) = interner.get(index) {
+                out.push(TopEntry {
+                    key: entry.key,
+                    name: Arc::clone(&entry.name),
+                    value: self.values[start + offset].into(),
+                });
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.indices.capacity() * size_of::<u16>() + self.values.capacity() * size_of::<V>()
+    }
+}
+
+/// Picks the [`TOP_N`] largest non-zero values, largest first (ties by process key).
+fn select_top(
+    processes: &[ProcessStats],
+    value: impl Fn(&ProcessStats) -> u32,
+    scratch: &mut Vec<(u32, u32)>,
+) {
+    scratch.clear();
+    for (index, process) in processes.iter().enumerate() {
+        // The System Idle Process (PID 0) reports the idle share, not a consumer.
+        if process.key.pid == 0 {
+            continue;
+        }
+        let value = value(process);
+        if value > 0 {
+            scratch.push((value, index as u32));
+        }
+    }
+    let order = |a: &(u32, u32), b: &(u32, u32)| {
+        b.0.cmp(&a.0).then_with(|| {
+            processes[a.1 as usize]
+                .key
+                .cmp(&processes[b.1 as usize].key)
+        })
+    };
+    if scratch.len() > TOP_N {
+        scratch.select_nth_unstable_by(TOP_N - 1, order);
+        scratch.truncate(TOP_N);
+    }
+    scratch.sort_unstable_by(order);
+}
+
+/// Per-sample top lists of the busiest processes plus the table they refer to.
+#[derive(Clone, Debug, Default)]
+struct ProcessTop {
+    interner: Interner,
+    cpu: TopRing<u16>,
+    memory: TopRing<u32>,
+    io: TopRing<u32>,
+    gpu: TopRing<u16>,
+    scratch: Vec<(u32, u32)>,
+    entries: Vec<(u16, u32)>,
+}
+
+impl ProcessTop {
+    fn push(&mut self, slot: usize, processes: &[ProcessStats]) {
+        for metric in ProcessMetric::ALL {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            match metric {
+                ProcessMetric::Cpu => select_top(
+                    processes,
+                    |p| u32::from(quantize_percent(p.cpu_percent)),
+                    &mut scratch,
+                ),
+                ProcessMetric::Memory => {
+                    select_top(processes, |p| quantize_kib(p.private_bytes), &mut scratch);
+                }
+                ProcessMetric::Io => select_top(
+                    processes,
+                    |p| {
+                        quantize_rate(
+                            p.io_rates.read_bytes_per_sec + p.io_rates.write_bytes_per_sec,
+                        )
+                    },
+                    &mut scratch,
+                ),
+                ProcessMetric::Gpu => select_top(
+                    processes,
+                    |p| {
+                        p.gpu.map_or(0, |gpu| {
+                            u32::from(quantize_percent(gpu.utilization_percent))
+                        })
+                    },
+                    &mut scratch,
+                ),
+            }
+            self.entries.clear();
+            for &(value, index) in &scratch {
+                let process = &processes[index as usize];
+                if let Some(interned) = self.interner.acquire(process.key, &process.name) {
+                    self.entries.push((interned, value));
+                }
+            }
+            self.scratch = scratch;
+            let entries = std::mem::take(&mut self.entries);
+            let interner = &mut self.interner;
+            match metric {
+                ProcessMetric::Cpu => self.cpu.store(slot, &entries, interner),
+                ProcessMetric::Memory => self.memory.store(slot, &entries, interner),
+                ProcessMetric::Io => self.io.store(slot, &entries, interner),
+                ProcessMetric::Gpu => self.gpu.store(slot, &entries, interner),
+            }
+            self.entries = entries;
+        }
+    }
+
+    fn read(&self, slot: usize, metric: ProcessMetric, out: &mut Vec<TopEntry>) {
+        match metric {
+            ProcessMetric::Cpu => self.cpu.read(slot, &self.interner, out),
+            ProcessMetric::Memory => self.memory.read(slot, &self.interner, out),
+            ProcessMetric::Io => self.io.read(slot, &self.interner, out),
+            ProcessMetric::Gpu => self.gpu.read(slot, &self.interner, out),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.interner.heap_bytes()
+            + self.cpu.heap_bytes()
+            + self.memory.heap_bytes()
+            + self.io.heap_bytes()
+            + self.gpu.heap_bytes()
+            + self.scratch.capacity() * size_of::<(u32, u32)>()
+            + self.entries.capacity() * size_of::<(u16, u32)>()
+    }
+}
+
+fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(0))
+}
+
+/// The history as shared by the views of the UI thread.
+pub type SharedHistory = Rc<RefCell<SystemHistory>>;
+
 /// Ring buffer storing up to [`CAPACITY`] system-wide performance samples.
 #[derive(Clone, Debug)]
 pub struct SystemHistory {
     capacity: usize,
     total: u64,
     elapsed_ms: Series<u32>,
+    /// Wall-clock time of each sample, in [`TIME_UNIT_MS`] units since `base_unix_ms`.
+    wall: Series<u32>,
+    base_unix_ms: Option<u64>,
     cpu_total: Series<u16>,
     cpu_kernel: Series<u16>,
     cpu_cores: Vec<Series<u16>>,
@@ -266,6 +609,7 @@ pub struct SystemHistory {
     disks: HashMap<Arc<str>, DiskHistory>,
     network: HashMap<Arc<str>, NetworkHistory>,
     gpus: HashMap<Arc<str>, GpuHistory>,
+    top: ProcessTop,
 }
 
 impl Default for SystemHistory {
@@ -284,6 +628,8 @@ impl SystemHistory {
             capacity,
             total: 0,
             elapsed_ms: Series::new(),
+            wall: Series::new(),
+            base_unix_ms: None,
             cpu_total: Series::new(),
             cpu_kernel: Series::new(),
             cpu_cores: Vec::new(),
@@ -292,6 +638,7 @@ impl SystemHistory {
             disks: HashMap::new(),
             network: HashMap::new(),
             gpus: HashMap::new(),
+            top: ProcessTop::default(),
         }
     }
 
@@ -313,11 +660,33 @@ impl SystemHistory {
         self.total == 0
     }
 
+    /// Records a snapshot, stamped with the current wall-clock time.
     pub fn push(&mut self, snapshot: &Snapshot) {
-        self.push_system(&snapshot.system, snapshot.elapsed);
+        self.push_at(snapshot, unix_ms(SystemTime::now()));
     }
 
+    /// Records a snapshot taken at `unix_ms` milliseconds since the Unix epoch.
+    pub fn push_at(&mut self, snapshot: &Snapshot, unix_ms: u64) {
+        self.push_full(
+            &snapshot.system,
+            snapshot.elapsed,
+            &snapshot.processes,
+            unix_ms,
+        );
+    }
+
+    /// Records system counters only (no per-process data).
     pub fn push_system(&mut self, system: &SystemStats, elapsed: Duration) {
+        self.push_full(system, elapsed, &[], unix_ms(SystemTime::now()));
+    }
+
+    fn push_full(
+        &mut self,
+        system: &SystemStats,
+        elapsed: Duration,
+        processes: &[ProcessStats],
+        unix_ms: u64,
+    ) {
         if self.capacity == 0 {
             return;
         }
@@ -326,6 +695,13 @@ impl SystemHistory {
 
         let ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
         self.elapsed_ms.push_at(seq, ms, cap);
+
+        let base = *self.base_unix_ms.get_or_insert(unix_ms);
+        let units = u32::try_from(unix_ms.saturating_sub(base) / TIME_UNIT_MS).unwrap_or(u32::MAX);
+        // Keep the clock monotonic: a clock set backwards must not break the time search.
+        let units = self.wall.latest().map_or(units, |last| units.max(last));
+        self.wall.push_at(seq, units, cap);
+        self.top.push((seq % cap as u64) as usize, processes);
 
         self.cpu_total
             .push_at(seq, to_centi_percent(system.cpu.total_percent), cap);
@@ -397,6 +773,61 @@ impl SystemHistory {
         &self.elapsed_ms
     }
 
+    /// Sequence number of the oldest retained sample.
+    pub fn first_seq(&self) -> u64 {
+        self.total.saturating_sub(self.len() as u64)
+    }
+
+    /// Sequence number of the newest sample, or `None` while empty.
+    pub fn last_seq(&self) -> Option<u64> {
+        self.total.checked_sub(1)
+    }
+
+    /// Wall-clock time of sample `seq` in milliseconds since the Unix epoch.
+    pub fn time_ms(&self, seq: u64) -> Option<u64> {
+        let units = self.wall.get_at(seq)?;
+        Some(self.base_unix_ms? + u64::from(units) * TIME_UNIT_MS)
+    }
+
+    /// The retained sample closest to `unix_ms`, or `None` while empty.
+    pub fn seq_at_time(&self, unix_ms: u64) -> Option<u64> {
+        let (first, last) = (self.first_seq(), self.last_seq()?);
+        let (mut low, mut high) = (first, last);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.time_ms(mid)? < unix_ms {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        // `low` is the first sample at or after the time; the one before may be closer.
+        let after = self.time_ms(low)?;
+        if low > first
+            && let Some(before) = self.time_ms(low - 1)
+            && unix_ms.saturating_sub(before) < after.saturating_sub(unix_ms)
+        {
+            return Some(low - 1);
+        }
+        Some(low)
+    }
+
+    /// The top processes of sample `seq` for `metric`, largest first. Empty when the sample
+    /// is gone or was taken without process data (hidden window).
+    pub fn top_at(&self, seq: u64, metric: ProcessMetric) -> Vec<TopEntry> {
+        let mut out = Vec::new();
+        if seq >= self.first_seq() && seq < self.total && self.capacity > 0 {
+            self.top
+                .read((seq % self.capacity as u64) as usize, metric, &mut out);
+        }
+        out
+    }
+
+    /// Number of distinct processes the top lists currently refer to.
+    pub fn tracked_processes(&self) -> usize {
+        self.top.interner.live()
+    }
+
     pub fn cpu_total(&self) -> &Series<u16> {
         &self.cpu_total
     }
@@ -433,6 +864,8 @@ impl SystemHistory {
     pub fn estimated_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
         bytes += self.elapsed_ms.heap_bytes();
+        bytes += self.wall.heap_bytes();
+        bytes += self.top.heap_bytes();
         bytes += self.cpu_total.heap_bytes();
         bytes += self.cpu_kernel.heap_bytes();
         bytes += self.cpu_cores.capacity() * size_of::<Series<u16>>();
@@ -661,12 +1094,270 @@ mod tests {
         }
         assert_eq!(history.len(), CAPACITY);
         let bytes = history.estimated_bytes();
-        // Budget in task brief: keep whole buffer under ~1.5 MB.
+        // System counters only: the per-process lists are allocated but empty.
         assert!(
-            bytes < 1_500_000,
-            "history buffer too large: {bytes} bytes (limit 1_500_000)"
+            bytes < MAX_BYTES,
+            "history buffer too large: {bytes} bytes (limit {MAX_BYTES})"
         );
-        // Also verify it's around our expected ~340 KB–700 KB (accounting for Vec growth).
         assert!(bytes > 300_000, "estimate unexpectedly tiny: {bytes} bytes");
+    }
+
+    fn process(
+        pid: u32,
+        name: &str,
+        cpu: f32,
+        private_kib: u64,
+        io_kib: f64,
+        gpu: f32,
+    ) -> ProcessStats {
+        let key = ProcessKey {
+            pid,
+            create_time: 1_000 + u64::from(pid),
+        };
+        ProcessStats {
+            key,
+            parent_pid: 0,
+            session_id: 1,
+            name: Arc::from(name),
+            cpu_time: Duration::ZERO,
+            cpu_percent: cpu,
+            private_bytes: private_kib * 1024,
+            working_set: 0,
+            peak_working_set: 0,
+            handle_count: 0,
+            thread_count: 0,
+            suspended: false,
+            io_total: Default::default(),
+            io_rates: rtm_core::model::IoRates {
+                read_bytes_per_sec: io_kib * 1024.0,
+                write_bytes_per_sec: 0.0,
+                other_bytes_per_sec: 0.0,
+            },
+            gpu: (gpu > 0.0).then_some(rtm_core::model::GpuProcessStats {
+                utilization_percent: gpu,
+                dedicated_bytes: 0,
+                shared_bytes: 0,
+            }),
+            window: None,
+            details: None,
+            app_root: key,
+        }
+    }
+
+    fn snapshot(system: SystemStats, processes: Vec<ProcessStats>) -> Snapshot {
+        Snapshot {
+            seq: 0,
+            taken_at: std::time::Instant::now(),
+            elapsed: Duration::from_secs(1),
+            mode: rtm_core::model::SamplingMode::Full,
+            system,
+            processes,
+            started: Vec::new(),
+            exited: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn quantization_round_trips_within_resolution() {
+        assert_eq!(quantize_percent(31.256), 3_126);
+        assert_eq!(quantize_kib(5 * 1024 * 1024 + 1023), 5 * 1024);
+        assert_eq!(quantize_kib(u64::MAX), u32::MAX);
+        assert_eq!(quantize_rate(2048.9), 2);
+        assert_eq!(quantize_rate(-1.0), 0);
+        assert_eq!(quantize_rate(f64::NAN), 0);
+        assert_eq!(quantize_rate(1e30), u32::MAX);
+    }
+
+    #[test]
+    fn top_lists_keep_the_largest_values_in_order_and_skip_idle() {
+        let mut history = SystemHistory::with_capacity(10);
+        let mut processes = vec![process(0, "System Idle Process", 90.0, 0, 0.0, 0.0)];
+        for pid in 1..=30_u32 {
+            processes.push(process(
+                pid,
+                &format!("p{pid}.exe"),
+                pid as f32,
+                100 * u64::from(pid),
+                0.0,
+                0.0,
+            ));
+        }
+        processes.push(process(31, "zero.exe", 0.0, 0, 0.0, 0.0));
+        let system = make_system(10.0, 2, &[], &[], &[]);
+        history.push_at(&snapshot(system, processes), 1_000_000);
+
+        let cpu = history.top_at(0, ProcessMetric::Cpu);
+        assert_eq!(cpu.len(), TOP_N);
+        assert_eq!(cpu[0].name.as_ref(), "p30.exe");
+        assert_eq!(cpu[0].value, 3_000);
+        assert_eq!(cpu[TOP_N - 1].name.as_ref(), "p11.exe");
+        assert!(cpu.windows(2).all(|pair| pair[0].value >= pair[1].value));
+        assert!(cpu.iter().all(|entry| entry.key.pid != 0));
+        let memory = history.top_at(0, ProcessMetric::Memory);
+        assert_eq!(memory[0].value, 3_000);
+        assert!(memory.iter().all(|entry| entry.name.as_ref() != "zero.exe"));
+        // Nothing reported GPU or I/O, so those lists are empty.
+        assert!(history.top_at(0, ProcessMetric::Gpu).is_empty());
+        assert!(history.top_at(0, ProcessMetric::Io).is_empty());
+        // Unknown samples give nothing.
+        assert!(history.top_at(5, ProcessMetric::Cpu).is_empty());
+    }
+
+    #[test]
+    fn top_lists_cover_io_and_gpu() {
+        let mut history = SystemHistory::with_capacity(4);
+        let processes = vec![
+            process(1, "a.exe", 1.0, 10, 500.0, 5.5),
+            process(2, "b.exe", 1.0, 10, 2_500.0, 40.0),
+        ];
+        history.push_at(&snapshot(make_system(1.0, 1, &[], &[], &[]), processes), 5);
+        let io = history.top_at(0, ProcessMetric::Io);
+        assert_eq!(io[0].name.as_ref(), "b.exe");
+        assert_eq!(io[0].value, 2_500);
+        let gpu = history.top_at(0, ProcessMetric::Gpu);
+        assert_eq!((gpu[0].name.as_ref(), gpu[0].value), ("b.exe", 4_000));
+        assert_eq!((gpu[1].name.as_ref(), gpu[1].value), ("a.exe", 550));
+    }
+
+    #[test]
+    fn interned_processes_are_evicted_when_the_ring_wraps() {
+        let mut history = SystemHistory::with_capacity(5);
+        // Each sample mentions one process that exists only in that sample.
+        for i in 0..40_u32 {
+            let processes = vec![process(i + 1, &format!("job{i}.exe"), 5.0, 64, 0.0, 0.0)];
+            history.push_at(
+                &snapshot(make_system(1.0, 1, &[], &[], &[]), processes),
+                u64::from(i) * 1_000,
+            );
+        }
+        // Five samples remain, each referencing its own process in two lists.
+        assert_eq!(history.tracked_processes(), 5);
+        assert!(history.top_at(34, ProcessMetric::Cpu).is_empty());
+        let newest = history.top_at(39, ProcessMetric::Cpu);
+        assert_eq!(newest[0].name.as_ref(), "job39.exe");
+        // A process that stays is shared, not duplicated.
+        let mut history = SystemHistory::with_capacity(5);
+        for i in 0..20_u32 {
+            let processes = vec![process(7, "steady.exe", 5.0, 64, 0.0, 0.0)];
+            history.push_at(
+                &snapshot(make_system(1.0, 1, &[], &[], &[]), processes),
+                u64::from(i) * 1_000,
+            );
+        }
+        assert_eq!(history.tracked_processes(), 1);
+    }
+
+    #[test]
+    fn a_process_reusing_a_pid_is_a_different_entry() {
+        let mut history = SystemHistory::with_capacity(5);
+        let mut first = process(9, "old.exe", 5.0, 64, 0.0, 0.0);
+        let mut second = process(9, "new.exe", 6.0, 64, 0.0, 0.0);
+        second.key.create_time = first.key.create_time + 1;
+        first.app_root = first.key;
+        second.app_root = second.key;
+        history.push_at(
+            &snapshot(make_system(1.0, 1, &[], &[], &[]), vec![first]),
+            0,
+        );
+        history.push_at(
+            &snapshot(make_system(1.0, 1, &[], &[], &[]), vec![second]),
+            1_000,
+        );
+        assert_eq!(history.tracked_processes(), 2);
+        assert_eq!(
+            history.top_at(0, ProcessMetric::Cpu)[0].name.as_ref(),
+            "old.exe"
+        );
+        assert_eq!(
+            history.top_at(1, ProcessMetric::Cpu)[0].name.as_ref(),
+            "new.exe"
+        );
+    }
+
+    #[test]
+    fn sample_times_are_monotonic_and_searchable() {
+        let mut history = SystemHistory::with_capacity(8);
+        assert_eq!(history.seq_at_time(5), None);
+        for i in 0..12_u64 {
+            // A clock that steps backwards at sample 6 must not break the order.
+            let time = if i == 6 { 3_000 } else { 10_000 + i * 1_000 };
+            history.push_at(
+                &snapshot(make_system(1.0, 1, &[], &[], &[]), Vec::new()),
+                time,
+            );
+        }
+        assert_eq!(history.first_seq(), 4);
+        assert_eq!(history.last_seq(), Some(11));
+        let times: Vec<_> = (4..12).map(|seq| history.time_ms(seq).unwrap()).collect();
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(history.time_ms(3), None);
+        assert_eq!(history.seq_at_time(0), Some(4));
+        assert_eq!(history.seq_at_time(10_000_000), Some(11));
+        assert_eq!(history.seq_at_time(history.time_ms(9).unwrap()), Some(9));
+        // Between two samples the closer one wins.
+        let nine = history.time_ms(9).unwrap();
+        let ten = history.time_ms(10).unwrap();
+        assert_eq!(history.seq_at_time(nine + (ten - nine) / 4), Some(9));
+        assert_eq!(history.seq_at_time(ten - (ten - nine) / 4), Some(10));
+    }
+
+    #[test]
+    fn full_hour_with_top_lists_stays_under_four_megabytes() {
+        let mut history = SystemHistory::new();
+        let system = make_system(
+            35.0,
+            12,
+            &[
+                ("0 C:", 5_000_000.0, 2_000_000.0, 12.0),
+                ("1 D:", 1_000_000.0, 500_000.0, 3.0),
+            ],
+            &[
+                ("Ethernet", 250_000.0, 1_500_000.0),
+                ("Wi-Fi", 10_000.0, 40_000.0),
+            ],
+            &[("GPU 0 - Example Adapter", 18.0, 2 * 1024 * 1024 * 1024)],
+        );
+        // 400 processes with long names; the busy ones change every sample, so every list
+        // is full and the interned table churns as the ring wraps.
+        let names: Vec<Arc<str>> = (0..400)
+            .map(|i| Arc::from(format!("some-long-application-name-{i:03}.exe")))
+            .collect();
+        let mut elapsed_samples = 0_u64;
+        for sample in 0..(CAPACITY as u64 + 600) {
+            let processes: Vec<_> = (0..400_u32)
+                .map(|i| {
+                    let shifted = (u64::from(i) * 7 + sample * 13) % 400;
+                    let mut p = process(
+                        i + 1,
+                        "x",
+                        0.1 + shifted as f32 * 0.2,
+                        1_000 + shifted * 50,
+                        shifted as f64 * 3.0,
+                        (shifted % 50) as f32 + 1.0,
+                    );
+                    p.name = Arc::clone(&names[i as usize]);
+                    p
+                })
+                .collect();
+            history.push_at(
+                &snapshot(system.clone(), processes),
+                1_700_000_000_000 + sample * 1_000,
+            );
+            elapsed_samples += 1;
+        }
+        assert_eq!(history.len(), CAPACITY);
+        assert_eq!(elapsed_samples, CAPACITY as u64 + 600);
+        let bytes = history.estimated_bytes();
+        assert!(
+            bytes < MAX_BYTES,
+            "history too large: {bytes} bytes (limit {MAX_BYTES})"
+        );
+        // Every list of every retained sample is full.
+        let newest = history.last_seq().unwrap();
+        for metric in ProcessMetric::ALL {
+            assert_eq!(history.top_at(newest, metric).len(), TOP_N);
+            assert_eq!(history.top_at(history.first_seq(), metric).len(), TOP_N);
+        }
+        assert!(history.tracked_processes() <= 400);
     }
 }

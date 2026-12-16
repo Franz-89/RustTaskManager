@@ -3,7 +3,7 @@ use crate::{
     commands::{Navigation, Refresh},
     format::{MIB, NumberFormat},
     gfx::{Graphics, TextStyle},
-    history::{SystemHistory, from_centi_percent},
+    history::{SharedHistory, SystemHistory, from_centi_percent},
     metrics::{self as m, Dpi, Point, Rect},
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response, used_memory},
@@ -12,7 +12,7 @@ use crate::{
 use rtm_core::model::{
     DiskStats, GpuStats, MemoryStats, NetworkStats, ProcessKey, Snapshot, SystemStats,
 };
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{cell::Ref, ops::Range, rc::Rc, sync::Arc, time::Duration};
 use windows_core::Result;
 
 const SIDEBAR_WIDTH: f32 = 240.0;
@@ -65,7 +65,7 @@ impl Resource {
 pub struct PerformanceView {
     bounds: Rect,
     dpi: Dpi,
-    history: SystemHistory,
+    history: SharedHistory,
     latest: Option<Arc<Snapshot>>,
     resources: Vec<Resource>,
     selected: Resource,
@@ -82,7 +82,7 @@ impl Default for PerformanceView {
         Self {
             bounds: Rect::default(),
             dpi: Dpi::new(m::DEFAULT_DPI),
-            history: SystemHistory::new(),
+            history: Rc::default(),
             latest: None,
             resources: vec![Resource::Cpu, Resource::Memory],
             selected: Resource::Cpu,
@@ -133,8 +133,13 @@ impl PerformanceView {
         &self.selected
     }
 
-    pub fn history(&self) -> &SystemHistory {
-        &self.history
+    pub fn history(&self) -> Ref<'_, SystemHistory> {
+        self.history.borrow()
+    }
+
+    /// The history shared with the Diagnosis view.
+    pub fn shared_history(&self) -> SharedHistory {
+        Rc::clone(&self.history)
     }
 
     pub(crate) fn sidebar_bounds(&self) -> Rect {
@@ -669,11 +674,11 @@ impl PerformanceView {
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
 
         let (range, max_value) = match resource {
             Resource::Cpu => (
-                self.history.cpu_total().fill_window(
+                self.history.borrow().cpu_total().fill_window(
                     total,
                     &mut values[..slots],
                     from_centi_percent,
@@ -682,23 +687,22 @@ impl PerformanceView {
             ),
             Resource::Memory => {
                 let phys = system.memory.physical_total.max(1) as f32;
-                let range =
-                    self.history
-                        .memory_used()
-                        .fill_window(total, &mut values[..slots], |bytes| {
-                            (bytes as f32 / phys * 100.0).clamp(0.0, 100.0)
-                        });
+                let range = self.history.borrow().memory_used().fill_window(
+                    total,
+                    &mut values[..slots],
+                    |bytes| (bytes as f32 / phys * 100.0).clamp(0.0, 100.0),
+                );
                 (range, 100.0)
             }
             Resource::Disk(name) => {
-                let range = self.history.disk(name).map_or(0..0, |disk| {
+                let range = self.history.borrow().disk(name).map_or(0..0, |disk| {
                     disk.active_percent
                         .fill_window(total, &mut values[..slots], from_centi_percent)
                 });
                 (range, 100.0)
             }
             Resource::Network(name) => {
-                let range = self.history.network(name).map_or(0..0, |net| {
+                let range = self.history.borrow().network(name).map_or(0..0, |net| {
                     let mut sent = [0.0_f32; MAX_WINDOW];
                     let r_recv =
                         net.received_bytes_per_sec
@@ -715,7 +719,7 @@ impl PerformanceView {
                 (range, rate_ceiling(peak))
             }
             Resource::Gpu(name) => {
-                let range = self.history.gpu(name).map_or(0..0, |gpu| {
+                let range = self.history.borrow().gpu(name).map_or(0..0, |gpu| {
                     gpu.utilization_percent.fill_window(
                         total,
                         &mut values[..slots],
@@ -821,20 +825,20 @@ impl PerformanceView {
         )?;
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
 
-        if self.per_core && !self.history.cpu_cores().is_empty() {
+        if self.per_core && !self.history.borrow().cpu_cores().is_empty() {
             self.paint_per_core_grid(gfx, context, plot, color, slots, total)?;
         } else {
             let mut values = [0.0_f32; MAX_WINDOW];
             let mut points = [Point::default(); MAX_WINDOW];
-            let range = self.history.cpu_total().fill_window(
+            let range = self.history.borrow().cpu_total().fill_window(
                 total,
                 &mut values[..slots],
                 from_centi_percent,
             );
             let mut kernel = [0.0_f32; MAX_WINDOW];
-            let k_range = self.history.cpu_kernel().fill_window(
+            let k_range = self.history.borrow().cpu_kernel().fill_window(
                 total,
                 &mut kernel[..slots],
                 from_centi_percent,
@@ -952,7 +956,8 @@ impl PerformanceView {
         slots: usize,
         total: u64,
     ) -> Result<()> {
-        let cores = self.history.cpu_cores();
+        let history = self.history.borrow();
+        let cores = history.cpu_cores();
         let count = cores.len();
         if count == 0 || plot.width() < 16.0 || plot.height() < 16.0 {
             return Ok(());
@@ -1039,16 +1044,17 @@ impl PerformanceView {
         )?;
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
         let phys = mem.physical_total.max(1) as f32;
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
-        let range = self
-            .history
-            .memory_used()
-            .fill_window(total, &mut values[..slots], |bytes| {
-                (bytes as f32 / phys * 100.0).clamp(0.0, 100.0)
-            });
+        let range =
+            self.history
+                .borrow()
+                .memory_used()
+                .fill_window(total, &mut values[..slots], |bytes| {
+                    (bytes as f32 / phys * 100.0).clamp(0.0, 100.0)
+                });
         paint_single_graph(
             gfx,
             plot,
@@ -1144,7 +1150,7 @@ impl PerformanceView {
         let avail_h = graph_bottom - graph_top;
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut secondary = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
@@ -1161,7 +1167,7 @@ impl PerformanceView {
                 lang.get(Key::ActiveTime),
                 &max_pct,
             )?;
-            let range = self.history.disk(&disk.name).map_or(0..0, |d| {
+            let range = self.history.borrow().disk(&disk.name).map_or(0..0, |d| {
                 d.active_percent
                     .fill_window(total, &mut values[..slots], from_centi_percent)
             });
@@ -1183,15 +1189,21 @@ impl PerformanceView {
                 detail.right,
                 graph_bottom,
             );
-            let (r_range, w_range) = self.history.disk(&disk.name).map_or((0..0, 0..0), |d| {
-                let r = d
-                    .read_bytes_per_sec
-                    .fill_window(total, &mut values[..slots], |v| v);
-                let w = d
-                    .write_bytes_per_sec
-                    .fill_window(total, &mut secondary[..slots], |v| v);
-                (r, w)
-            });
+            let (r_range, w_range) =
+                self.history
+                    .borrow()
+                    .disk(&disk.name)
+                    .map_or((0..0, 0..0), |d| {
+                        let r =
+                            d.read_bytes_per_sec
+                                .fill_window(total, &mut values[..slots], |v| v);
+                        let w = d.write_bytes_per_sec.fill_window(
+                            total,
+                            &mut secondary[..slots],
+                            |v| v,
+                        );
+                        (r, w)
+                    });
             let peak =
                 slice_max(&values[r_range.clone()]).max(slice_max(&secondary[w_range.clone()]));
             let ceiling = rate_ceiling(peak);
@@ -1218,7 +1230,7 @@ impl PerformanceView {
             let section = Rect::new(detail.left, graph_top, detail.right, graph_bottom);
             let plot =
                 paint_graph_chrome(gfx, context, section, lang.get(Key::ActiveTime), &max_pct)?;
-            let range = self.history.disk(&disk.name).map_or(0..0, |d| {
+            let range = self.history.borrow().disk(&disk.name).map_or(0..0, |d| {
                 d.active_percent
                     .fill_window(total, &mut values[..slots], from_centi_percent)
             });
@@ -1278,20 +1290,24 @@ impl PerformanceView {
         let section = Rect::new(detail.left, graph_top, detail.right, graph_bottom);
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
         let mut recv = [0.0_f32; MAX_WINDOW];
         let mut sent = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
 
-        let (r_range, s_range) = self.history.network(&iface.name).map_or((0..0, 0..0), |n| {
-            let r = n
-                .received_bytes_per_sec
-                .fill_window(total, &mut recv[..slots], |v| v);
-            let s = n
-                .sent_bytes_per_sec
-                .fill_window(total, &mut sent[..slots], |v| v);
-            (r, s)
-        });
+        let (r_range, s_range) =
+            self.history
+                .borrow()
+                .network(&iface.name)
+                .map_or((0..0, 0..0), |n| {
+                    let r = n
+                        .received_bytes_per_sec
+                        .fill_window(total, &mut recv[..slots], |v| v);
+                    let s = n
+                        .sent_bytes_per_sec
+                        .fill_window(total, &mut sent[..slots], |v| v);
+                    (r, s)
+                });
         let peak = slice_max(&recv[r_range.clone()]).max(slice_max(&sent[s_range.clone()]));
         let ceiling = rate_ceiling(peak);
         let ceiling_label = format_rate_scale(ceiling, context);
@@ -1369,10 +1385,10 @@ impl PerformanceView {
         let plot = paint_graph_chrome(gfx, context, section, lang.get(Key::Utilization), &max_pct)?;
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
-        let total = self.history.total_samples();
+        let total = self.history.borrow().total_samples();
         let mut values = [0.0_f32; MAX_WINDOW];
         let mut points = [Point::default(); MAX_WINDOW];
-        let range = self.history.gpu(&gpu.name).map_or(0..0, |g| {
+        let range = self.history.borrow().gpu(&gpu.name).map_or(0..0, |g| {
             g.utilization_percent
                 .fill_window(total, &mut values[..slots], from_centi_percent)
         });
@@ -1564,7 +1580,7 @@ impl View for PerformanceView {
     }
 
     fn on_snapshot(&mut self, snapshot: Arc<Snapshot>) {
-        self.history.push(&snapshot);
+        self.history.borrow_mut().push(&snapshot);
         self.rebuild_resources(&snapshot.system);
         self.latest = Some(snapshot);
     }
@@ -2286,6 +2302,7 @@ mod tests {
                     compressed: Some(128 * 1024 * 1024),
                     standby: Some(4 * 1024 * 1024 * 1024),
                     modified: Some(256 * 1024 * 1024),
+                    hard_faults_per_sec: None,
                 },
                 disks: disks.into_boxed_slice(),
                 network: vec![NetworkStats {

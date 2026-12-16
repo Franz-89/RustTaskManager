@@ -156,7 +156,7 @@ fn inline_code(value: &str) -> String {
     }
 }
 
-fn format_bytes(mut value: f64) -> String {
+pub fn format_bytes(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
         if value < 1024.0 {
             return if unit == "B" {

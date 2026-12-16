@@ -12,6 +12,7 @@ pub(crate) struct OverflowState {
     pub always_on_top: bool,
     pub compact_mode: bool,
     pub minimize_to_tray: bool,
+    pub record_in_background: bool,
     pub ifeo: IfeoStatus,
 }
 use std::ptr::null;
@@ -70,6 +71,15 @@ impl Menu {
             lang.get(Key::MinimizeToTray),
             Command::ToggleMinimizeToTray,
             if state.minimize_to_tray {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
+        menu.push(
+            lang.get(Key::RecordInBackground),
+            Command::ToggleRecordInBackground,
+            if state.record_in_background {
                 MF_CHECKED
             } else {
                 0

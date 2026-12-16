@@ -285,6 +285,14 @@ mod tests {
             offset_of!(SystemPerformanceInformation, paged_pool_pages),
             0x70
         );
+        assert_eq!(
+            offset_of!(SystemPerformanceInformation, page_read_count),
+            0x50
+        );
+        assert_eq!(
+            offset_of!(SystemPerformanceInformation, page_read_io_count),
+            0x54
+        );
         assert_eq!(size_of::<SystemPerformanceInformation>(), 0x78);
     }
 

@@ -6,6 +6,7 @@ pub mod args;
 pub mod compact;
 pub mod explorer;
 pub mod ifeo;
+pub mod launch;
 pub mod run_task;
 pub mod single_instance;
 pub mod tray;
@@ -14,12 +15,18 @@ use crate::strings::wide;
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
+    sync::Mutex,
 };
 use windows_sys::{
     Win32::{
         Foundation::{CloseHandle, HWND},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
+        System::{
+            Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
         UI::{
             Controls::{
                 TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOGCONFIG,
@@ -27,7 +34,7 @@ use windows_sys::{
                 TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialog,
                 TaskDialogIndirect,
             },
-            WindowsAndMessaging::IDCANCEL,
+            WindowsAndMessaging::{IDCANCEL, PostMessageW, WM_APP},
         },
     },
     core::PCWSTR,
@@ -139,4 +146,66 @@ pub fn wide_opt(text: &str) -> Option<Vec<u16>> {
 /// Helper returning a pointer or null for an optional wide string buffer.
 pub fn wide_ptr(buf: &Option<Vec<u16>>) -> PCWSTR {
     buf.as_ref().map_or(null(), |v| v.as_ptr())
+}
+
+/// Posted to the main window when a worker thread queued an error to show.
+pub const ASYNC_RESULT: u32 = WM_APP + 40;
+
+struct AsyncError {
+    title: String,
+    instruction: String,
+    content: String,
+}
+
+static ASYNC_ERRORS: Mutex<Vec<AsyncError>> = Mutex::new(Vec::new());
+
+/// Queue an error dialog from a worker thread. `owner` is the main window handle
+/// as an integer; the UI thread shows the dialog when it handles [`ASYNC_RESULT`].
+pub fn post_error(owner: isize, title: &str, instruction: &str, content: &str) {
+    if let Ok(mut errors) = ASYNC_ERRORS.lock() {
+        errors.push(AsyncError {
+            title: title.to_owned(),
+            instruction: instruction.to_owned(),
+            content: content.to_owned(),
+        });
+    }
+    // SAFETY: The message carries no pointers and posting to a closed window fails.
+    unsafe { PostMessageW(owner as HWND, ASYNC_RESULT, 0, 0) };
+}
+
+/// Show the errors queued by worker threads. Called on the UI thread.
+pub fn show_pending_errors(owner: HWND) {
+    let errors = ASYNC_ERRORS
+        .lock()
+        .map(|mut errors| std::mem::take(&mut *errors))
+        .unwrap_or_default();
+    for error in errors {
+        show_error_dialog(owner, &error.title, &error.instruction, &error.content);
+    }
+}
+
+/// Initializes COM as a single-threaded apartment for the current thread, as the
+/// shell APIs require, and balances the call on drop.
+pub struct ComGuard(bool);
+
+impl ComGuard {
+    pub fn init() -> Self {
+        // SAFETY: The reserved argument is null; a failed call is not balanced on drop.
+        let result = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self(result >= 0)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the successful CoInitializeEx call on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
 }

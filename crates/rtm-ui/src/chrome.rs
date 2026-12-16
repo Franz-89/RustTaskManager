@@ -8,16 +8,21 @@ use crate::{
 use rtm_core::model::Snapshot;
 use windows_core::Result;
 
-const TABS: [(Tab, Key); 2] = [
+const TABS: [(Tab, Key); 3] = [
     (Tab::Processes, Key::Processes),
     (Tab::Performance, Key::Performance),
+    (Tab::Diagnosis, Key::Diagnosis),
 ];
+
+/// Room reserved after the Diagnosis label for the count of active problems.
+const BADGE_WIDTH: f32 = 22.0;
+const BADGE_HEIGHT: f32 = 16.0;
 
 pub struct Chrome {
     width: f32,
     height: f32,
-    tabs: [(Tab, Rect); 2],
-    tab_widths: [f32; 2],
+    tabs: [(Tab, Rect); 3],
+    tab_widths: [f32; 3],
     pub search: Rect,
     pub overflow: Rect,
     pub view: Rect,
@@ -30,7 +35,7 @@ impl Default for Chrome {
             width: 0.0,
             height: 0.0,
             tabs: TABS.map(|(tab, _)| (tab, Rect::default())),
-            tab_widths: [100.0; 2],
+            tab_widths: [100.0; 3],
             search: Rect::default(),
             overflow: Rect::default(),
             view: Rect::default(),
@@ -41,9 +46,12 @@ impl Default for Chrome {
 
 impl Chrome {
     pub fn measure(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
-        for (index, (_, key)) in TABS.into_iter().enumerate() {
+        for (index, (tab, key)) in TABS.into_iter().enumerate() {
             self.tab_widths[index] =
                 gfx.measure(language.get(key), TextStyle::Tab)? + 2.0 * m::TAB_PAD;
+            if tab == Tab::Diagnosis {
+                self.tab_widths[index] += BADGE_WIDTH;
+            }
         }
         Ok(())
     }
@@ -78,7 +86,7 @@ impl Chrome {
             .find_map(|&(tab, rect)| rect.contains(point).then_some(tab))
     }
 
-    pub(crate) fn tab_rects(&self) -> [(Tab, Rect); 2] {
+    pub(crate) fn tab_rects(&self) -> [(Tab, Rect); 3] {
         self.tabs
     }
 
@@ -110,6 +118,19 @@ impl Chrome {
                     theme.secondary
                 },
             )?;
+            if tab == Tab::Diagnosis && status.diagnosis_badge > 0 {
+                let label = gfx.measure(context.language.get(key), TextStyle::Tab)?;
+                let left = rect.left + m::TAB_PAD + label + 6.0;
+                let top = rect.top + (rect.height() - BADGE_HEIGHT) / 2.0;
+                let badge = Rect::new(left, top, left + BADGE_WIDTH - 4.0, top + BADGE_HEIGHT);
+                gfx.fill(badge, theme.warning)?;
+                gfx.text(
+                    &status.diagnosis_badge.min(99).to_string(),
+                    badge,
+                    TextStyle::Center,
+                    theme.background,
+                )?;
+            }
             if tab == status.tab {
                 gfx.fill(
                     Rect::new(
@@ -185,6 +206,8 @@ pub struct Status<'a> {
     pub snapshot: Option<&'a Snapshot>,
     pub matched_processes: Option<usize>,
     pub hover_overflow: bool,
+    /// Active findings of warning or high severity.
+    pub diagnosis_badge: usize,
 }
 
 pub(crate) fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> String {

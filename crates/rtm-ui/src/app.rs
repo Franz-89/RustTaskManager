@@ -2,6 +2,7 @@ use crate::{
     actions_ui::{self, Effect, Invocation, Selection},
     chrome::{Chrome, Status},
     commands::{Command, Refresh, Tab},
+    diagnosis_text,
     format::NumberFormat,
     gfx::{self, Graphics},
     history::from_centi_percent,
@@ -23,14 +24,16 @@ use crate::{
         UiaRowSummary, UiaTree,
     },
     view_model::{Column, Mode, RowKind, Section, ViewState},
-    views::{View, performance::PerformanceView, processes::ProcessView},
+    views::{View, diagnosis::DiagnosisView, performance::PerformanceView, processes::ProcessView},
+    who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
 };
 use rtm_core::{
+    diagnostics::DiagnosticsEngine,
     model::{SamplingMode, Snapshot},
     sampler::{Sampler, SamplerConfig},
 };
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use windows_core::Result;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -41,6 +44,7 @@ pub(crate) enum PendingDialog {
     NewTask,
     ReplaceTaskManager,
     About,
+    BrowseFile,
 }
 
 pub(crate) struct App {
@@ -51,6 +55,15 @@ pub(crate) struct App {
     sampler: Sampler,
     processes: ProcessView,
     performance: PerformanceView,
+    diagnosis: DiagnosisView,
+    diagnostics: DiagnosticsEngine,
+    /// Active warning or high findings, for the badge on the tab.
+    badge: usize,
+    port_edit: SearchEdit,
+    who_slot: who::Slot,
+    who_id: u64,
+    who_target: String,
+    record_in_background: bool,
     compact: CompactView,
     chrome: Chrome,
     tray: Option<TrayIcon>,
@@ -115,6 +128,8 @@ impl App {
         if compact_mode {
             search.set_visible(false);
         }
+        let port_edit = SearchEdit::port(hwnd)?;
+        window::accept_file_drops(hwnd);
         let numbers = NumberFormat::current(language);
         let state = ViewState {
             mode: settings.mode,
@@ -146,13 +161,15 @@ impl App {
         } else {
             window::placement(hwnd, settings.placement)
         };
-        let actions = actions_ui::State::new(settings.skip_end_task_confirmation, args.select_pid);
+        let actions = actions_ui::State::new(settings.skip_end_task_confirmation, args.select);
         let tray = Some(TrayIcon::new(
             hwnd,
             window::TRAY_CALLBACK,
             theme.graphs[0],
             language,
         ));
+        let performance = PerformanceView::default();
+        let diagnosis = DiagnosisView::new(performance.shared_history());
         let mut app = Self {
             hwnd,
             search,
@@ -160,7 +177,15 @@ impl App {
             graphics,
             sampler,
             processes: ProcessView::new(state),
-            performance: PerformanceView::default(),
+            performance,
+            diagnosis,
+            diagnostics: DiagnosticsEngine::new(),
+            badge: 0,
+            port_edit,
+            who_slot: Arc::default(),
+            who_id: 0,
+            who_target: String::new(),
+            record_in_background: settings.record_in_background,
             compact: CompactView::default(),
             chrome: Chrome::default(),
             tray,
@@ -198,7 +223,10 @@ impl App {
             self.chrome.measure(graphics, self.language)?;
             self.processes.measure_controls(graphics, self.language)?;
             self.performance.measure_controls(graphics, self.language)?;
+            self.diagnosis.measure_controls(graphics, self.language)?;
             self.search
+                .update_font(self.geometry.dpi, graphics.variable_font());
+            self.port_edit
                 .update_font(self.geometry.dpi, graphics.variable_font());
             if let Some(palette) = &mut self.palette {
                 palette
@@ -217,11 +245,15 @@ impl App {
         self.chrome.layout(width_dips, height_dips);
         self.processes.layout(self.chrome.view, dpi);
         self.performance.layout(self.chrome.view, dpi);
+        self.diagnosis.layout(self.chrome.view, dpi);
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
         if !self.compact_mode {
             self.search.place(self.chrome.search, dpi);
         }
+        self.port_edit.place(self.diagnosis.port_rect(), dpi);
+        self.port_edit
+            .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         if let Some(palette) = &mut self.palette {
             palette.layout(width_dips, height_dips, dpi);
         }
@@ -234,6 +266,7 @@ impl App {
         match self.tab {
             Tab::Processes => &mut self.processes,
             Tab::Performance => &mut self.performance,
+            Tab::Diagnosis => &mut self.diagnosis,
         }
     }
 
@@ -329,6 +362,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            diagnosis_badge: self.badge,
         };
         let compact_mode = self.compact_mode;
         let view: &dyn View = if compact_mode {
@@ -337,6 +371,7 @@ impl App {
             match self.tab {
                 Tab::Processes => &self.processes,
                 Tab::Performance => &self.performance,
+                Tab::Diagnosis => &self.diagnosis,
             }
         };
         if let Some(graphics) = &mut self.graphics {
@@ -434,8 +469,16 @@ impl App {
         }
         let gpu = self.processes.gpu_available();
         self.performance.on_snapshot(Arc::clone(&snapshot));
-        self.processes.on_snapshot(Arc::clone(&snapshot));
-        self.compact.on_snapshot(Arc::clone(&snapshot));
+        self.diagnostics.update(&snapshot);
+        self.diagnosis.on_snapshot(Arc::clone(&snapshot));
+        self.update_findings();
+        // A hidden window that keeps recording only needs the history and the diagnostics:
+        // the tables are rebuilt from a fresh sample when the window comes back.
+        let recording_only = snapshot.mode == SamplingMode::Full && self.is_inactive();
+        if !recording_only {
+            self.processes.on_snapshot(Arc::clone(&snapshot));
+            self.compact.on_snapshot(Arc::clone(&snapshot));
+        }
         if gpu != self.processes.gpu_available() {
             self.processes.layout(self.chrome.view, self.geometry.dpi);
             self.update_sampling();
@@ -443,12 +486,29 @@ impl App {
         self.update_tray(&snapshot);
         let full = snapshot.mode == SamplingMode::Full;
         self.snapshot = Some(snapshot);
-        if full && let Some(pid) = self.actions.select_pid.take() {
-            self.select_pid(pid);
+        if full && let Some(key) = self.actions.select.take() {
+            self.select_key(key);
         }
         self.prioritize_visible();
         self.request_paint();
         self.sync_uia(false);
+    }
+
+    fn is_inactive(&self) -> bool {
+        self.geometry.minimized || self.hidden_to_tray
+    }
+
+    /// Refreshes the badge, and the list when the Diagnosis tab shows it.
+    fn update_findings(&mut self) {
+        let findings = self.diagnostics.findings();
+        let badge = diagnosis_text::badge_count(findings);
+        if self.tab == Tab::Diagnosis && !self.compact_mode {
+            self.diagnosis.set_findings(findings);
+        }
+        if badge != self.badge {
+            self.badge = badge;
+            self.request_paint();
+        }
     }
 
     fn update_tray(&mut self, snapshot: &Snapshot) {
@@ -488,18 +548,23 @@ impl App {
     fn update_sampling(&self) {
         let inactive = self.geometry.minimized || self.hidden_to_tray;
         let show_processes = !inactive && !self.compact_mode && self.tab == Tab::Processes;
+        let show_diagnosis = !inactive && !self.compact_mode && self.tab == Tab::Diagnosis;
         self.sampler.set_signatures_enabled(
             show_processes && self.processes.column_visible(Column::Signature),
         );
-        self.sampler
-            .set_process_gpu(show_processes && self.processes.column_visible(Column::Gpu));
+        // The GPU top list of the history needs per-process GPU use while it is on screen.
+        self.sampler.set_process_gpu(
+            show_diagnosis || (show_processes && self.processes.column_visible(Column::Gpu)),
+        );
         self.sampler
             .set_cpu_frequency(!inactive && !self.compact_mode && self.tab == Tab::Performance);
-        self.sampler.set_mode(if inactive {
-            SamplingMode::SystemOnly
-        } else {
-            SamplingMode::Full
-        });
+        // A hidden window records in Full mode only when the user asked for it.
+        self.sampler
+            .set_mode(if inactive && !self.record_in_background {
+                SamplingMode::SystemOnly
+            } else {
+                SamplingMode::Full
+            });
         self.sampler
             .set_interval(self.refresh.interval().map(|duration| {
                 if inactive {
@@ -545,6 +610,7 @@ impl App {
             always_on_top: self.always_on_top,
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
+            record_in_background: self.record_in_background,
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -589,12 +655,12 @@ impl App {
         self.request_paint();
     }
 
-    pub fn on_forwarded_select_pid(&mut self, pid: u32) {
+    pub fn on_forwarded_select(&mut self, key: rtm_core::model::ProcessKey) {
         if self.compact_mode {
             self.toggle_compact_mode();
         }
-        if !self.select_pid(pid) {
-            self.actions.select_pid = Some(pid);
+        if !self.select_key(key) {
+            self.actions.select = Some(key);
             self.sampler.sample_now();
         }
     }
@@ -743,10 +809,19 @@ impl App {
                     .and_then(|snapshot| snapshot.process(key.pid))
                     .is_some_and(|process| process.key == key)
                 {
-                    self.select_pid(key.pid);
+                    self.select_key(key);
                 }
             }
-            PaletteAction::SelectOwner(pid) => self.on_forwarded_select_pid(pid),
+            PaletteAction::SelectOwner(pid) => {
+                let key = self
+                    .processes
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.process(pid))
+                    .map(|process| process.key);
+                if let Some(key) = key {
+                    self.on_forwarded_select(key);
+                }
+            }
             PaletteAction::EndMatches(keys) => {
                 if let Some(selection) = self
                     .processes
@@ -853,6 +928,7 @@ impl App {
             always_on_top: self.always_on_top,
             compact_mode: self.compact_mode,
             minimize_to_tray: self.minimize_to_tray,
+            record_in_background: self.record_in_background,
             ifeo: ifeo::query_status(),
         }
     }
@@ -941,12 +1017,14 @@ impl App {
             self.search.set_visible(false);
             window::enter_compact_size(self.hwnd);
             window::set_topmost(self.hwnd, true);
+            self.port_edit.set_visible(false);
         } else {
             self.compact_mode = false;
             window::set_compact_flag(false);
             window::set_topmost(self.hwnd, self.always_on_top);
             window::exit_compact_size(self.hwnd, self.placement);
             self.search.set_visible(true);
+            self.port_edit.set_visible(self.tab == Tab::Diagnosis);
         }
         self.geometry = window::geometry(self.hwnd);
         if let Some(graphics) = &mut self.graphics
@@ -1030,14 +1108,14 @@ impl App {
         if !self.actions.picking {
             return false;
         }
-        let pid = pick.then(actions_ui::picked_pid).flatten();
+        let picked = pick.then(actions_ui::picked_key).flatten();
         self.actions.picking = false;
         window::release_capture(self.hwnd);
         actions_ui::reset_cursor();
-        if let Some(pid) = pid
-            && !self.select_pid(pid)
+        if let Some(key) = picked
+            && !self.select_key(key)
         {
-            self.actions.select_pid = Some(pid);
+            self.actions.select = Some(key);
             self.sampler.sample_now();
         }
         true
@@ -1050,15 +1128,16 @@ impl App {
         }
     }
 
-    fn select_pid(&mut self, pid: u32) -> bool {
-        let Some(key) = self
+    /// Select exactly this process: a different process that reuses the PID is not it.
+    fn select_key(&mut self, key: rtm_core::model::ProcessKey) -> bool {
+        let known = self
             .processes
             .snapshot()
-            .and_then(|snapshot| snapshot.process(pid))
-            .map(|process| process.key)
-        else {
+            .and_then(|snapshot| snapshot.process(key.pid))
+            .is_some_and(|process| process.key == key);
+        if !known {
             return false;
-        };
+        }
         if self.compact_mode {
             self.toggle_compact_mode();
         }
@@ -1088,11 +1167,7 @@ impl App {
     }
 
     pub fn switch_tab(&mut self) {
-        let tab = match self.tab {
-            Tab::Processes => Tab::Performance,
-            Tab::Performance => Tab::Processes,
-        };
-        self.execute(Command::SwitchTab(tab));
+        self.execute(Command::SwitchTab(self.tab.next()));
     }
 
     pub fn execute(&mut self, command: Command) {
@@ -1111,6 +1186,36 @@ impl App {
             }
             Command::PickWindow => {
                 self.start_picker();
+                return;
+            }
+            Command::EndTask if self.tab == Tab::Diagnosis && !self.compact_mode => {
+                if let Some(key) = self.diagnosis.selected_process() {
+                    self.end_process(key);
+                }
+                return;
+            }
+            Command::ShowProcess(key) => {
+                self.on_forwarded_select(key);
+                return;
+            }
+            Command::EndProcessTask(key) => {
+                self.end_process(key);
+                return;
+            }
+            Command::BrowseFile => {
+                self.queue_dialog(PendingDialog::BrowseFile);
+                return;
+            }
+            Command::QueryPort => {
+                self.query_port_field();
+                return;
+            }
+            Command::CloseWhoResults => {
+                // An answer still on its way is dropped.
+                self.who_id += 1;
+                self.diagnosis.set_who(None);
+                self.request_paint();
+                self.sync_uia(false);
                 return;
             }
             command if command.is_process_action() => {
@@ -1133,10 +1238,28 @@ impl App {
                 {
                     window::release_capture(self.hwnd);
                 }
+                if self.tab == Tab::Diagnosis
+                    && self.diagnosis.mouse(MouseEvent::CaptureLost).changed
+                {
+                    window::release_capture(self.hwnd);
+                }
                 self.tab = tab;
                 let response = self.processes.mouse(MouseEvent::Leave);
                 self.apply_response(response);
                 let _ = self.performance.mouse(MouseEvent::Leave);
+                let _ = self.diagnosis.mouse(MouseEvent::Leave);
+                if tab == Tab::Diagnosis {
+                    self.diagnosis.set_findings(self.diagnostics.findings());
+                }
+                let show_port = !self.compact_mode && tab == Tab::Diagnosis;
+                if !show_port && self.port_edit.has_focus() {
+                    window::focus(self.hwnd);
+                }
+                self.port_edit.set_visible(show_port);
+                self.update_sampling();
+            }
+            Command::ToggleRecordInBackground => {
+                self.record_in_background = !self.record_in_background;
                 self.update_sampling();
             }
             Command::SetMode(mode) if self.processes.state.mode != mode => {
@@ -1253,6 +1376,101 @@ impl App {
     }
 }
 
+// The Diagnosis tab: process commands and the "Who uses…" queries.
+impl App {
+    pub fn port_has_focus(&self) -> bool {
+        !self.compact_mode && self.tab == Tab::Diagnosis && self.port_edit.has_focus()
+    }
+
+    pub fn on_diagnosis_tab(&self) -> bool {
+        !self.compact_mode && self.tab == Tab::Diagnosis
+    }
+
+    /// The latest snapshot that has processes in it.
+    fn process_snapshot(&self) -> Option<&Arc<Snapshot>> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.mode == SamplingMode::Full)
+            .or_else(|| self.processes.snapshot())
+    }
+
+    /// Ends exactly this process, through the usual confirmation.
+    fn end_process(&mut self, key: rtm_core::model::ProcessKey) {
+        let selection = self
+            .process_snapshot()
+            .and_then(|snapshot| Selection::from_keys(Arc::clone(snapshot), &[key]));
+        if let Some(selection) = selection {
+            self.execute_menu(Command::EndTask, Some(selection));
+        }
+    }
+
+    /// A file (or several) dropped on the window, or chosen with *Browse…*.
+    pub fn on_files_dropped(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.compact_mode {
+            self.toggle_compact_mode();
+        }
+        self.execute(Command::SwitchTab(Tab::Diagnosis));
+        self.start_who(WhoQuery::Files(paths));
+    }
+
+    fn query_port_field(&mut self) {
+        let text = self.port_edit.text();
+        let text = text.trim();
+        match text.parse::<u16>().ok().filter(|&port| port != 0) {
+            Some(port) => self.start_who(WhoQuery::Port(port)),
+            None => {
+                self.who_id += 1;
+                self.diagnosis.set_who(Some(WhoState::Message {
+                    target: format!(":{text}"),
+                    message: crate::strings::Key::PalettePortPrompt,
+                }));
+                self.request_paint();
+                self.sync_uia(false);
+            }
+        }
+    }
+
+    fn start_who(&mut self, query: WhoQuery) {
+        self.who_id += 1;
+        self.who_target = query.target();
+        self.diagnosis.set_who(Some(WhoState::Searching {
+            target: self.who_target.clone(),
+        }));
+        who::spawn(
+            query,
+            self.who_id,
+            self.hwnd as isize,
+            Arc::clone(&self.who_slot),
+        );
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// A "Who uses…" query finished on its thread.
+    pub fn on_who_result(&mut self) {
+        let taken = self.who_slot.lock().ok().and_then(|mut slot| slot.take());
+        let Some((id, raw)) = taken else {
+            return;
+        };
+        if id != self.who_id {
+            return;
+        }
+        let state = who::state_for(
+            self.who_target.clone(),
+            raw,
+            self.process_snapshot().map(Arc::as_ref),
+            self.language,
+            &self.numbers,
+        );
+        self.diagnosis.set_who(Some(state));
+        self.request_paint();
+        self.sync_uia(false);
+    }
+}
+
 // UI Automation integration (zero allocations until a UIA client sends WM_GETOBJECT).
 impl App {
     pub fn on_get_object(&mut self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1342,6 +1560,24 @@ impl App {
                 UiaAction::FocusTable => {
                     window::focus(self.hwnd);
                 }
+                UiaAction::SelectFinding(index) => {
+                    if self.diagnosis.select_finding(index) {
+                        window::focus(self.hwnd);
+                        changed = true;
+                    }
+                }
+                UiaAction::InvokeFindingButton(index, kind) => {
+                    if let Some(command) = self.diagnosis.finding_command(index, kind) {
+                        self.execute(command);
+                    }
+                }
+                UiaAction::InvokeResultButton(index, kind) => {
+                    if let Some(command) = self.diagnosis.result_button_command(index, kind) {
+                        self.execute(command);
+                    }
+                }
+                UiaAction::InvokeBrowse => self.execute(Command::BrowseFile),
+                UiaAction::InvokeFindPort => self.execute(Command::QueryPort),
             }
         }
         if visible_changed {
@@ -1371,6 +1607,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            diagnosis_badge: self.badge,
         };
         let base_status = crate::chrome::status_text(&status, &context);
         let refresh = crate::chrome::refresh_label(self.refresh, &context);
@@ -1392,6 +1629,7 @@ impl App {
             status_text,
             mode: self.processes.state.mode,
             mode_segments: self.processes.mode_segments(),
+            diagnosis_badge: self.badge,
             ..UiaTree::default()
         };
 
@@ -1578,6 +1816,17 @@ impl App {
                 let (title, figures) = self.performance.detail_figures(&context);
                 tree.perf_detail_title = title;
                 tree.perf_figures = figures;
+            }
+            Tab::Diagnosis => {
+                tree.diag_timeline_rect = self.diagnosis.timeline_rect();
+                tree.diag_cursor_text = self.diagnosis.cursor_summary(&context);
+                tree.diag_findings_rect = self.diagnosis.findings_rect();
+                tree.diag_findings = self.diagnosis.uia_findings(&context);
+                tree.diag_details_rect = self.diagnosis.details_rect();
+                tree.diag_details_text = self.diagnosis.uia_details_text(&context);
+                tree.diag_results = self.diagnosis.uia_results();
+                tree.diag_browse_rect = self.diagnosis.browse_rect();
+                tree.diag_find_rect = self.diagnosis.find_rect();
             }
         }
 

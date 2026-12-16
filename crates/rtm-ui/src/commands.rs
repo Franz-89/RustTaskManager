@@ -1,4 +1,5 @@
 use crate::view_model::{Column, Mode};
+use rtm_core::model::ProcessKey;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6,6 +7,20 @@ pub enum Tab {
     #[default]
     Processes,
     Performance,
+    Diagnosis,
+}
+
+impl Tab {
+    pub const ALL: [Self; 3] = [Self::Processes, Self::Performance, Self::Diagnosis];
+
+    /// The tab after this one, wrapping around.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Processes => Self::Performance,
+            Self::Performance => Self::Diagnosis,
+            Self::Diagnosis => Self::Processes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +128,17 @@ pub enum Command {
     CreateMemoryDump,
     TogglePerCoreCpu,
     FindPortOwner(u16),
+    ToggleRecordInBackground,
+    /// Select this exact process in the Processes tab.
+    ShowProcess(ProcessKey),
+    /// End this exact process through the usual confirmation.
+    EndProcessTask(ProcessKey),
+    /// Choose a file for the "who uses" query.
+    BrowseFile,
+    /// Run the "who uses" query for the port typed in the Diagnosis tab.
+    QueryPort,
+    /// Close the "who uses" results.
+    CloseWhoResults,
 }
 
 impl Command {

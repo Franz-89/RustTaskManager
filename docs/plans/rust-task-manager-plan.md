@@ -101,78 +101,78 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 - [x] Finestra Win32 con ciclo dei messaggi e disegno software su bitmap GDI (Direct2D scartato dopo la misura della memoria)
 - [x] Cache dei layout di testo DirectWrite
 - [x] Tema chiaro/scuro che segue quello di Windows, barra del titolo scura con `DwmSetWindowAttribute`
-- [ ] DPI per monitor e cambio di monitor senza sfocature
+- [ ] DPI per monitor e cambio di monitor senza sfocature (implementato, da provare con due monitor a DPI diversi)
 - [x] Thread dell'interfaccia a priorità superiore alla normale
 - [x] Primo frame disegnato appena arriva la prima istantanea
 
 ### 2.2 Tabella dei processi
 
-- [ ] Tabella virtualizzata: colonne ridimensionabili, riordinabili e selezionabili, ordinamento
-- [ ] Tre modalità: raggruppata per app, ad albero, piatta
-- [ ] Colorazione dei valori alti, come nel task manager di sistema
-- [ ] Navigazione completa da tastiera e selezione multipla
-- [ ] Provider UI Automation, così i lettori di schermo leggono la tabella disegnata in proprio
+- [x] Tabella virtualizzata: colonne ridimensionabili, riordinabili e selezionabili, ordinamento
+- [x] Tre modalità: raggruppata per app, ad albero, piatta
+- [x] Colorazione dei valori alti, come nel task manager di sistema
+- [x] Navigazione completa da tastiera e selezione multipla
+- [x] Provider UI Automation, così i lettori di schermo leggono la tabella disegnata in proprio
 
 ### 2.3 Ricerca e comandi
 
-- [ ] Digitare in qualsiasi punto filtra per nome, PID, percorso, riga di comando e titolo della finestra
-- [ ] Palette dei comandi con Ctrl+K (per esempio `kill chrome`, `porta 8080`)
+- [x] Digitare in qualsiasi punto filtra per nome, PID, percorso, riga di comando e titolo della finestra
+- [x] Palette dei comandi con Ctrl+K (per esempio `kill chrome`, `porta 8080`)
 
 ### 2.4 Azioni sui processi
 
-- [ ] Chiusura gentile (`WM_CLOSE`) e terminazione forzata
-- [ ] Chiudere un processo con tutto il suo albero e tutte le istanze di un programma
-- [ ] Chiudere la finestra indicata con un mirino
-- [ ] Sospendere e riprendere un processo
-- [ ] Riavviare un processo con la stessa riga di comando e la stessa cartella
-- [ ] Priorità, affinità e modalità efficienza
-- [ ] Apri percorso, proprietà del file, copia della riga di comando
-- [ ] Dump di memoria con `MiniDumpWriteDump`
-- [ ] Avviso prima di chiudere processi critici per il sistema
-- [ ] "Riavvia come amministratore" che conserva filtro, ordinamento e selezione
+- [x] Chiusura gentile (`WM_CLOSE`) e terminazione forzata
+- [x] Chiudere un processo con tutto il suo albero e tutte le istanze di un programma
+- [ ] Chiudere la finestra indicata con un mirino (implementato, da provare dal vivo)
+- [x] Sospendere e riprendere un processo
+- [x] Riavviare un processo con la stessa riga di comando e la stessa cartella
+- [x] Priorità, affinità e modalità efficienza
+- [x] Apri percorso, proprietà del file, copia della riga di comando
+- [x] Dump di memoria con `MiniDumpWriteDump`
+- [x] Avviso prima di chiudere processi critici per il sistema
+- [x] "Riavvia come amministratore" che conserva ordinamento e colonne (impostazioni) e selezione (`--select`); il filtro di ricerca non viene conservato
 
 ### 2.5 Prestazioni
 
-- [ ] Grafici di CPU (totale e per core), memoria (barra della composizione), disco, rete e GPU
-- [ ] Buffer circolare degli ultimi minuti alimentato dal campionatore
+- [x] Grafici di CPU (totale e per core), memoria (barra della composizione), disco, rete e GPU
+- [x] Buffer circolare degli ultimi minuti alimentato dal campionatore
 
 ### 2.6 Integrazione con Windows
 
-- [ ] Istanza unica: una seconda apertura porta in primo piano la finestra esistente
-- [ ] Opzione per sostituire il task manager su Ctrl+Shift+Esc tramite la chiave IFEO di `taskmgr.exe`, reversibile dalle impostazioni
-- [ ] Icona nell'area di notifica con mini-grafico della CPU
-- [ ] Modalità compatta sempre in primo piano
-- [ ] "Esegui nuova attività" e "Riavvia Esplora risorse"
-- [ ] Impostazioni salvate in un file INI in `%APPDATA%\RustTaskManager`, con un lettore scritto in proprio
+- [x] Istanza unica: una seconda apertura porta in primo piano la finestra esistente
+- [ ] Opzione per sostituire il task manager su Ctrl+Shift+Esc tramite la chiave IFEO di `taskmgr.exe`, reversibile dalle impostazioni (implementata, provata solo in simulazione: da provare dal vivo)
+- [x] Icona nell'area di notifica con mini-grafico della CPU
+- [x] Modalità compatta sempre in primo piano
+- [ ] "Esegui nuova attività" e "Riavvia Esplora risorse" (implementati, da provare dal vivo)
+- [x] Impostazioni salvate in un file INI in `%APPDATA%\RustTaskManager`, con un lettore scritto in proprio
 
 ### 2.7 Verifica della prima versione
 
 - [ ] Banco di misura: tutti gli obiettivi rispettati, confronto con `taskmgr.exe` aggiornato in `docs/bench.md`
-- [ ] Prova sotto carico: un processo che satura tutti i core e uno che esaurisce la RAM, l'interfaccia deve restare usabile
+- [x] Prova sotto carico con `cargo xtask stress`: tutti i core saturi e RAM all'89%, nessun blocco, latenza della finestra p99 ≤ 4,3 ms
 - [ ] Prova su Windows 10 e Windows 11, con monitor a DPI diversi
 
 ## Fase 3 — Diagnosi
 
 ### 3.1 Cronologia
 
-- [ ] Buffer circolare degli ultimi 60 minuti a 1 secondo, entro 4 MB: contatori di sistema completi, per i processi solo i primi 20 di ogni metrica a ogni campione, valori quantizzati
-- [ ] Linea del tempo: si scorre indietro e, cliccando su un picco, si vede quali processi l'hanno causato
-- [ ] Registrazione in background a bassa frequenza, solo se l'utente la attiva
+- [x] Buffer circolare degli ultimi 60 minuti a 1 secondo, entro 4 MB: contatori di sistema completi, per i processi solo i primi 20 di ogni metrica a ogni campione, valori quantizzati
+- [x] Linea del tempo: si scorre indietro e, cliccando su un picco, si vede quali processi l'hanno causato
+- [x] Registrazione in background ogni 5 secondi a finestra nascosta, solo se l'utente la attiva (opzione nel menu ⋯)
 
 ### 3.2 Pannello "Perché è lento?"
 
-- [ ] Rilevatore di CPU bloccata al 100% su un core per più di 30 secondi
-- [ ] Rilevatore di perdite di memoria (crescita costante della memoria privata in 10 minuti)
-- [ ] Rilevatore di commit vicino al limite e di uso intenso del file di paging
-- [ ] Rilevatore di disco saturo e di GPU satura
-- [ ] Rilevatore di handle in crescita continua e di finestre bloccate
-- [ ] Spiegazione in linguaggio semplice e azione suggerita per ogni problema
-- [ ] Test dei rilevatori con serie di dati sintetiche
+- [x] Rilevatore di CPU bloccata al 100% su un core per più di 30 secondi
+- [x] Rilevatore di perdite di memoria (crescita costante della memoria privata in 10 minuti)
+- [x] Rilevatore di commit vicino al limite e di uso intenso del file di paging
+- [x] Rilevatore di disco saturo e di GPU satura
+- [x] Rilevatore di handle in crescita continua e di finestre bloccate
+- [x] Spiegazione in linguaggio semplice e azione suggerita per ogni problema
+- [x] Test dei rilevatori con serie di dati sintetiche
 
 ### 3.3 Chi usa un file o una porta
 
-- [ ] "Chi usa questo file?" con la Restart Manager API, trascinando il file sulla finestra
-- [ ] "Chi usa questa porta?" con `GetExtendedTcpTable` e `GetExtendedUdpTable`
+- [ ] "Chi usa questo file?" con la Restart Manager API, trascinando il file sulla finestra o con "Sfoglia…" (implementato e provato con un file aperto dai test; trascinamento da provare dal vivo)
+- [x] "Chi usa questa porta?" con `GetExtendedTcpTable` e `GetExtendedUdpTable`
 
 ## Fase 4 — Gestione del sistema
 

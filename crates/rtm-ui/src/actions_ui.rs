@@ -1,5 +1,8 @@
 use crate::{
     commands::{Command, Priority},
+    integration::{
+        ComGuard, args::format_key, launch, post_error, single_instance::same_image, wide_opt,
+    },
     strings::{Key, Language, wide},
     view_model::RowKind,
     views::processes::ProcessView,
@@ -9,12 +12,17 @@ use rtm_core::{
     model::{ProcessDetails, ProcessKey, ProcessStats, Snapshot},
 };
 use std::{
+    cell::RefCell,
     collections::HashSet,
     io,
     os::windows::ffi::OsStrExt,
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,12 +31,10 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
         System::{
-            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             LibraryLoader::GetModuleHandleW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
             Ole::CF_UNICODETEXT,
-            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
         UI::{
             Controls::*,
@@ -46,6 +52,9 @@ use windows_sys::{
 pub const REQUEST: u32 = WM_APP + 20;
 pub const COMPLETED: u32 = WM_APP + 21;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+static ELEVATING: AtomicBool = AtomicBool::new(false);
 
 struct Target {
     key: ProcessKey,
@@ -110,8 +119,8 @@ impl Selection {
         })
     }
 
-    fn first_pid(&self) -> Option<u32> {
-        self.targets.first().map(|target| target.key.pid)
+    fn first_key(&self) -> Option<ProcessKey> {
+        self.targets.first().map(|target| target.key)
     }
 }
 
@@ -123,17 +132,18 @@ pub struct Invocation {
 #[derive(Default)]
 pub struct State {
     pub skip_confirmation: bool,
-    pub select_pid: Option<u32>,
+    /// A process to select as soon as a snapshot contains exactly it.
+    pub select: Option<ProcessKey>,
     pub picking: bool,
     pending: Option<Invocation>,
     worker: Option<mpsc::Receiver<Report>>,
 }
 
 impl State {
-    pub fn new(skip_confirmation: bool, select_pid: Option<u32>) -> Self {
+    pub fn new(skip_confirmation: bool, select: Option<ProcessKey>) -> Self {
         Self {
             skip_confirmation,
-            select_pid,
+            select,
             ..Self::default()
         }
     }
@@ -158,14 +168,14 @@ impl State {
     pub fn start(&mut self, hwnd: HWND, job: Job) {
         let (sender, receiver) = mpsc::channel();
         let destination = hwnd as isize;
-        let pid = job.pid;
+        let key = job.key;
         let worker_sender = sender.clone();
         self.worker = Some(receiver);
         if let Err(error) = thread::Builder::new()
             .name("rtm-action".into())
             .spawn(move || {
                 let report = Report {
-                    pid,
+                    key,
                     result: (job.work)(),
                 };
                 if worker_sender.send(report).is_ok() {
@@ -174,7 +184,7 @@ impl State {
             })
         {
             let _ = sender.send(Report {
-                pid,
+                key,
                 result: Err(error),
             });
             post(hwnd, COMPLETED);
@@ -182,31 +192,23 @@ impl State {
     }
 }
 
-fn restart_from_argument(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<u32> {
-    let mut args = args.into_iter().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--restart-from" {
-            return args.next()?.to_str()?.parse().ok();
-        }
-    }
-    None
-}
-
-pub fn wait_for_elevation_handoff() {
-    let Some(pid) = restart_from_argument(std::env::args_os()) else {
+/// Wait for the instance that started this elevated one to exit, so it releases the
+/// single-instance mutex. Only a live process with exactly the recorded identity and
+/// this program's image is waited for, and never longer than [`HANDOFF_TIMEOUT`].
+pub fn wait_for_elevation_handoff(previous: Option<ProcessKey>) {
+    let Some(key) = previous else {
         return;
     };
-    if pid == std::process::id() {
+    if key.pid == std::process::id() {
         return;
     }
-    // SAFETY: The handle is opened only for waiting. If the previous instance already
-    // exited, it no longer holds the single-instance lock.
-    unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !process.is_null() {
-            WaitForSingleObject(process, 5_000);
-            CloseHandle(process);
-        }
+    let ours = std::env::current_exe().ok();
+    let is_previous_instance = actions::image_path_of(key)
+        .ok()
+        .zip(ours)
+        .is_some_and(|(image, ours)| same_image(&image.to_string_lossy(), &ours.to_string_lossy()));
+    if is_previous_instance {
+        let _ = actions::wait_for_exit(key, HANDOFF_TIMEOUT);
     }
 }
 
@@ -222,12 +224,12 @@ pub struct Effect {
 }
 
 pub struct Job {
-    pid: u32,
+    key: ProcessKey,
     work: Box<dyn FnOnce() -> io::Result<Outcome> + Send>,
 }
 
 pub struct Report {
-    pid: u32,
+    key: ProcessKey,
     result: io::Result<Outcome>,
 }
 
@@ -242,15 +244,15 @@ enum Outcome {
 }
 
 impl Job {
-    fn new(pid: u32, work: impl FnOnce() -> io::Result<Outcome> + Send + 'static) -> Self {
+    fn new(key: ProcessKey, work: impl FnOnce() -> io::Result<Outcome> + Send + 'static) -> Self {
         Self {
-            pid,
+            key,
             work: Box::new(work),
         }
     }
 
-    fn simple(pid: u32, work: impl FnOnce() -> io::Result<()> + Send + 'static) -> Self {
-        Self::new(pid, move || work().map(|()| Outcome::Done))
+    fn simple(key: ProcessKey, work: impl FnOnce() -> io::Result<()> + Send + 'static) -> Self {
+        Self::new(key, move || work().map(|()| Outcome::Done))
     }
 }
 
@@ -263,9 +265,9 @@ impl Ui {
     pub fn run(&self, invocation: Invocation, skip_confirmation: bool) -> Effect {
         let Invocation { command, selection } = invocation;
         if command == Command::RestartAsAdministrator {
-            let pid = selection.as_ref().and_then(Selection::first_pid);
-            if let Err(error) = self.elevate(pid) {
-                self.error(pid, &error, false);
+            let key = selection.as_ref().and_then(Selection::first_key);
+            if let Err(error) = self.elevate(key) {
+                self.error(key, &error, false);
             }
             return Effect::default();
         }
@@ -279,8 +281,26 @@ impl Ui {
             | Command::EndAllInstances => self.confirm_end(command, selection, skip_confirmation),
             Command::Suspend | Command::Resume => {
                 let resume = command == Command::Resume;
-                let job = selection.first_pid().map(|pid| {
-                    Job::simple(pid, move || {
+                // Freezing several processes at once is easy to do by accident.
+                if !resume && selection.targets.len() > 1 {
+                    let names = selection
+                        .targets
+                        .iter()
+                        .map(|target| target.label.as_str())
+                        .collect::<Vec<_>>();
+                    if !self
+                        .confirm(
+                            Key::ConfirmSuspend,
+                            &name_list(self.language, &names),
+                            false,
+                        )
+                        .0
+                    {
+                        return Effect::default();
+                    }
+                }
+                let job = selection.first_key().map(|key| {
+                    Job::simple(key, move || {
                         let mut result = Ok(());
                         for target in &selection.targets {
                             if selection
@@ -313,7 +333,7 @@ impl Ui {
                 let job = match self.single_action(command, process) {
                     Ok(job) => job,
                     Err(error) => {
-                        self.error(Some(process.key.pid), &error, true);
+                        self.error(Some(process.key), &error, true);
                         None
                     }
                 };
@@ -326,9 +346,10 @@ impl Ui {
     }
 
     fn confirm_end(&self, command: Command, selection: Selection, skip: bool) -> Effect {
-        let Some(pid) = selection.first_pid() else {
+        let Some(first) = selection.first_key() else {
             return Effect::default();
         };
+        let pid = first.pid;
         let Selection { snapshot, targets } = selection;
         let mut names = Vec::new();
         let mut tree_roots = Vec::new();
@@ -392,7 +413,7 @@ impl Ui {
         if !confirmed {
             return Effect::default();
         }
-        let work = Job::new(pid, move || {
+        let work = Job::new(first, move || {
             match command {
                 Command::EndTree => {
                     let mut result = Ok(());
@@ -442,7 +463,9 @@ impl Ui {
                     return Ok(None);
                 }
                 let detail = Arc::clone(detail);
-                Job::simple(key.pid, move || actions::restart(key, &detail).map(|_| ()))
+                Job::simple(key, move || {
+                    actions::restart(key, &detail, relaunch).map(|_| ())
+                })
             }
             Command::SetPriority(priority) => {
                 if priority == Priority::Realtime {
@@ -455,35 +478,44 @@ impl Ui {
                         return Ok(None);
                     }
                 }
-                Job::simple(key.pid, move || actions::set_priority(key, priority))
+                Job::simple(key, move || actions::set_priority(key, priority))
             }
             Command::SetAffinity => {
                 let (current, system) = actions::affinity(key)?;
                 let Some(mask) = affinity_dialog(self, current, system)? else {
                     return Ok(None);
                 };
-                Job::simple(key.pid, move || actions::set_affinity(key, mask))
+                Job::simple(key, move || actions::set_affinity(key, mask))
             }
-            Command::ToggleEfficiencyMode => Job::simple(key.pid, move || {
+            Command::ToggleEfficiencyMode => Job::simple(key, move || {
                 actions::set_efficiency_mode(key, !actions::efficiency_mode(key)?)
             }),
+            // Shell calls can block on slow shares or a busy Explorer, so they run
+            // on the action worker, which initializes COM for them.
             Command::OpenFileLocation => {
-                if let Some(path) = path {
-                    open_location(path)?;
-                }
-                return Ok(None);
+                let Some(path) = path.map(str::to_owned) else {
+                    return Ok(None);
+                };
+                Job::simple(key, move || {
+                    let _com = ComGuard::init();
+                    open_location(&path)
+                })
             }
             Command::FileProperties => {
-                if let Some(path) = path {
+                let Some(path) = path.map(wide) else {
+                    return Ok(None);
+                };
+                let owner = self.hwnd as isize;
+                Job::simple(key, move || {
+                    let _com = ComGuard::init();
                     shell_execute(
-                        self.hwnd,
+                        owner as HWND,
                         w!("properties"),
-                        &wide(path),
+                        &path,
                         None,
                         SEE_MASK_INVOKEIDLIST,
-                    )?;
-                }
-                return Ok(None);
+                    )
+                })
             }
             Command::CopyCommandLine => {
                 if let Some(line) = detail.and_then(|detail| detail.command_line.as_deref()) {
@@ -491,7 +523,7 @@ impl Ui {
                 }
                 return Ok(None);
             }
-            Command::CreateMemoryDump => Job::new(key.pid, move || {
+            Command::CreateMemoryDump => Job::new(key, move || {
                 actions::create_dump(key, &actions::default_dump_directory()?).map(Outcome::Dump)
             }),
             _ => return Ok(None),
@@ -502,7 +534,7 @@ impl Ui {
     pub fn finish(&self, report: Report) -> Effect {
         match report.result {
             Err(error) => {
-                self.error(Some(report.pid), &error, true);
+                self.error(Some(report.key), &error, true);
             }
             Ok(Outcome::Done) => {}
             Ok(Outcome::Dump(path)) => {
@@ -520,7 +552,7 @@ impl Ui {
                 failure,
             }) => {
                 if let Some(error) = failure
-                    && self.error(Some(report.pid), &error, true)
+                    && self.error(Some(report.key), &error, true)
                 {
                     return Effect::default();
                 }
@@ -534,7 +566,7 @@ impl Ui {
                 });
                 if !groups.is_empty() {
                     return Effect {
-                        job: Some(Job::simple(groups[0].key.pid, move || {
+                        job: Some(Job::simple(groups[0].key, move || {
                             terminate_groups(&snapshot, &groups)
                         })),
                         ..Effect::default()
@@ -555,12 +587,12 @@ impl Ui {
         )
     }
 
-    fn error(&self, pid: Option<u32>, error: &io::Error, offer_elevation: bool) -> bool {
+    fn error(&self, key: Option<ProcessKey>, error: &io::Error, offer_elevation: bool) -> bool {
         let language = self.language;
         let target = error
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<ProcessActionError>());
-        let pid = target.map(|error| error.key.pid).or(pid);
+        let key = target.map(|error| error.key).or(key);
         let cause = target.map_or(error, |error| &error.error);
         if offer_elevation && error.kind() == io::ErrorKind::PermissionDenied {
             if self
@@ -573,18 +605,18 @@ impl Ui {
                 )
                 .0
             {
-                match self.elevate(pid) {
+                match self.elevate(key) {
                     Ok(()) => return true,
                     Err(error) => {
-                        self.error(pid, &error, false);
+                        self.error(key, &error, false);
                     }
                 }
             }
         } else {
-            let protected = cause
-                .get_ref()
-                .is_some_and(|inner| inner.is::<actions::CriticalProcess>());
-            let body = if protected {
+            let inner = cause.get_ref();
+            let body = if inner.is_some_and(|inner| inner.is::<actions::OwnProcess>()) {
+                language.get(Key::OwnProcess).to_owned()
+            } else if inner.is_some_and(|inner| inner.is::<actions::CriticalProcess>()) {
                 language.get(Key::ProtectedProcess).to_owned()
             } else {
                 error.to_string()
@@ -594,20 +626,50 @@ impl Ui {
         false
     }
 
-    fn elevate(&self, pid: Option<u32>) -> io::Result<()> {
+    /// Start an elevated copy that waits for this one to exit. The UAC prompt can stay
+    /// open for as long as the user likes, so it runs on its own thread; this window
+    /// closes only once the elevated copy was started.
+    fn elevate(&self, key: Option<ProcessKey>) -> io::Result<()> {
         let path: Vec<_> = std::env::current_exe()?
             .as_os_str()
             .encode_wide()
             .chain([0])
             .collect();
-        let mut arguments = format!("--restart-from {}", std::process::id());
-        if let Some(pid) = pid {
-            arguments.push_str(&format!(" --select {pid}"));
+        let mut arguments = format!("--restart-from {}", format_key(actions::current_key()?));
+        if let Some(key) = key {
+            arguments.push_str(&format!(" --select {}", format_key(key)));
         }
-        shell_execute(self.hwnd, w!("runas"), &path, Some(&wide(&arguments)), 0)?;
-        // SAFETY: WM_CLOSE carries no pointers and only targets our application window.
-        unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
-        Ok(())
+        let arguments = wide(&arguments);
+        if ELEVATING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let owner = self.hwnd as isize;
+        let (title, failed) = (
+            self.language.get(Key::Title),
+            self.language.get(Key::ActionFailed),
+        );
+        let spawned = thread::Builder::new()
+            .name("rtm-elevate".into())
+            .spawn(move || {
+                let _com = ComGuard::init();
+                let result = shell_execute(owner as HWND, w!("runas"), &path, Some(&arguments), 0);
+                ELEVATING.store(false, Ordering::Release);
+                match result {
+                    // SAFETY: WM_CLOSE carries no pointers and only targets our application window.
+                    Ok(()) => unsafe {
+                        PostMessageW(owner as HWND, WM_CLOSE, 0, 0);
+                    },
+                    Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => {}
+                    Err(error) => post_error(owner, title, failed, &error.to_string()),
+                }
+            });
+        if spawned.is_err() {
+            ELEVATING.store(false, Ordering::Release);
+        }
+        spawned.map(|_| ())
     }
 
     fn dialog(
@@ -736,9 +798,7 @@ fn close_tasks(snapshot: Arc<Snapshot>, targets: Vec<Target>) -> io::Result<Outc
 }
 
 fn close_target(target: &Target) -> io::Result<()> {
-    if target.key.pid == 0 || target.key.pid == 4 || actions::is_critical(target.key)? {
-        return Err(io::Error::other(actions::CriticalProcess));
-    }
+    // end_task applies the shared protected-process check before posting anything.
     if !actions::end_task(target.key)? && !target.group {
         actions::terminate(target.key, false)?;
     }
@@ -770,6 +830,18 @@ fn terminate_groups(snapshot: &Snapshot, groups: &[Target]) -> io::Result<()> {
         }
     }
     result
+}
+
+/// Start the restarted process: with this process's rights, or without its elevation
+/// when the old process was not elevated.
+fn relaunch(launch: &actions::Launch) -> io::Result<u32> {
+    if !launch.unelevated {
+        return actions::launch_direct(launch);
+    }
+    let command = &launch.command[..launch.command.len().saturating_sub(1)];
+    let command = String::from_utf16_lossy(command);
+    let arguments = wide_opt(launch::strip_program(&command));
+    launch::launch_unelevated(&launch.image, arguments.as_deref(), Some(&launch.directory))
 }
 
 fn check(result: i32) -> io::Result<()> {
@@ -815,12 +887,10 @@ fn shell_execute(
 
 fn open_location(path: &str) -> io::Result<()> {
     let path = wide(path);
-    // SAFETY: Initializes COM for this thread. The reserved argument is null.
-    hresult(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) })?;
-    // SAFETY: The path is terminated and COM is initialized on the calling thread.
+    // SAFETY: The path is terminated and the caller initialized COM on this thread.
     unsafe {
         let item = ILCreateFromPathW(path.as_ptr());
-        let result = if item.is_null() {
+        if item.is_null() {
             Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "file location is unavailable",
@@ -829,9 +899,7 @@ fn open_location(path: &str) -> io::Result<()> {
             let result = hresult(SHOpenFolderAndSelectItems(item, 0, null(), 0));
             ILFree(item);
             result
-        };
-        CoUninitialize();
-        result
+        }
     }
 }
 
@@ -888,7 +956,13 @@ pub fn has_capture(hwnd: HWND) -> bool {
     unsafe { GetCapture() == hwnd }
 }
 
-pub fn picked_pid() -> Option<u32> {
+/// The identity of the process owning the window under the cursor, read at the moment
+/// of picking so a later PID reuse cannot redirect the selection.
+pub fn picked_key() -> Option<ProcessKey> {
+    picked_pid().and_then(|pid| actions::key_of_pid(pid).ok())
+}
+
+fn picked_pid() -> Option<u32> {
     let mut point = POINT::default();
     // SAFETY: The point is writable. USER32 validates handles if windows disappear.
     unsafe {
@@ -909,6 +983,9 @@ pub fn picked_pid() -> Option<u32> {
 const CPU_FIRST: i32 = 100;
 const ALL_CPUS: i32 = 200;
 const GRID_COLUMNS: usize = 8;
+/// UTF-16 units of the dialog template, whose last unit is always the title's NUL.
+const TEMPLATE_UNITS: usize = 160;
+const TITLE_START: usize = 11;
 
 struct AffinityDialog {
     language: Language,
@@ -917,23 +994,33 @@ struct AffinityDialog {
     error: Option<io::Error>,
 }
 
+/// Copies `title` into the dialog template's title field, truncating it so that at
+/// least one NUL remains after it.
+fn write_template_title(template: &mut [u16], title: &str) {
+    let (_, field) = template.split_at_mut(TITLE_START);
+    let capacity = field.len().saturating_sub(1);
+    for (unit, character) in field[..capacity].iter_mut().zip(title.encode_utf16()) {
+        *unit = character;
+    }
+}
+
 fn affinity_dialog(ui: &Ui, current: usize, system: usize) -> io::Result<Option<usize>> {
     #[repr(align(4))]
-    struct AlignedTemplate([u16; 160]);
+    struct AlignedTemplate([u16; TEMPLATE_UNITS]);
 
-    let mut state = AffinityDialog {
+    let state = RefCell::new(AffinityDialog {
         language: ui.language,
         cpus: (0..usize::BITS as usize)
             .filter(|index| system & (1 << index) != 0)
             .collect(),
         mask: current,
         error: None,
-    };
-    let rows = state.cpus.len().div_ceil(GRID_COLUMNS) as u16;
+    });
+    let rows = state.borrow().cpus.len().div_ceil(GRID_COLUMNS) as u16;
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER as u32 | DS_MODALFRAME as u32;
-    let mut template = AlignedTemplate([0; 160]);
+    let mut template = AlignedTemplate([0; TEMPLATE_UNITS]);
     // DLGTEMPLATE header followed by empty menu and class fields, then the title.
-    template.0[..11].copy_from_slice(&[
+    template.0[..TITLE_START].copy_from_slice(&[
         style as u16,
         (style >> 16) as u16,
         0,
@@ -946,25 +1033,23 @@ fn affinity_dialog(ui: &Ui, current: usize, system: usize) -> io::Result<Option<
         0,
         0,
     ]);
-    for (unit, character) in template.0[11..].iter_mut().zip(
-        ui.language
-            .get(Key::Affinity)
-            .trim_end_matches('…')
-            .encode_utf16(),
-    ) {
-        *unit = character;
-    }
+    write_template_title(
+        &mut template.0,
+        ui.language.get(Key::Affinity).trim_end_matches('…'),
+    );
     // SAFETY: The template is DWORD-aligned and contains a terminated standard
-    // dialog template. State stays live through the synchronous modal call.
+    // dialog template. State stays live through the synchronous modal call and is
+    // only ever accessed through its RefCell.
     let result = unsafe {
         DialogBoxIndirectParamW(
             GetModuleHandleW(null()),
             template.0.as_ptr().cast(),
             ui.hwnd,
             Some(affinity_proc),
-            (&mut state as *mut AffinityDialog) as LPARAM,
+            (&state as *const RefCell<AffinityDialog>) as LPARAM,
         )
     };
+    let state = state.into_inner();
     if let Some(error) = state.error {
         return Err(error);
     }
@@ -975,20 +1060,35 @@ fn affinity_dialog(ui: &Ui, current: usize, system: usize) -> io::Result<Option<
     }
 }
 
+/// Run `f` on the dialog state without keeping the borrow across any window call:
+/// callers copy what they need out and release the state before calling Win32.
+fn with_affinity_state<T>(hwnd: HWND, f: impl FnOnce(&mut AffinityDialog) -> T) -> Option<T> {
+    // SAFETY: The only nonzero user data installed on this dialog is a pointer to the
+    // `RefCell<AffinityDialog>` that outlives the modal call. A shared reference to a
+    // RefCell is sound even if the dialog procedure is re-entered.
+    let cell = unsafe {
+        (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<AffinityDialog>).as_ref()?
+    };
+    let mut state = cell.try_borrow_mut().ok()?;
+    Some(f(&mut state))
+}
+
 unsafe extern "system" fn affinity_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> isize {
-    // SAFETY: WM_INITDIALOG supplies our live AffinityDialog pointer and later
-    // messages retrieve the same pointer from the dialog's private user slot.
+    // SAFETY: Every Win32 call below is made with no RefCell borrow alive, because
+    // each can synchronously send messages back into this procedure.
     unsafe {
         if message == WM_INITDIALOG {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam);
-            let state = lparam as *mut AffinityDialog;
-            if let Err(error) = populate_affinity(hwnd, &*state) {
-                (*state).error = Some(error);
+            if let Some((language, cpus, mask)) = with_affinity_state(hwnd, |state| {
+                (state.language, state.cpus.clone(), state.mask)
+            }) && let Err(error) = populate_affinity(hwnd, language, &cpus, mask)
+            {
+                with_affinity_state(hwnd, |state| state.error = Some(error));
                 EndDialog(hwnd, -2);
             }
             return 1;
@@ -998,29 +1098,27 @@ unsafe extern "system" fn affinity_proc(
             return 1;
         }
         if message == WM_COMMAND {
-            let Some(state) =
-                (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AffinityDialog).as_mut()
-            else {
+            let Some(cpus) = with_affinity_state(hwnd, |state| state.cpus.clone()) else {
                 return 0;
             };
             let id = i32::from(wparam as u16);
             if id == ALL_CPUS {
-                for index in 0..state.cpus.len() {
+                for index in 0..cpus.len() {
                     CheckDlgButton(hwnd, CPU_FIRST + index as i32, BST_CHECKED);
                 }
             }
-            state.mask = state
-                .cpus
+            let mask = cpus
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| {
                     IsDlgButtonChecked(hwnd, CPU_FIRST + *index as i32) == BST_CHECKED
                 })
                 .fold(0, |mask, (_, cpu)| mask | (1 << cpu));
-            if id == IDOK && state.mask != 0 {
+            with_affinity_state(hwnd, |state| state.mask = mask);
+            if id == IDOK && mask != 0 {
                 EndDialog(hwnd, IDOK as isize);
             } else {
-                EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(state.mask != 0));
+                EnableWindow(GetDlgItem(hwnd, IDOK), i32::from(mask != 0));
             }
             return 1;
         }
@@ -1028,10 +1126,14 @@ unsafe extern "system" fn affinity_proc(
     }
 }
 
-fn populate_affinity(hwnd: HWND, state: &AffinityDialog) -> io::Result<()> {
-    for (index, &cpu) in state.cpus.iter().enumerate() {
-        let label = state
-            .language
+fn populate_affinity(
+    hwnd: HWND,
+    language: Language,
+    cpus: &[usize],
+    selected: usize,
+) -> io::Result<()> {
+    for (index, &cpu) in cpus.iter().enumerate() {
+        let label = language
             .get(Key::ProcessorNumber)
             .replace("{index}", &cpu.to_string());
         let x = 8 + (index % GRID_COLUMNS) as i32 * 35;
@@ -1054,7 +1156,7 @@ fn populate_affinity(hwnd: HWND, state: &AffinityDialog) -> io::Result<()> {
             CheckDlgButton(
                 hwnd,
                 id,
-                if state.mask & (1 << cpu) != 0 {
+                if selected & (1 << cpu) != 0 {
                     BST_CHECKED
                 } else {
                     BST_UNCHECKED
@@ -1062,7 +1164,7 @@ fn populate_affinity(hwnd: HWND, state: &AffinityDialog) -> io::Result<()> {
             )
         };
     }
-    let top = 12 + state.cpus.len().div_ceil(GRID_COLUMNS) as i32 * 14;
+    let top = 12 + cpus.len().div_ceil(GRID_COLUMNS) as i32 * 14;
     for (key, id, left, style) in [
         (Key::AffinityAll, ALL_CPUS, 8, BS_PUSHBUTTON),
         (Key::ConfirmAction, IDOK, 178, BS_DEFPUSHBUTTON),
@@ -1070,7 +1172,7 @@ fn populate_affinity(hwnd: HWND, state: &AffinityDialog) -> io::Result<()> {
     ] {
         affinity_button(
             hwnd,
-            state.language.get(key),
+            language.get(key),
             id,
             style,
             RECT {
@@ -1130,17 +1232,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_only_the_elevation_handoff_pid() {
-        let parse =
-            |args: &[&str]| restart_from_argument(args.iter().map(std::ffi::OsString::from));
-        assert_eq!(
-            parse(&["rtm.exe", "--restart-from", "1234", "--select", "4321"]),
-            Some(1234)
-        );
-        assert_eq!(parse(&["rtm.exe", "--restart-from"]), None);
-        assert_eq!(parse(&["rtm.exe", "--restart-from", "bad"]), None);
-        assert_eq!(parse(&["rtm.exe", "--select", "1234"]), None);
-        assert_eq!(parse(&["rtm.exe"]), None);
+    fn template_title_always_keeps_a_terminating_nul() {
+        let mut template = [0xffff_u16; TEMPLATE_UNITS];
+        template[TITLE_START..].fill(0);
+        write_template_title(&mut template, &"x".repeat(500));
+        assert_eq!(template[TEMPLATE_UNITS - 1], 0);
+        assert_eq!(template[TEMPLATE_UNITS - 2], u16::from(b'x'));
+        assert_eq!(template[TITLE_START], u16::from(b'x'));
+
+        let mut template = [0_u16; TEMPLATE_UNITS];
+        write_template_title(&mut template, "Affinity");
+        assert_eq!(template[TITLE_START + 8], 0);
+        assert!(template[..TITLE_START].iter().all(|&unit| unit == 0));
+    }
+
+    #[test]
+    fn handoff_ignores_missing_and_own_identities() {
+        wait_for_elevation_handoff(None);
+        let own = actions::current_key().unwrap();
+        wait_for_elevation_handoff(Some(own));
+        // A recycled PID (wrong creation time) is not waited for.
+        let started = Instant::now();
+        wait_for_elevation_handoff(Some(ProcessKey {
+            pid: 4,
+            create_time: 1,
+        }));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

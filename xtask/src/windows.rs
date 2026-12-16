@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod stress;
+
 use windows_sys::{
     Win32::{
         Foundation::{

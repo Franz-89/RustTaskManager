@@ -64,7 +64,7 @@ impl SystemCollector {
         };
         let cpu = self.cpu.sample();
         lap(0);
-        let memory = self.memory.sample();
+        let memory = self.memory.sample(elapsed);
         lap(1);
         let disks = self.disk.sample(elapsed);
         lap(2);

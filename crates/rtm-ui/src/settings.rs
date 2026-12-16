@@ -28,6 +28,8 @@ pub struct Settings {
     pub always_on_top: bool,
     pub compact_mode: bool,
     pub minimize_to_tray: bool,
+    /// Keep sampling (every 5 s) while the window is hidden, so the history has no hole.
+    pub record_in_background: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             always_on_top: false,
             compact_mode: false,
             minimize_to_tray: false,
+            record_in_background: false,
         }
     }
 }
@@ -96,6 +99,7 @@ impl Settings {
                 ("view", "tab") => match value {
                     "processes" => settings.tab = Tab::Processes,
                     "performance" => settings.tab = Tab::Performance,
+                    "diagnosis" => settings.tab = Tab::Diagnosis,
                     _ => {}
                 },
                 ("view", "mode") => {
@@ -121,6 +125,9 @@ impl Settings {
                 ("integration", "compact_mode") => set_bool(&mut settings.compact_mode, value),
                 ("integration", "minimize_to_tray") => {
                     set_bool(&mut settings.minimize_to_tray, value);
+                }
+                ("history", "record_in_background") => {
+                    set_bool(&mut settings.record_in_background, value);
                 }
                 ("columns", id) => {
                     if let Some(column) = parse_column(id, value) {
@@ -173,10 +180,11 @@ impl Settings {
         let tab = match self.tab {
             Tab::Processes => "processes",
             Tab::Performance => "performance",
+            Tab::Diagnosis => "diagnosis",
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[columns]",
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[columns]",
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
@@ -185,6 +193,7 @@ impl Settings {
             u8::from(self.always_on_top),
             u8::from(self.compact_mode),
             u8::from(self.minimize_to_tray),
+            u8::from(self.record_in_background),
         );
         for ColumnSetting {
             column,
@@ -261,7 +270,7 @@ mod tests {
                 height: 900,
                 maximized: true,
             }),
-            tab: Tab::Performance,
+            tab: Tab::Diagnosis,
             mode: Mode::List,
             sort: Sort {
                 column: Column::Memory,
@@ -272,6 +281,7 @@ mod tests {
             always_on_top: true,
             compact_mode: true,
             minimize_to_tray: true,
+            record_in_background: true,
             ..Settings::default()
         };
         settings.columns.swap(0, 3);

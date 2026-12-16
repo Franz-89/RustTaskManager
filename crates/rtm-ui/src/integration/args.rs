@@ -1,7 +1,8 @@
 //! Command-line argument parsing for normal launches, Task Manager IFEO replacement,
-//! elevated IFEO helper mode, and forwarded flags such as `--select <pid>`.
+//! elevated IFEO helper mode, and forwarded flags such as `--select <pid>:<create_time>`.
 
 use crate::commands::Tab;
+use rtm_core::model::ProcessKey;
 use std::ffi::OsStr;
 #[cfg(test)]
 use std::ffi::OsString;
@@ -54,9 +55,31 @@ pub enum IfeoMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub requested_tab: Option<RequestedTab>,
-    pub select_pid: Option<u32>,
+    /// The process to select, identified by PID and creation time.
+    pub select: Option<ProcessKey>,
+    /// The previous instance an elevated restart waits for.
+    pub restart_from: Option<ProcessKey>,
     pub ifeo: Option<IfeoMode>,
+    /// Allow `--ifeo on` to replace a `Debugger` value written by another program.
+    pub force: bool,
     pub dry_run: bool,
+    /// Started by Windows in place of `taskmgr.exe` (the Image File Execution
+    /// Options debugger), so the helper switches below were not typed by the user.
+    pub via_ifeo: bool,
+}
+
+/// Formats a process identity the way `--select` and `--restart-from` expect it.
+pub fn format_key(key: ProcessKey) -> String {
+    format!("{}:{}", key.pid, key.create_time)
+}
+
+/// Parses `<pid>:<create_time>`. A bare PID is rejected: PIDs are reused.
+pub fn parse_key(text: &str) -> Option<ProcessKey> {
+    let (pid, create_time) = text.trim().split_once(':')?;
+    Some(ProcessKey {
+        pid: pid.parse().ok()?,
+        create_time: create_time.parse().ok()?,
+    })
 }
 
 /// Parses the current process's arguments (skipping `argv[0]`).
@@ -82,6 +105,7 @@ where
         && is_taskmgr_path(first)
     {
         iter.next();
+        parsed.via_ifeo = true;
     }
 
     while let Some(arg) = iter.next() {
@@ -98,11 +122,20 @@ where
                 parsed.requested_tab = Some(RequestedTab::Startup);
             }
             "--dry-run" => parsed.dry_run = true,
+            "--force" => parsed.force = true,
             "--select" => {
                 if let Some(value) = iter.peek()
-                    && let Ok(pid) = value.to_string_lossy().trim().parse::<u32>()
+                    && let Some(key) = parse_key(&value.to_string_lossy())
                 {
-                    parsed.select_pid = Some(pid);
+                    parsed.select = Some(key);
+                    iter.next();
+                }
+            }
+            "--restart-from" => {
+                if let Some(value) = iter.peek()
+                    && let Some(key) = parse_key(&value.to_string_lossy())
+                {
+                    parsed.restart_from = Some(key);
                     iter.next();
                 }
             }
@@ -115,9 +148,13 @@ where
                 }
             }
             _ => {
-                if let Some(pid_str) = lower.strip_prefix("--select=") {
-                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        parsed.select_pid = Some(pid);
+                if let Some(key) = lower.strip_prefix("--select=") {
+                    if let Some(key) = parse_key(key) {
+                        parsed.select = Some(key);
+                    }
+                } else if let Some(key) = lower.strip_prefix("--restart-from=") {
+                    if let Some(key) = parse_key(key) {
+                        parsed.restart_from = Some(key);
                     }
                 } else if let Some(mode_str) = lower.strip_prefix("--ifeo=")
                     && let Some(mode) = parse_ifeo_mode(mode_str)
@@ -130,6 +167,14 @@ where
         }
     }
 
+    if parsed.via_ifeo {
+        // Windows passes the user's own taskmgr.exe command line through the IFEO
+        // debugger, so it must never trigger registry changes or restart handoffs.
+        parsed.ifeo = None;
+        parsed.force = false;
+        parsed.dry_run = false;
+        parsed.restart_from = None;
+    }
     parsed
 }
 
@@ -163,13 +208,19 @@ fn os(items: &[&str]) -> Vec<OsString> {
 mod tests {
     use super::*;
 
+    const KEY: ProcessKey = ProcessKey {
+        pid: 4242,
+        create_time: 133_800_000_000_000_000,
+    };
+
     #[test]
     fn ignores_leading_taskmgr_path_and_parses_startup_switches() {
         let args = parse_args(os(&[r"C:\Windows\system32\taskmgr.exe", "/7", "/startup"]));
         assert_eq!(args.requested_tab, Some(RequestedTab::Startup));
         assert_eq!(args.requested_tab.unwrap().into_tab(), Tab::Processes);
-        assert_eq!(args.select_pid, None);
+        assert_eq!(args.select, None);
         assert_eq!(args.ifeo, None);
+        assert!(args.via_ifeo);
     }
 
     #[test]
@@ -183,16 +234,81 @@ mod tests {
 
     #[test]
     fn parses_select_flag_in_both_forms_and_tolerates_unknown_flags() {
-        let args = parse_args(os(&["--unknown", "value", "--select", "4242", "--other=1"]));
-        assert_eq!(args.select_pid, Some(4242));
+        let args = parse_args(os(&[
+            "--unknown",
+            "value",
+            "--select",
+            "4242:133800000000000000",
+            "--other=1",
+        ]));
+        assert_eq!(args.select, Some(KEY));
 
-        let args = parse_args(os(&["--select=9001"]));
-        assert_eq!(args.select_pid, Some(9001));
+        let args = parse_args(os(&["--select=9001:5"]));
+        assert_eq!(
+            args.select,
+            Some(ProcessKey {
+                pid: 9001,
+                create_time: 5
+            })
+        );
 
-        // Invalid PID does not panic or consume unrelated switches.
+        // A bare PID is ambiguous after PID reuse and an invalid value does not
+        // consume unrelated switches.
+        let args = parse_args(os(&["--select", "4242"]));
+        assert_eq!(args.select, None);
         let args = parse_args(os(&["--select", "/startup"]));
-        assert_eq!(args.select_pid, None);
+        assert_eq!(args.select, None);
         assert_eq!(args.requested_tab, Some(RequestedTab::Startup));
+    }
+
+    #[test]
+    fn process_keys_round_trip_and_reject_malformed_text() {
+        assert_eq!(parse_key(&format_key(KEY)), Some(KEY));
+        for bad in ["", "1", "1:", ":2", "a:2", "1:b", "1:2:3", "-1:2", "1:-2"] {
+            assert_eq!(parse_key(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_restart_handoff_and_force() {
+        let args = parse_args(os(&[
+            "--restart-from",
+            "4242:133800000000000000",
+            "--ifeo",
+            "on",
+            "--force",
+        ]));
+        assert_eq!(args.restart_from, Some(KEY));
+        assert_eq!(args.ifeo, Some(IfeoMode::Enable));
+        assert!(args.force);
+        assert!(!args.via_ifeo);
+        assert_eq!(
+            parse_args(os(&["--restart-from", "4242"])).restart_from,
+            None
+        );
+    }
+
+    #[test]
+    fn helper_switches_are_ignored_when_started_through_ifeo() {
+        let args = parse_args(os(&[
+            r"C:\Windows\system32\taskmgr.exe",
+            "--ifeo",
+            "off",
+            "--force",
+            "--dry-run",
+            "--restart-from",
+            "4242:1",
+            "--select",
+            "4242:1",
+            "/4",
+        ]));
+        assert!(args.via_ifeo);
+        assert_eq!(args.ifeo, None);
+        assert!(!args.force);
+        assert!(!args.dry_run);
+        assert_eq!(args.restart_from, None);
+        assert_eq!(args.requested_tab, Some(RequestedTab::Performance));
+        assert!(args.select.is_some());
     }
 
     #[test]
@@ -208,8 +324,15 @@ mod tests {
 
     #[test]
     fn does_not_skip_unrelated_first_argument() {
-        let args = parse_args(os(&[r"C:\Tools\other.exe", "--select", "7"]));
-        assert_eq!(args.select_pid, Some(7));
+        let args = parse_args(os(&[r"C:\Tools\other.exe", "--select", "7:8"]));
+        assert_eq!(
+            args.select,
+            Some(ProcessKey {
+                pid: 7,
+                create_time: 8
+            })
+        );
+        assert!(!args.via_ifeo);
     }
 
     #[test]

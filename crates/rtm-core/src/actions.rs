@@ -22,6 +22,7 @@ use windows_sys::{
     Wdk::System::Threading::{NtQueryInformationProcess, ProcessBreakOnTermination},
     Win32::{
         Foundation::*,
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             Diagnostics::Debug::{MINIDUMP_TYPE, MiniDumpWithFullMemory},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -73,6 +74,16 @@ fn open(key: ProcessKey, rights: u32) -> io::Result<OwnedHandle> {
     }
     // SAFETY: OpenProcess returned a valid handle and transferred ownership.
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if process_create_time(raw)? != key.create_time {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "process identity changed",
+        ));
+    }
+    Ok(handle)
+}
+
+fn process_create_time(handle: HANDLE) -> io::Result<u64> {
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
         FILETIME::default(),
@@ -80,15 +91,33 @@ fn open(key: ProcessKey, rights: u32) -> io::Result<OwnedHandle> {
         FILETIME::default(),
     );
     // SAFETY: The handle is live and the four outputs are writable.
-    checked(unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) })?;
-    let time = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if time != key.create_time {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "process identity changed",
-        ));
+    checked(unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) })?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// The identity of the process with this PID right now.
+pub fn key_of_pid(pid: u32) -> io::Result<ProcessKey> {
+    // SAFETY: OpenProcess accepts any PID. The returned handle is owned on success.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
     }
-    Ok(handle)
+    // SAFETY: OpenProcess returned a valid handle and transferred ownership.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(ProcessKey {
+        pid,
+        create_time: process_create_time(handle.as_raw_handle())?,
+    })
+}
+
+/// The identity of this process.
+pub fn current_key() -> io::Result<ProcessKey> {
+    key_of_pid(std::process::id())
+}
+
+/// The full image path of the identified process.
+pub fn image_path_of(key: ProcessKey) -> io::Result<PathBuf> {
+    image_path(open(key, 0)?.as_raw_handle())
 }
 
 fn checked(result: i32) -> io::Result<()> {
@@ -112,7 +141,7 @@ fn nt_result(status: i32) -> io::Result<()> {
 /// Post WM_CLOSE to the process's visible top-level windows. Returns false if
 /// there are no such windows. The process may keep running after the request.
 pub fn end_task(key: ProcessKey) -> io::Result<bool> {
-    let _handle = open(key, 0)?;
+    let _handle = guarded_handle(key, 0, false)?;
     let mut request = CloseRequest {
         pid: key.pid,
         found: false,
@@ -194,6 +223,54 @@ fn critical_name(image: &str) -> bool {
     .any(|name| image.eq_ignore_ascii_case(name))
 }
 
+/// Why a process must not be terminated, suspended or throttled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protection {
+    Critical,
+    Own,
+}
+
+/// The shared protected-process decision: PID 0 and 4, this application's own
+/// process, processes Windows marks critical, and the well-known system images.
+fn classify(
+    pid: u32,
+    own_pid: u32,
+    break_on_termination: bool,
+    image: Option<&str>,
+) -> Option<Protection> {
+    if pid == own_pid {
+        Some(Protection::Own)
+    } else if matches!(pid, 0 | 4) || break_on_termination || image.is_some_and(critical_name) {
+        Some(Protection::Critical)
+    } else {
+        None
+    }
+}
+
+/// Whether an error came from the protected-process safeguard.
+pub fn is_protected_error(error: &io::Error) -> bool {
+    let inner = match error.get_ref() {
+        Some(inner) => match inner.downcast_ref::<ProcessActionError>() {
+            Some(wrapped) => return is_protected_error(&wrapped.error),
+            None => inner,
+        },
+        None => return false,
+    };
+    inner.is::<CriticalProcess>() || inner.is::<OwnProcess>()
+}
+
+/// Error returned when this application's own process is the target.
+#[derive(Debug)]
+pub struct OwnProcess;
+
+impl std::fmt::Display for OwnProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RustTaskManager cannot act on its own process")
+    }
+}
+
+impl std::error::Error for OwnProcess {}
+
 /// Error returned when the critical-process safeguard refuses termination.
 #[derive(Debug)]
 pub struct CriticalProcess;
@@ -240,26 +317,41 @@ fn image_path(handle: HANDLE) -> io::Result<PathBuf> {
     Ok(std::ffi::OsString::from_wide(&buffer[..len as usize]).into())
 }
 
+/// Open a verified handle, refusing protected processes (see [`classify`]).
+/// `force_critical` only bypasses the critical checks, never the own-process one.
+fn guarded_handle(key: ProcessKey, rights: u32, force_critical: bool) -> io::Result<OwnedHandle> {
+    let own_pid = std::process::id();
+    if let Some(protection) = classify(key.pid, own_pid, false, None)
+        .filter(|protection| *protection == Protection::Own || !force_critical)
+    {
+        return Err(refusal(protection));
+    }
+    let handle = open(key, rights)?;
+    if !force_critical {
+        let raw = handle.as_raw_handle();
+        let critical = critical_handle(raw)?;
+        let path = image_path(raw)?;
+        let name = path.file_name().map(|name| name.to_string_lossy());
+        if let Some(protection) = classify(key.pid, own_pid, critical, name.as_deref()) {
+            return Err(refusal(protection));
+        }
+    }
+    Ok(handle)
+}
+
+fn refusal(protection: Protection) -> io::Error {
+    match protection {
+        Protection::Critical => io::Error::other(CriticalProcess),
+        Protection::Own => io::Error::other(OwnProcess),
+    }
+}
+
 fn termination_handle(
     key: ProcessKey,
     rights: u32,
     force_critical: bool,
 ) -> io::Result<OwnedHandle> {
-    if !force_critical && matches!(key.pid, 0 | 4) {
-        return Err(io::Error::other(CriticalProcess));
-    }
-    let handle = open(key, PROCESS_TERMINATE | rights)?;
-    if !force_critical {
-        let raw = handle.as_raw_handle();
-        if critical_handle(raw)?
-            || image_path(raw)?
-                .file_name()
-                .is_some_and(|name| critical_name(&name.to_string_lossy()))
-        {
-            return Err(io::Error::other(CriticalProcess));
-        }
-    }
-    Ok(handle)
+    guarded_handle(key, PROCESS_TERMINATE | rights, force_critical)
 }
 
 fn kill_handle(handle: &OwnedHandle) -> io::Result<()> {
@@ -310,40 +402,93 @@ pub fn tree_order(snapshot: &Snapshot, root: ProcessKey) -> io::Result<Vec<Proce
     Ok(order)
 }
 
-/// Terminate a snapshot's process tree, children first.
+/// Terminate a snapshot's process tree, children first. Every target is checked
+/// before any is terminated: a protected process anywhere in the tree, or an
+/// unopenable root, aborts the whole operation. This application's own process
+/// is never terminated; the rest of the tree is, and the error reports it.
 pub fn terminate_tree(snapshot: &Snapshot, key: ProcessKey) -> io::Result<()> {
-    let mut order = tree_order(snapshot, key)?;
-    order.pop();
-    // Check the root before mutating any descendants.
-    let root =
-        termination_handle(key, 0, false).map_err(|error| ProcessActionError::at(key, error))?;
-    let children = terminate_many(order);
-    let parent = kill_handle(&root).map_err(|error| ProcessActionError::at(key, error));
-    children.and(parent)
+    let order = tree_order(snapshot, key)?;
+    terminate_set(order, Some(key))
 }
 
-/// Terminate the instances with this image name in the supplied snapshot.
+/// Terminate the instances with this image name in the supplied snapshot, with the
+/// same up-front validation as [`terminate_tree`].
 pub fn terminate_all_named(snapshot: &Snapshot, name: &str) -> io::Result<()> {
-    terminate_many(
+    terminate_set(
         snapshot
             .processes
             .iter()
             .filter(|process| process.name.eq_ignore_ascii_case(name))
-            .map(|process| process.key),
+            .map(|process| process.key)
+            .collect(),
+        None,
     )
 }
 
-fn terminate_many(keys: impl IntoIterator<Item = ProcessKey>) -> io::Result<()> {
-    let mut result = Ok(());
+fn terminate_set(keys: Vec<ProcessKey>, root: Option<ProcessKey>) -> io::Result<()> {
+    let plan = prepare(keys, std::process::id(), root, |key| {
+        termination_handle(key, 0, false)
+    })?;
+    execute(plan, kill_handle)
+}
+
+/// Targets whose handles were opened and verified, in termination order.
+struct Plan<H> {
+    targets: Vec<(ProcessKey, H)>,
+    failures: Vec<io::Error>,
+    own: Option<ProcessKey>,
+}
+
+/// Open every target before anything is terminated. A protected process aborts
+/// the whole plan, as does a failure to open `root`; other open failures are
+/// remembered and the process is skipped. `own_pid` is skipped without opening.
+fn prepare<H>(
+    keys: Vec<ProcessKey>,
+    own_pid: u32,
+    root: Option<ProcessKey>,
+    mut open: impl FnMut(ProcessKey) -> io::Result<H>,
+) -> io::Result<Plan<H>> {
+    let mut plan = Plan {
+        targets: Vec::new(),
+        failures: Vec::new(),
+        own: None,
+    };
     for key in keys {
-        let current = terminate(key, false).map_err(|error| ProcessActionError::at(key, error));
+        if key.pid == own_pid {
+            plan.own = Some(key);
+            continue;
+        }
+        match open(key) {
+            Ok(handle) => plan.targets.push((key, handle)),
+            Err(error) if is_protected_error(&error) || root == Some(key) => {
+                return Err(ProcessActionError::at(key, error));
+            }
+            Err(error) => plan.failures.push(ProcessActionError::at(key, error)),
+        }
+    }
+    Ok(plan)
+}
+
+/// Terminate a prepared plan. The first error wins, the own-process notice last.
+fn execute<H>(plan: Plan<H>, mut kill: impl FnMut(&H) -> io::Result<()>) -> io::Result<()> {
+    let Plan {
+        targets,
+        failures,
+        own,
+    } = plan;
+    let mut result = failures.into_iter().next().map_or(Ok(()), Err);
+    for (key, handle) in &targets {
+        let current = kill(handle).map_err(|error| ProcessActionError::at(*key, error));
         result = result.and(current);
     }
-    result
+    match own {
+        Some(key) => result.and(Err(ProcessActionError::at(key, refusal(Protection::Own)))),
+        None => result,
+    }
 }
 
 pub fn suspend(key: ProcessKey) -> io::Result<()> {
-    let process = open(key, PROCESS_SUSPEND_RESUME)?;
+    let process = guarded_handle(key, PROCESS_SUSPEND_RESUME, false)?;
     // SAFETY: This handle is live and has PROCESS_SUSPEND_RESUME.
     nt_result(unsafe { NtSuspendProcess(process.as_raw_handle()) })
 }
@@ -376,7 +521,7 @@ pub fn priority(key: ProcessKey) -> io::Result<Priority> {
 }
 
 pub fn set_priority(key: ProcessKey, priority: Priority) -> io::Result<()> {
-    let process = open(key, PROCESS_SET_INFORMATION)?;
+    let process = guarded_handle(key, PROCESS_SET_INFORMATION, false)?;
     let handle = process.as_raw_handle();
     if priority != Priority::Realtime {
         return write_priority(handle, priority);
@@ -436,7 +581,11 @@ pub fn affinity(key: ProcessKey) -> io::Result<(usize, usize)> {
 /// Set a nonempty subset of the system mask. The same group limit as
 /// [`affinity`] applies.
 pub fn set_affinity(key: ProcessKey, mask: usize) -> io::Result<()> {
-    let process = open(key, PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION)?;
+    let process = guarded_handle(
+        key,
+        PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
+        false,
+    )?;
     let (_, system) = affinity_masks(process.as_raw_handle())?;
     if !valid_affinity(mask, system) {
         return Err(io::Error::new(
@@ -471,7 +620,12 @@ pub fn efficiency_mode(key: ProcessKey) -> io::Result<bool> {
 }
 
 pub fn set_efficiency_mode(key: ProcessKey, on: bool) -> io::Result<()> {
-    let process = open(key, PROCESS_SET_INFORMATION)?;
+    // Turning the mode off only undoes a throttle, so only turning it on is guarded.
+    let process = if on {
+        guarded_handle(key, PROCESS_SET_INFORMATION, false)?
+    } else {
+        open(key, PROCESS_SET_INFORMATION)?
+    };
     let handle = process.as_raw_handle();
     let previous = read_priority(handle)?;
     write_priority(handle, if on { Priority::Idle } else { Priority::Normal })?;
@@ -522,8 +676,84 @@ fn wait_handle(process: &OwnedHandle, timeout: Duration) -> io::Result<bool> {
     }
 }
 
-/// Restart with the saved command line and the image directory as the working directory.
-pub fn restart(key: ProcessKey, details: &ProcessDetails) -> io::Result<u32> {
+/// A process launch prepared by [`restart`]. All strings are NUL-terminated UTF-16.
+pub struct Launch {
+    pub image: Vec<u16>,
+    pub command: Vec<u16>,
+    pub directory: Vec<u16>,
+    /// The launched process must not be elevated although this process is.
+    pub unelevated: bool,
+}
+
+/// Whether the process behind this handle runs with an elevated token.
+fn token_elevated(process: HANDLE) -> io::Result<bool> {
+    let mut token = null_mut();
+    // SAFETY: The process handle is live and the token output is writable.
+    checked(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
+    // SAFETY: OpenProcessToken returned an owned token handle.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    // SAFETY: The token has TOKEN_QUERY and the output matches the information class.
+    checked(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    })?;
+    Ok(elevation.TokenIsElevated != 0)
+}
+
+/// Whether this process is elevated, and the relaunch of a process that is not
+/// elevated therefore has to drop the elevation.
+fn must_unelevate(target_elevated: Option<bool>, self_elevated: bool) -> bool {
+    // An unreadable target token is treated as unelevated: never gain privileges.
+    self_elevated && !target_elevated.unwrap_or(false)
+}
+
+/// Launch with this process's own token (and so its elevation).
+pub fn launch_direct(launch: &Launch) -> io::Result<u32> {
+    let mut command = launch.command.clone();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut launched = PROCESS_INFORMATION::default();
+    // SAFETY: Paths and command line are terminated. CreateProcessW may modify the
+    // command buffer. The output structure is writable and no handles are inherited.
+    checked(unsafe {
+        CreateProcessW(
+            launch.image.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            launch.directory.as_ptr(),
+            &startup,
+            &mut launched,
+        )
+    })?;
+    // SAFETY: CreateProcessW transferred both handles on success.
+    unsafe {
+        CloseHandle(launched.hThread);
+        CloseHandle(launched.hProcess);
+    }
+    Ok(launched.dwProcessId)
+}
+
+/// Restart with the saved command line and the image directory as the working
+/// directory. `launch` starts the new process; it is told when the relaunch must
+/// not be elevated (this process is elevated but the old process was not).
+pub fn restart(
+    key: ProcessKey,
+    details: &ProcessDetails,
+    launch: impl FnOnce(&Launch) -> io::Result<u32>,
+) -> io::Result<u32> {
     let missing = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -540,7 +770,7 @@ pub fn restart(key: ProcessKey, details: &ProcessDetails) -> io::Result<u32> {
         .as_deref()
         .filter(|line| !line.is_empty())
         .ok_or_else(missing)?;
-    let mut command = command.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let command = command.encode_utf16().chain([0]).collect::<Vec<_>>();
     let image = path
         .as_os_str()
         .encode_wide()
@@ -558,6 +788,10 @@ pub fn restart(key: ProcessKey, details: &ProcessDetails) -> io::Result<u32> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "embedded NUL"));
     }
     let process = termination_handle(key, PROCESS_SYNCHRONIZE, false)?;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no cleanup.
+    let self_elevated = token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false);
+    // Decide before the old process is gone, while its token can still be read.
+    let unelevated = must_unelevate(token_elevated(process.as_raw_handle()).ok(), self_elevated);
     kill_handle(&process)?;
     if !wait_handle(&process, Duration::from_secs(10))? {
         return Err(io::Error::new(
@@ -565,33 +799,12 @@ pub fn restart(key: ProcessKey, details: &ProcessDetails) -> io::Result<u32> {
             "process is still exiting",
         ));
     }
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut launched = PROCESS_INFORMATION::default();
-    // SAFETY: Paths and command line are terminated. CreateProcessW may modify the
-    // command buffer. The output structure is writable and no handles are inherited.
-    checked(unsafe {
-        CreateProcessW(
-            image.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            0,
-            null(),
-            directory.as_ptr(),
-            &startup,
-            &mut launched,
-        )
-    })?;
-    // SAFETY: CreateProcessW transferred both handles on success.
-    unsafe {
-        CloseHandle(launched.hThread);
-        CloseHandle(launched.hProcess);
-    }
-    Ok(launched.dwProcessId)
+    launch(&Launch {
+        image,
+        command,
+        directory,
+        unelevated,
+    })
 }
 
 /// The application dump directory under LOCALAPPDATA.
@@ -777,6 +990,114 @@ mod tests {
         assert!(critical_name("CSRSS.EXE"));
         assert!(critical_name("lsass.exe"));
         assert!(!critical_name("mycsrss.exe"));
+    }
+
+    #[test]
+    fn protected_decision_covers_system_critical_and_own_processes() {
+        assert_eq!(classify(0, 100, false, None), Some(Protection::Critical));
+        assert_eq!(classify(4, 100, false, None), Some(Protection::Critical));
+        assert_eq!(classify(100, 100, false, None), Some(Protection::Own));
+        assert_eq!(classify(0, 0, false, None), Some(Protection::Own));
+        assert_eq!(classify(50, 100, true, None), Some(Protection::Critical));
+        assert_eq!(
+            classify(50, 100, false, Some("LSASS.exe")),
+            Some(Protection::Critical)
+        );
+        assert_eq!(classify(50, 100, false, Some("notepad.exe")), None);
+        assert_eq!(classify(50, 100, false, None), None);
+    }
+
+    #[test]
+    fn own_process_is_refused_before_any_handle_is_opened() {
+        let own = current_key().unwrap();
+        for force in [false, true] {
+            let error = guarded_handle(own, PROCESS_TERMINATE, force).unwrap_err();
+            assert!(is_protected_error(&error));
+            assert!(
+                error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<OwnProcess>())
+            );
+        }
+        let wrapped = ProcessActionError::at(own, refusal(Protection::Critical));
+        assert!(is_protected_error(&wrapped));
+        assert!(!is_protected_error(&io::Error::other("other")));
+        assert!(!is_protected_error(&ProcessActionError::at(
+            own,
+            io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)
+        )));
+    }
+
+    #[test]
+    fn relaunch_drops_elevation_only_for_unelevated_targets() {
+        assert!(must_unelevate(Some(false), true));
+        assert!(must_unelevate(None, true));
+        assert!(!must_unelevate(Some(true), true));
+        assert!(!must_unelevate(Some(false), false));
+        assert!(!must_unelevate(None, false));
+    }
+
+    fn denied() -> io::Error {
+        io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)
+    }
+
+    #[test]
+    fn tree_validation_aborts_before_anything_is_terminated() {
+        let (a, b, c) = (key(10, 1), key(11, 2), key(12, 3));
+        let mut killed = Vec::new();
+        // A protected descendant in the middle aborts the whole operation.
+        let result = prepare(vec![a, b, c], 999, Some(c), |key| {
+            if key == b {
+                Err(refusal(Protection::Critical))
+            } else {
+                Ok(key)
+            }
+        });
+        assert!(result.as_ref().is_err_and(is_protected_error));
+        assert!(killed.is_empty());
+        // An unopenable root aborts as well.
+        assert!(
+            prepare(vec![a, b, c], 999, Some(c), |key| {
+                if key == c { Err(denied()) } else { Ok(key) }
+            })
+            .is_err()
+        );
+        // An unopenable child is skipped and reported after the others are done.
+        let plan = prepare(vec![a, b, c], 999, Some(c), |key| {
+            if key == a { Err(denied()) } else { Ok(key) }
+        })
+        .unwrap();
+        let result = execute(plan, |handle| {
+            killed.push(*handle);
+            Ok(())
+        });
+        assert_eq!(killed, [b, c]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn own_process_is_skipped_with_a_clear_error() {
+        let (child, own, root) = (key(10, 1), key(11, 2), key(12, 3));
+        let mut opened = Vec::new();
+        let plan = prepare(vec![child, own, root], own.pid, Some(root), |key| {
+            opened.push(key);
+            Ok(key)
+        })
+        .unwrap();
+        assert_eq!(opened, [child, root]);
+        let mut killed = Vec::new();
+        let error = execute(plan, |handle| {
+            killed.push(*handle);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(killed, [child, root]);
+        assert!(is_protected_error(&error));
+        let wrapped = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<ProcessActionError>())
+            .unwrap();
+        assert_eq!(wrapped.key, own);
     }
 
     struct TestChild(Child);

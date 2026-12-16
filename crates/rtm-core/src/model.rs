@@ -150,7 +150,7 @@ pub struct CpuStats {
     pub max_mhz: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MemoryStats {
     pub physical_total: u64,
     pub physical_available: u64,
@@ -164,6 +164,9 @@ pub struct MemoryStats {
     pub standby: Option<u64>,
     /// Modified list. Needs a privilege that may be missing.
     pub modified: Option<u64>,
+    /// Pages read from disk per second to resolve page faults ("hard faults").
+    /// `None` until a rate can be computed (first sample, or the counter is missing).
+    pub hard_faults_per_sec: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

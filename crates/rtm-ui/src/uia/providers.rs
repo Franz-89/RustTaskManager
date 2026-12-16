@@ -34,12 +34,12 @@ use windows::Win32::{
         UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
         UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_ExpandCollapsePatternId,
         UIA_FrameworkIdPropertyId, UIA_GridItemPatternId, UIA_GridPatternId,
-        UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-        UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-        UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ItemContainerPatternId,
-        UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
-        UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
-        UIA_TableItemPatternId, UIA_TablePatternId, UIA_ValuePatternId,
+        UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+        UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+        UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_ItemContainerPatternId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+        UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+        UIA_SelectionPatternId, UIA_TableItemPatternId, UIA_TablePatternId, UIA_ValuePatternId,
         UIA_VirtualizedItemPatternId, UiaHostProviderFromHwnd, UiaRect,
     },
 };
@@ -368,6 +368,7 @@ impl NodeProvider_Impl {
                     | NodeId::ProcessTable
                     | NodeId::ResourceList
                     | NodeId::CpuGraphMode
+                    | NodeId::DiagFindings
             ),
             UIA_SelectionItemPatternId => matches!(
                 self.id,
@@ -376,6 +377,7 @@ impl NodeProvider_Impl {
                     | NodeId::ProcessRow(RowId::Process(_))
                     | NodeId::ResourceItem(_)
                     | NodeId::CpuGraphModeItem(_)
+                    | NodeId::DiagFinding(_)
             ),
             UIA_GridPatternId | UIA_TablePatternId | UIA_ItemContainerPatternId => {
                 matches!(self.id, NodeId::ProcessTable)
@@ -391,9 +393,15 @@ impl NodeProvider_Impl {
                     .is_some_and(|r| r.expandable),
                 _ => false,
             },
-            UIA_InvokePatternId => {
-                matches!(self.id, NodeId::OverflowButton | NodeId::HeaderItem(_))
-            }
+            UIA_InvokePatternId => matches!(
+                self.id,
+                NodeId::OverflowButton
+                    | NodeId::HeaderItem(_)
+                    | NodeId::DiagFindingButton(..)
+                    | NodeId::DiagResultButton(..)
+                    | NodeId::DiagBrowse
+                    | NodeId::DiagFind
+            ),
             UIA_ValuePatternId => {
                 matches!(self.id, NodeId::StatusBar | NodeId::ProcessCell(_, _))
             }
@@ -426,6 +434,9 @@ impl IRawElementProviderSimple_Impl for NodeProvider_Impl {
         Ok(match propertyid {
             UIA_ControlTypePropertyId => variant_i32(tree.control_type(self.id).0),
             UIA_NamePropertyId => variant_bstr(&tree.name(self.id)),
+            UIA_HelpTextPropertyId => tree
+                .help_text(self.id)
+                .map_or_else(variant_empty, |text| variant_bstr(&text)),
             UIA_AutomationIdPropertyId => variant_bstr(&tree.automation_id(self.id)),
             UIA_ProcessIdPropertyId => variant_i32(std::process::id() as i32),
             UIA_FrameworkIdPropertyId => variant_bstr("Win32"),
@@ -538,6 +549,7 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
             NodeId::CpuGraphModeItem(per_core) => {
                 self.bridge.dispatch_action(UiaAction::SetPerCore(per_core))
             }
+            NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),
         }
         Ok(())
@@ -573,6 +585,13 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
                 .as_ref()
                 .and_then(|t| t.iter().find(|item| item.selected))
                 .map(|item| NodeId::CpuGraphModeItem(item.per_core))
+                .into_iter()
+                .collect(),
+            NodeId::DiagFindings => tree
+                .diag_findings
+                .iter()
+                .position(|item| item.selected)
+                .map(NodeId::DiagFinding)
                 .into_iter()
                 .collect(),
             _ => Vec::new(),
@@ -614,6 +633,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::CpuGraphModeItem(per_core) => {
                 self.bridge.dispatch_action(UiaAction::SetPerCore(per_core))
             }
+            NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             _ => return Err(err_invalid_op()),
         }
         Ok(())
@@ -631,6 +651,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::TabItem(_)
             | NodeId::ModeItem(_)
             | NodeId::ResourceItem(_)
+            | NodeId::DiagFinding(_)
             | NodeId::CpuGraphModeItem(_) => self.Select(),
             _ => Err(err_invalid_op()),
         }
@@ -667,6 +688,7 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::ProcessRow(_) => NodeId::ProcessTable,
             NodeId::ResourceItem(_) => NodeId::ResourceList,
             NodeId::CpuGraphModeItem(_) => NodeId::CpuGraphMode,
+            NodeId::DiagFinding(_) => NodeId::DiagFindings,
             _ => return ok_null(),
         };
         Ok(make_node_simple(Arc::clone(&self.bridge), container))
@@ -925,6 +947,14 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
         match self.id {
             NodeId::OverflowButton => self.bridge.dispatch_action(UiaAction::OpenOverflow),
             NodeId::HeaderItem(col) => self.bridge.dispatch_action(UiaAction::SortBy(col)),
+            NodeId::DiagFindingButton(idx, kind) => self
+                .bridge
+                .dispatch_action(UiaAction::InvokeFindingButton(idx, kind)),
+            NodeId::DiagResultButton(idx, kind) => self
+                .bridge
+                .dispatch_action(UiaAction::InvokeResultButton(idx, kind)),
+            NodeId::DiagBrowse => self.bridge.dispatch_action(UiaAction::InvokeBrowse),
+            NodeId::DiagFind => self.bridge.dispatch_action(UiaAction::InvokeFindPort),
             _ => return Err(err_invalid_op()),
         }
         Ok(())

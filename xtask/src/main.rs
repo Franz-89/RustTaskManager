@@ -8,6 +8,8 @@ use std::{
 
 #[cfg(any(windows, test))]
 mod report;
+#[cfg(any(windows, test))]
+mod stress;
 #[cfg(windows)]
 mod windows;
 
@@ -15,6 +17,7 @@ const HELP: &str = "\
 Usage:
   cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--out <file>]
   cargo xtask bench --taskmgr [--runs N] [--secs S] [--warmup W] [--out <file>]
+  cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--out <file>]
 
 Builds and measures release rtm.exe by default.
   --exe <path>  Measure an existing executable.
@@ -23,7 +26,10 @@ Builds and measures release rtm.exe by default.
   --secs S      Seconds of resource sampling on the last launch (default 60).
   --warmup W    Seconds of warm-up sampled separately before the steady state (default 0).
   --out <file>  Append the Markdown report to a file.
-  -h, --help    Show this help.";
+  -h, --help    Show this help.
+
+The stress command launches rtm.exe, applies CPU and/or memory load for S seconds (default 20)
+and reports the window message-loop latency per phase (baseline, load, recovery).";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
@@ -52,6 +58,17 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match raw.first().and_then(|value| value.to_str()) {
+        Some("stress") => {
+            raw.remove(0);
+            return stress_command(raw);
+        }
+        // Hidden load generators, spawned by `stress` into a kill-on-close job object.
+        Some("burn") => return child_load("burn", &raw[1..]),
+        Some("hog") => return child_load("hog", &raw[1..]),
+        _ => {}
+    }
     let Some(options) = parse_args(std::env::args_os().skip(1))? else {
         println!("{HELP}");
         return Ok(());
@@ -63,6 +80,54 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| format!("could not append to {}: {error}", path.display()))?;
     }
     Ok(())
+}
+
+fn stress_command(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")))
+    {
+        println!("Usage:\n{}", stress::STRESS_HELP);
+        return Ok(());
+    }
+    let options = stress::parse_stress_args(args)?;
+    let markdown = run_stress(&options)?;
+    print!("{markdown}");
+    if let Some(path) = options.out {
+        append_report(&path, &markdown)
+            .map_err(|error| format!("could not append to {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_stress(options: &stress::StressOptions) -> Result<String, Box<dyn std::error::Error>> {
+    windows::stress::run(options)
+}
+
+#[cfg(not(windows))]
+fn run_stress(_options: &stress::StressOptions) -> Result<String, Box<dyn std::error::Error>> {
+    Err("the stress test requires Windows".into())
+}
+
+#[cfg(windows)]
+fn child_load(kind: &str, args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    let secs = args
+        .first()
+        .and_then(|value| value.to_str())
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or("expected a duration in seconds")?;
+    if kind == "burn" {
+        windows::stress::burn(secs);
+    } else {
+        windows::stress::hog(secs);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn child_load(_kind: &str, _args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    Err("the stress test requires Windows".into())
 }
 
 #[cfg(windows)]

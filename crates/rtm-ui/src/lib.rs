@@ -4,6 +4,7 @@ mod actions_ui;
 mod app;
 mod chrome;
 pub mod commands;
+mod diagnosis_text;
 pub mod format;
 pub mod gfx;
 pub mod history;
@@ -18,6 +19,7 @@ pub mod theme;
 pub(crate) mod uia;
 pub mod view_model;
 pub mod views;
+mod who;
 mod window;
 
 pub use window::run;

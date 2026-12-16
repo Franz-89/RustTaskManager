@@ -114,3 +114,30 @@ Filters case-insensitively on name, PID (exact or prefix), description, image pa
 ## Strings and language
 
 All user-visible text lives in `crates/rtm-ui/src/strings.rs`: a key enum and one table per language (English and Italian), chosen from `GetUserDefaultUILanguage` (Italian for any `it-*`, English otherwise). English is written by the developer; Italian is produced by the translation step. The Italian names shown in this document are the target wording.
+
+## Diagnosis view (phase 3)
+
+A third tab, **Diagnosi**, answers "why is my PC slow?" and "who is holding this?".
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ Processi  Prestazioni  Diagnosi              [ Cerca…           ] ⋯ │
+├──────────────────────────────────────────────────────────────────────┤
+│ Timeline (last 60 min)  CPU ▁▂▇█▃▁  Memoria ▂▂▃▃▃  Disco ▁▁▅▁  GPU ▁ │  stacked mini graphs, shared time axis
+│                 ▲ cursor 14:32:05                                    │  click/drag to move the cursor
+├───────────────────────────────┬──────────────────────────────────────┤
+│ Problemi rilevati (3)         │ At 14:32:05                          │
+│ ● chrome.exe usa il 100% di   │  CPU: chrome.exe 31%, svchost 4%…    │  top processes at the cursor
+│   un core da 4 minuti         │  Memoria: …   I/O: …   GPU: …        │
+│   [Mostra] [Termina]          │                                      │
+│ ● Memoria impegnata al 92%    │                                      │
+│ ○ (resolved) Disco saturo …   │                                      │
+├───────────────────────────────┴──────────────────────────────────────┤
+│ Chi usa…  [ trascina qui un file o una cartella ]   [ porta: ____ ]  │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+- **Timeline**: one row per resource (CPU, Memoria, Disco, Rete, GPU), 36 DIP each, sharing the time axis of the history buffer (up to 60 min). A vertical cursor (accent) selects an instant; ← → move it by one sample, Home/End jump to the oldest/latest. When the cursor is on the latest sample it follows live data.
+- **Findings** (left): active findings first (filled dot, warning color for severity "high"), then resolved ones from the last hour (hollow dot, secondary text). Each has a one-line plain-language title, one line of explanation, the time it started, and up to two buttons (drawn, keyboard reachable): *Mostra* selects the process in the Processes tab; *Termina* runs EndTask through the normal confirmation. Clicking a finding moves the timeline cursor to its start.
+- **At the cursor** (right): top processes per metric at the selected instant, from the per-sample top-N history.
+- **Who uses…** (bottom bar, 44 DIP): a drop target for files and folders (also a *Sfoglia…* button) and a port field. Results appear in the right pane as a list (process, PID, what it holds); *Mostra* / *Termina* as above. Folders: processes with files open under that folder are found through the handle search of phase 5; until then folders report "non supportato".

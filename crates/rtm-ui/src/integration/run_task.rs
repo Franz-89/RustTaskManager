@@ -1,7 +1,9 @@
 //! "Run new task…" native modal dialog with `SHAutoComplete`, admin checkbox, Browse…,
 //! and `ShellExecuteExW` launching with TaskDialog error reporting.
 
-use super::{format_win32_error, show_error_dialog, wide_opt, wide_ptr};
+use super::{
+    ComGuard, ifeo::expand_environment, is_elevated, launch, post_error, wide_opt, wide_ptr,
+};
 use crate::{
     metrics::Dpi,
     strings::{Key, Language, wide},
@@ -9,10 +11,12 @@ use crate::{
 };
 use std::{
     cell::RefCell,
+    io,
     mem::size_of,
     path::Path,
     ptr::{null, null_mut},
     sync::Once,
+    thread,
 };
 use windows_sys::{
     Win32::{
@@ -123,7 +127,7 @@ pub fn show_run_task_dialog(owner: HWND, language: Language, theme: Theme) {
     let Some((command, as_admin)) = run_modal_dialog(owner, language, theme) else {
         return;
     };
-    launch_task(owner, &command, as_admin, language);
+    launch_task(owner, command, as_admin, language);
 }
 
 fn run_modal_dialog(owner: HWND, language: Language, theme: Theme) -> Option<(String, bool)> {
@@ -483,18 +487,24 @@ extern "system" fn dialog_proc(
             let code = (wparam >> 16) as u32;
             match id {
                 x if x == IDOK as usize => {
-                    with_dialog_state(hwnd, |state| {
-                        let text = read_edit_text(state.edit);
+                    // Read the controls before borrowing the state mutably, so no
+                    // window message is sent while the borrow is held.
+                    if let Some((edit, admin_check)) =
+                        with_dialog_state(hwnd, |state| (state.edit, state.admin_check))
+                    {
+                        let text = read_edit_text(edit);
+                        // SAFETY: `admin_check` is a live checkbox button.
+                        let as_admin = unsafe { SendMessageW(admin_check, BM_GETCHECK, 0, 0) }
+                            == BST_CHECKED as isize;
                         if !text.trim().is_empty() {
-                            state.command = text;
-                            // SAFETY: `admin_check` is a live checkbox button.
-                            state.as_admin =
-                                unsafe { SendMessageW(state.admin_check, BM_GETCHECK, 0, 0) }
-                                    == BST_CHECKED as isize;
-                            state.accepted = true;
-                            state.done = true;
+                            with_dialog_state(hwnd, |state| {
+                                state.command = text;
+                                state.as_admin = as_admin;
+                                state.accepted = true;
+                                state.done = true;
+                            });
                         }
-                    });
+                    }
                     return 0;
                 }
                 x if x == IDCANCEL as usize => {
@@ -512,23 +522,29 @@ extern "system" fn dialog_proc(
                             path
                         };
                         let wide_path = wide(&quoted);
-                        with_dialog_state(hwnd, |state| {
+                        // Copy the handles out first: SetWindowTextW sends EN_CHANGE back
+                        // to this procedure, which must find the state unborrowed.
+                        if let Some((edit, ok_button)) =
+                            with_dialog_state(hwnd, |state| (state.edit, state.ok_button))
+                        {
                             // SAFETY: Sets the chosen file path into the live EDIT control.
                             unsafe {
-                                SetWindowTextW(state.edit, wide_path.as_ptr());
-                                EnableWindow(state.ok_button, 1);
-                                SetFocus(state.edit);
+                                SetWindowTextW(edit, wide_path.as_ptr());
+                                EnableWindow(ok_button, 1);
+                                SetFocus(edit);
                             }
-                        });
+                        }
                     }
                     return 0;
                 }
                 ID_EDIT if code == EN_CHANGE => {
-                    with_dialog_state(hwnd, |state| {
-                        let non_empty = !read_edit_text(state.edit).trim().is_empty();
+                    if let Some((edit, ok_button)) =
+                        with_dialog_state(hwnd, |state| (state.edit, state.ok_button))
+                    {
+                        let non_empty = !read_edit_text(edit).trim().is_empty();
                         // SAFETY: Updates OK button enabled state in sync with the edit box.
-                        unsafe { EnableWindow(state.ok_button, i32::from(non_empty)) };
-                    });
+                        unsafe { EnableWindow(ok_button, i32::from(non_empty)) };
+                    }
                     return 0;
                 }
                 _ => {}
@@ -592,36 +608,87 @@ fn browse_for_program(owner: HWND, language: Language) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
-fn launch_task(owner: HWND, input: &str, as_admin: bool, language: Language) {
-    let Some((file, params)) = split_command_line(input) else {
-        return;
-    };
-    let file_w = wide(&file);
-    let params_w = wide_opt(&params);
-    let verb = if as_admin { w!("runas") } else { null() };
+/// How a task is started given the "administrative privileges" box and our own elevation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Ask for elevation (UAC) through the `runas` verb.
+    Elevate,
+    /// This process is elevated but the task must not be: start it through the shell.
+    DropElevation,
+    /// Start it with this process's own rights.
+    Plain,
+}
 
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_DOENVSUBST,
-        hwnd: owner,
-        lpVerb: verb,
-        lpFile: file_w.as_ptr(),
-        lpParameters: wide_ptr(&params_w),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
+fn route(as_admin: bool, self_elevated: bool) -> Route {
+    match (as_admin, self_elevated) {
+        (true, _) => Route::Elevate,
+        (false, true) => Route::DropElevation,
+        (false, false) => Route::Plain,
+    }
+}
 
-    // SAFETY: `info` is initialized and all string buffers live across ShellExecuteExW.
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        // SAFETY: Reads the Win32 error set by ShellExecuteExW.
-        let code = unsafe { GetLastError() };
-        if code != ERROR_CANCELLED {
-            show_error_dialog(
-                owner,
-                language.get(Key::RunTaskTitle),
-                &format!("{} {file}", language.get(Key::RunTaskErrorTitle)),
-                &format_win32_error(code),
-            );
+/// Launches the task on a worker thread: resolving the command touches the file
+/// system (possibly a dead network share) and starting it can wait for UAC or shell
+/// extensions. Failures come back to the UI thread as a queued error dialog.
+fn launch_task(owner: HWND, input: String, as_admin: bool, language: Language) {
+    let owner_id = owner as isize;
+    let title = language.get(Key::RunTaskTitle);
+    let failure = language.get(Key::RunTaskErrorTitle);
+    let _ = thread::Builder::new()
+        .name("rtm-run-task".to_owned())
+        .spawn(move || {
+            let _com = ComGuard::init();
+            let Some((file, params)) = split_command_line(&input) else {
+                return;
+            };
+            if let Err(error) = start_task(owner_id as HWND, &file, &params, as_admin)
+                && error.raw_os_error() != Some(ERROR_CANCELLED as i32)
+            {
+                post_error(
+                    owner_id,
+                    title,
+                    &format!("{failure} {file}"),
+                    &error.to_string(),
+                );
+            }
+        });
+}
+
+fn start_task(owner: HWND, file: &str, params: &str, as_admin: bool) -> io::Result<()> {
+    match route(as_admin, is_elevated()) {
+        Route::DropElevation => {
+            // The shell does not expand environment variables for us here.
+            let file = wide(&expand_environment(file).unwrap_or_else(|| file.to_owned()));
+            let params = wide_opt(&expand_environment(params).unwrap_or_else(|| params.to_owned()));
+            launch::open_unelevated(&file, params.as_deref(), None).map(|_| ())
+        }
+        route => {
+            let file_w = wide(file);
+            let params_w = wide_opt(params);
+            let verb = if route == Route::Elevate {
+                w!("runas")
+            } else {
+                null()
+            };
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_DOENVSUBST,
+                hwnd: owner,
+                lpVerb: verb,
+                lpFile: file_w.as_ptr(),
+                lpParameters: wide_ptr(&params_w),
+                nShow: SW_SHOWNORMAL,
+                ..Default::default()
+            };
+            // SAFETY: `info` is initialized and all string buffers live across ShellExecuteExW.
+            if unsafe { ShellExecuteExW(&mut info) } == 0 {
+                // SAFETY: Reads the Win32 error set by ShellExecuteExW.
+                Err(io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32
+                ))
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -629,6 +696,14 @@ fn launch_task(owner: HWND, input: &str, as_admin: bool, language: Language) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchecked_tasks_never_inherit_our_elevation() {
+        assert_eq!(route(true, false), Route::Elevate);
+        assert_eq!(route(true, true), Route::Elevate);
+        assert_eq!(route(false, true), Route::DropElevation);
+        assert_eq!(route(false, false), Route::Plain);
+    }
 
     #[test]
     fn splits_quoted_unquoted_and_existing_paths() {
