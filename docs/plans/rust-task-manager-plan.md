@@ -12,14 +12,14 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
   - interfaccia reattiva anche con un processo che satura la CPU.
 - Linguaggio e librerie:
   - Rust stabile, target `x86_64-pc-windows-msvc` (ARM64 in fase 6);
-  - crate `windows-sys` per le chiamate Win32 e native semplici; crate `windows` solo dove servono COM, Direct2D e DirectWrite (fase 2);
+  - crate `windows-sys` per le chiamate Win32 e native semplici; crate `windows` solo dove serve COM (DirectWrite, UI Automation);
   - niente runtime async (tokio), niente framework UI: thread di sistema e canali;
   - dipendenze ridotte al minimo e giustificate una per una.
 - Struttura del workspace Cargo:
   - `rtm-core`: raccolta dati, nessuna interfaccia, testabile da solo;
   - `rtm-ui`: finestra, rendering e interazione;
   - `rtm`: l'eseguibile, che unisce i due e offre anche la riga di comando.
-- Interfaccia disegnata in proprio con Direct2D e DirectWrite, tabella virtualizzata (si disegnano solo le righe visibili). Niente WinUI/XAML né Electron.
+- Interfaccia disegnata in proprio con un rasterizzatore software (bitmap GDI + testo DirectWrite), tabella virtualizzata (si disegnano solo le righe visibili). Niente WinUI/XAML né Electron. Direct2D/Direct3D sono stati scartati dopo la misura: il driver della scheda video costava 30-40 MB di memoria privata (47 MB contro 15 MB), e senza driver l'interfaccia funziona anche se la GPU si blocca.
 - Raccolta dati: una sola `NtQuerySystemInformation(SystemProcessInformation)` per tutti i processi; i dati costosi si calcolano una volta e si tengono in cache; le fonti pesanti (ETW) si accendono solo quando la vista che le mostra è aperta.
 - Nessun driver kernel: più sicuro, nessun conflitto con antivirus e anti-cheat. Di conseguenza niente temperatura della CPU.
 - Esclusi di proposito: "pulitori" di RAM, scheda Cronologia app, scheda Utenti separata, stima dell'impatto all'avvio (sostituita da una misura).
@@ -98,12 +98,12 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 ### 2.1 Finestra e rendering
 
-- [ ] Finestra Win32 con ciclo dei messaggi e rendering Direct2D su swap chain DXGI a scorrimento (flip model)
-- [ ] Cache dei layout di testo DirectWrite
-- [ ] Tema chiaro/scuro che segue quello di Windows, barra del titolo scura con `DwmSetWindowAttribute`
+- [x] Finestra Win32 con ciclo dei messaggi e disegno software su bitmap GDI (Direct2D scartato dopo la misura della memoria)
+- [x] Cache dei layout di testo DirectWrite
+- [x] Tema chiaro/scuro che segue quello di Windows, barra del titolo scura con `DwmSetWindowAttribute`
 - [ ] DPI per monitor e cambio di monitor senza sfocature
-- [ ] Thread dell'interfaccia a priorità superiore alla normale
-- [ ] Primo frame disegnato appena arriva la prima istantanea
+- [x] Thread dell'interfaccia a priorità superiore alla normale
+- [x] Primo frame disegnato appena arriva la prima istantanea
 
 ### 2.2 Tabella dei processi
 

@@ -4,7 +4,8 @@
 //! computes expensive [`ProcessDetails`] in three ordered stages:
 //! 1. Cheap process facts (image path, command line, package full name).
 //! 2. Shared per-executable [`FileInfo`] (version metadata and 32×32 icon).
-//! 3. Offline Authenticode / catalog signature verification.
+//! 3. Offline Authenticode / catalog signature verification (on demand, see
+//!    [`DetailsWorker::set_signatures_enabled`]).
 
 mod icon;
 mod process_info;
@@ -122,6 +123,22 @@ impl DetailsWorker {
     pub fn prioritize(&self, keys: &[ProcessKey]) {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.scheduler.prioritize(keys);
+    }
+
+    /// Enables or disables stage 3 (offline Authenticode / catalog signature checks).
+    ///
+    /// Signature verification is off by default because it loads the crypto and catalog
+    /// databases and costs CPU and memory for every distinct executable. While disabled,
+    /// [`Signature::Pending`] stays in place; enabling resumes the queued work (visible
+    /// processes first) and disabling stops after the check in flight.
+    pub fn set_signatures_enabled(&self, enabled: bool) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.scheduler.signatures_enabled() != enabled {
+            state.scheduler.set_signatures_enabled(enabled);
+            if enabled {
+                self.shared.cv.notify_one();
+            }
+        }
     }
 
     /// Returns the latest cached [`ProcessDetails`] for `key`, or `None` if stage 1 has
@@ -346,6 +363,7 @@ mod tests {
         let worker = DetailsWorker::start();
         let me = current_process_key();
         let initial_gen = worker.generation();
+        worker.set_signatures_enabled(true);
 
         worker.sync(&[me]);
         worker.prioritize(&[me]);

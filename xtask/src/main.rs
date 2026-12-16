@@ -13,14 +13,15 @@ mod windows;
 
 const HELP: &str = "\
 Usage:
-  cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--out <file>]
-  cargo xtask bench --taskmgr [--runs N] [--secs S] [--out <file>]
+  cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--out <file>]
+  cargo xtask bench --taskmgr [--runs N] [--secs S] [--warmup W] [--out <file>]
 
 Builds and measures release rtm.exe by default.
   --exe <path>  Measure an existing executable.
   --taskmgr     Measure Windows Task Manager. Use an elevated terminal and close it first.
   --runs N      Number of warm launches (default 5).
   --secs S      Seconds of resource sampling on the last launch (default 60).
+  --warmup W    Seconds of warm-up sampled separately before the steady state (default 0).
   --out <file>  Append the Markdown report to a file.
   -h, --help    Show this help.";
 
@@ -36,6 +37,7 @@ struct Options {
     target: Target,
     runs: u32,
     secs: u32,
+    warmup: u32,
     out: Option<PathBuf>,
 }
 
@@ -86,6 +88,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
         target: Target::Release,
         runs: 5,
         secs: 60,
+        warmup: 0,
         out: None,
     };
     while let Some(flag) = args.next() {
@@ -106,6 +109,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options
             Some("--taskmgr") => options.target = Target::TaskManager,
             Some("--runs") => options.runs = positive_u32(value()?, "--runs")?,
             Some("--secs") => options.secs = positive_u32(value()?, "--secs")?,
+            Some("--warmup") => options.warmup = non_negative_u32(value()?, "--warmup")?,
             Some("--out") => options.out = Some(value()?.into()),
             _ => {
                 return Err(format!(
@@ -124,6 +128,13 @@ fn positive_u32(value: OsString, flag: &str) -> Result<u32, String> {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|&value| value > 0)
         .ok_or_else(|| format!("{flag} requires a positive integer"))
+}
+
+fn non_negative_u32(value: OsString, flag: &str) -> Result<u32, String> {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| format!("{flag} requires a non-negative integer"))
 }
 
 fn append_report(path: &Path, markdown: &str) -> io::Result<()> {

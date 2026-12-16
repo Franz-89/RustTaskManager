@@ -193,6 +193,12 @@ impl Sampler {
         self.details.prioritize(keys);
     }
 
+    /// Enables or disables on-demand signature verification (off by default). Enable it
+    /// only while a signature is shown, because the checks cost CPU and memory.
+    pub fn set_signatures_enabled(&self, enabled: bool) {
+        self.details.set_signatures_enabled(enabled);
+    }
+
     /// Triggers an immediate sample (even while paused), then continues on the current interval.
     pub fn sample_now(&self) {
         let mut ctrl = self

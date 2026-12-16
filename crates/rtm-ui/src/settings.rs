@@ -1,0 +1,277 @@
+use crate::{
+    commands::{Refresh, Tab},
+    metrics,
+    view_model::{Column, ColumnSetting, Mode, Sort, default_columns, normalize_width},
+};
+use std::{env, fmt::Write as _, fs, io, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub placement: Option<Placement>,
+    pub tab: Tab,
+    pub mode: Mode,
+    pub sort: Sort,
+    pub columns: Vec<ColumnSetting>,
+    pub refresh: Refresh,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            placement: None,
+            tab: Tab::default(),
+            mode: Mode::default(),
+            sort: Sort::default(),
+            columns: default_columns(),
+            refresh: Refresh::default(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        settings_path()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map_or_else(Self::default, |text| Self::parse(&text))
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let Some(path) = settings_path() else {
+            return Ok(());
+        };
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(&temp, self.serialize())?;
+        if let Err(error) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        let mut section = "";
+        let mut placement = [None; 4];
+        let mut maximized = false;
+        let mut columns = Vec::new();
+        for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+            if line.starts_with([';', '#']) {
+                continue;
+            }
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) else {
+                continue;
+            };
+            match (section, key) {
+                ("window", "x") => set_number(&mut placement[0], value),
+                ("window", "y") => set_number(&mut placement[1], value),
+                ("window", "width") => set_number(&mut placement[2], value),
+                ("window", "height") => set_number(&mut placement[3], value),
+                ("window", "maximized") => set_bool(&mut maximized, value),
+                ("view", "tab") => match value {
+                    "processes" => settings.tab = Tab::Processes,
+                    "performance" => settings.tab = Tab::Performance,
+                    _ => {}
+                },
+                ("view", "mode") => {
+                    if let Some(mode) = Mode::ALL.into_iter().find(|mode| mode.id() == value) {
+                        settings.mode = mode;
+                    }
+                }
+                ("view", "sort") => {
+                    if let Some(column) = Column::from_id(value) {
+                        settings.sort.column = column;
+                    }
+                }
+                ("view", "descending") => set_bool(&mut settings.sort.descending, value),
+                ("view", "refresh_ms") => {
+                    if let Some(refresh) = value.parse().ok().and_then(Refresh::from_millis) {
+                        settings.refresh = refresh;
+                    }
+                }
+                ("columns", id) => {
+                    if let Some(column) = parse_column(id, value) {
+                        columns.retain(|entry: &ColumnSetting| entry.column != column.column);
+                        columns.push(column);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let [Some(x), Some(y), Some(width), Some(height)] = placement
+            && (metrics::MIN_WIDTH..=32768).contains(&width)
+            && (metrics::MIN_HEIGHT..=32768).contains(&height)
+            && x.abs_diff(0) <= 1_000_000
+            && y.abs_diff(0) <= 1_000_000
+        {
+            settings.placement = Some(Placement {
+                x,
+                y,
+                width,
+                height,
+                maximized,
+            });
+        }
+        for column in settings.columns {
+            if !columns.iter().any(|entry| entry.column == column.column) {
+                columns.push(column);
+            }
+        }
+        settings.columns = columns;
+        settings
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut text = String::new();
+        if let Some(Placement {
+            x,
+            y,
+            width,
+            height,
+            maximized,
+        }) = self.placement
+        {
+            let _ = writeln!(
+                text,
+                "[window]\nx={x}\ny={y}\nwidth={width}\nheight={height}\nmaximized={}\n",
+                u8::from(maximized)
+            );
+        }
+        let tab = match self.tab {
+            Tab::Processes => "processes",
+            Tab::Performance => "performance",
+        };
+        let _ = writeln!(
+            text,
+            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\n\n[columns]",
+            self.mode.id(),
+            self.sort.column.id(),
+            u8::from(self.sort.descending),
+            self.refresh.millis()
+        );
+        for ColumnSetting {
+            column,
+            width,
+            visible,
+        } in &self.columns
+        {
+            let _ = writeln!(text, "{}={width},{}", column.id(), u8::from(*visible));
+        }
+        text
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    env::var_os("APPDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
+            PathBuf::from(dir)
+                .join("RustTaskManager")
+                .join("settings.ini")
+        })
+}
+
+fn set_number(slot: &mut Option<i32>, value: &str) {
+    if let Ok(value) = value.parse() {
+        *slot = Some(value);
+    }
+}
+
+fn set_bool(slot: &mut bool, value: &str) {
+    match value {
+        "0" => *slot = false,
+        "1" => *slot = true,
+        _ => {}
+    }
+}
+
+fn parse_column(id: &str, value: &str) -> Option<ColumnSetting> {
+    let column = Column::from_id(id)?;
+    let (width, visible) = value.split_once(',')?;
+    let visible = match visible.trim() {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    Some(ColumnSetting {
+        column,
+        width: normalize_width(width.trim().parse().ok()?),
+        visible: visible || column == Column::Name,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_explicit_order_widths_and_placement() {
+        let mut settings = Settings {
+            placement: Some(Placement {
+                x: -120,
+                y: 120,
+                width: 1200,
+                height: 900,
+                maximized: true,
+            }),
+            tab: Tab::Performance,
+            mode: Mode::List,
+            sort: Sort {
+                column: Column::Memory,
+                descending: true,
+            },
+            refresh: Refresh::Paused,
+            ..Settings::default()
+        };
+        settings.columns.swap(0, 3);
+        settings.columns[0].width = 131;
+        settings.columns[1].visible = false;
+        assert_eq!(Settings::parse(&settings.serialize()), settings);
+        assert_eq!(
+            Settings::parse(&Settings::default().serialize()),
+            Settings::default()
+        );
+    }
+
+    #[test]
+    fn malformed_fields_keep_defaults_and_unknown_columns_are_ignored() {
+        let settings = Settings::parse(
+            "\u{feff}[window]\nx=-2147483648\ny=?\nwidth=0\nheight=800\n[view]\nmode=tree\nmode=broken\nrefresh_ms=3\n[columns]\ncpu=50,1\ncpu=60,0\ncpu=x,1\nname=0,0\nfuture=4,1",
+        );
+        assert_eq!(settings.placement, None);
+        assert_eq!(settings.mode, Mode::Tree);
+        assert_eq!(settings.refresh, Refresh::OneSecond);
+        assert_eq!(settings.columns.len(), Column::ALL.len());
+        assert_eq!(
+            settings.columns[0],
+            ColumnSetting {
+                column: Column::Cpu,
+                width: 60,
+                visible: false
+            }
+        );
+        assert_eq!(
+            settings.columns[1],
+            ColumnSetting {
+                column: Column::Name,
+                width: metrics::MIN_COLUMN,
+                visible: true
+            }
+        );
+    }
+}

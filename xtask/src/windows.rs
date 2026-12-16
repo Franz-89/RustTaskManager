@@ -52,7 +52,7 @@ use windows_sys::{
 
 use crate::{
     Options, Target,
-    report::{LaunchStats, Machine, ResourceStats, cpu_percent, render_markdown},
+    report::{LaunchStats, Machine, ResourceStats, WarmupStats, cpu_percent, render_markdown},
 };
 
 const WINDOW_TIMEOUT_SECONDS: f64 = 10.0;
@@ -94,7 +94,12 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
     for run in 1..=options.runs {
         let run_result = measure_launch(&exe, &clock, |process| {
             if run == options.runs {
-                resources = sample_resources(process, options.secs, machine.logical_processors)?;
+                resources = sample_resources(
+                    process,
+                    options.warmup,
+                    options.secs,
+                    machine.logical_processors,
+                )?;
             }
             Ok(())
         });
@@ -339,14 +344,16 @@ fn process_exited(handle: HANDLE, timeout_ms: u32) -> io::Result<bool> {
 
 fn sample_resources(
     handle: HANDLE,
+    warmup_seconds: u32,
     seconds: u32,
     logical_processors: u32,
 ) -> io::Result<ResourceStats> {
     let mut stats = ResourceStats::default();
+    let mut warmup = WarmupStats::default();
     let mut previous = process_cpu_time(handle)?;
     let mut previous_wall = Instant::now();
 
-    for _ in 0..seconds {
+    for second in 0..warmup_seconds + seconds {
         let deadline = previous_wall + Duration::from_secs(1);
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
         if process_exited(handle, 0)? {
@@ -376,11 +383,15 @@ fn sample_resources(
                 memory.cb,
             )
         })?;
-        stats.record(
-            memory.PrivateUsage as u64,
-            memory.WorkingSetSize as u64,
-            normalized_cpu,
-        );
+        let (private, working_set) = (memory.PrivateUsage as u64, memory.WorkingSetSize as u64);
+        if second < warmup_seconds {
+            warmup.record(private, working_set, normalized_cpu);
+        } else {
+            stats.record(private, working_set, normalized_cpu);
+        }
+    }
+    if warmup_seconds > 0 {
+        stats.set_warmup(warmup);
     }
     Ok(stats)
 }

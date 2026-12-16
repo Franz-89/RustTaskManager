@@ -1,0 +1,21 @@
+pub mod performance;
+pub mod processes;
+
+use crate::{
+    commands::Navigation,
+    gfx::Graphics,
+    metrics::{Dpi, Rect},
+    table::{Modifiers, MouseEvent, PaintContext, Response},
+};
+use rtm_core::model::{ProcessKey, Snapshot};
+use std::sync::Arc;
+use windows_core::Result;
+
+pub trait View {
+    fn layout(&mut self, bounds: Rect, dpi: Dpi);
+    fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()>;
+    fn mouse(&mut self, event: MouseEvent) -> Response;
+    fn key(&mut self, key: Navigation, modifiers: Modifiers) -> Response;
+    fn on_snapshot(&mut self, snapshot: Arc<Snapshot>);
+    fn visible_process_keys(&self) -> Vec<ProcessKey>;
+}

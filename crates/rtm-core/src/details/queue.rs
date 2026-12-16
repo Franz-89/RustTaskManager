@@ -58,6 +58,9 @@ pub(crate) struct WorkScheduler {
     paths: HashMap<Arc<str>, PathRecord>,
     /// Consecutive stage-1/2 jobs handed out while stage-3 work was waiting.
     earlier_since_stage3: u32,
+    /// Stage 3 (signature verification) only runs while enabled; it loads crypto and
+    /// catalog databases, so it stays off unless a signature is actually shown.
+    signatures_enabled: bool,
 }
 
 /// After this many consecutive earlier-stage jobs, one waiting stage-3 job runs.
@@ -74,7 +77,19 @@ impl WorkScheduler {
             processes: HashMap::new(),
             paths: HashMap::new(),
             earlier_since_stage3: 0,
+            signatures_enabled: false,
         }
+    }
+
+    /// Enables or disables stage 3. Queued stage-3 work is kept while disabled and resumes
+    /// when enabled again.
+    pub(crate) fn set_signatures_enabled(&mut self, enabled: bool) {
+        self.signatures_enabled = enabled;
+    }
+
+    /// Returns `true` while stage-3 work is allowed to run.
+    pub(crate) fn signatures_enabled(&self) -> bool {
+        self.signatures_enabled
     }
 
     /// Synchronizes the alive process set: queues newly arrived keys for stage 1 and
@@ -183,6 +198,9 @@ impl WorkScheduler {
 
     /// Stage 3: per unique lower-cased image path.
     fn pop_stage3(&mut self) -> Option<WorkItem> {
+        if !self.signatures_enabled {
+            return None;
+        }
         while let Some(path_key) = self.pop_path_queue(false) {
             if let Some(rec) = self.paths.get_mut(&path_key)
                 && let PathStage::QueuedStage3(info) = &rec.stage
@@ -502,6 +520,7 @@ mod tests {
     #[test]
     fn stages_run_in_strict_order_and_respect_priority() {
         let mut sched = WorkScheduler::new();
+        sched.set_signatures_enabled(true);
         let (a, b, c) = (key(1), key(2), key(3));
         sched.sync(&[a, b, c]);
         sched.prioritize(&[c, a]);
@@ -576,6 +595,7 @@ mod tests {
     #[test]
     fn shared_file_info_is_computed_once_for_case_insensitive_paths() {
         let mut sched = WorkScheduler::new();
+        sched.set_signatures_enabled(true);
         let (p1, p2, p3) = (key(10), key(11), key(12));
         sched.sync(&[p1, p2]);
 
@@ -667,6 +687,7 @@ mod tests {
     #[test]
     fn stage3_is_not_starved_by_a_continuous_stream_of_earlier_work() {
         let mut sched = WorkScheduler::new();
+        sched.set_signatures_enabled(true);
         let first = key(1);
         sched.sync(&[first]);
         assert_eq!(sched.pop_next(), Some(WorkItem::Stage1(first)));
@@ -695,5 +716,21 @@ mod tests {
             assert!(earlier_jobs <= 8, "stage 3 starved");
         }
         assert_eq!(earlier_jobs, 8);
+    }
+
+    #[test]
+    fn stage3_waits_until_signatures_are_enabled() {
+        let mut sched = WorkScheduler::new();
+        let first = key(1);
+        sched.sync(&[first]);
+        assert_eq!(sched.pop_next(), Some(WorkItem::Stage1(first)));
+        sched.finish_stage1(first, facts(Some(r"C:\a\a.exe")));
+        let Some(WorkItem::Stage2 { path_key, .. }) = sched.pop_next() else {
+            panic!("expected stage 2");
+        };
+        sched.finish_stage2(&path_key, pending_file_info("A"));
+        assert_eq!(sched.pop_next(), None);
+        sched.set_signatures_enabled(true);
+        assert!(matches!(sched.pop_next(), Some(WorkItem::Stage3 { .. })));
     }
 }

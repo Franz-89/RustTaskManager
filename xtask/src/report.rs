@@ -25,7 +25,27 @@ pub fn cpu_percent(cpu_ticks: u64, wall_seconds: f64, logical_processors: u32) -
 }
 
 #[derive(Default)]
+pub struct WarmupStats {
+    samples: u32,
+    private_peak: u64,
+    working_set_peak: u64,
+    cpu_total: f64,
+    cpu_peak: f64,
+}
+
+impl WarmupStats {
+    pub fn record(&mut self, private_bytes: u64, working_set: u64, cpu: f64) {
+        self.samples += 1;
+        self.private_peak = self.private_peak.max(private_bytes);
+        self.working_set_peak = self.working_set_peak.max(working_set);
+        self.cpu_total += cpu;
+        self.cpu_peak = self.cpu_peak.max(cpu);
+    }
+}
+
+#[derive(Default)]
 pub struct ResourceStats {
+    warmup: Option<WarmupStats>,
     samples: u32,
     private_total: u128,
     private_peak: u64,
@@ -36,6 +56,10 @@ pub struct ResourceStats {
 }
 
 impl ResourceStats {
+    pub fn set_warmup(&mut self, warmup: WarmupStats) {
+        self.warmup = Some(warmup);
+    }
+
     pub fn record(&mut self, private_bytes: u64, working_set: u64, cpu: f64) {
         self.samples += 1;
         self.private_total += u128::from(private_bytes);
@@ -62,6 +86,24 @@ pub fn render_markdown(
     resources: &ResourceStats,
 ) -> String {
     let samples = f64::from(resources.samples);
+    let warmup = resources
+        .warmup
+        .as_ref()
+        .filter(|warmup| warmup.samples > 0)
+        .map(|warmup| {
+            format!(
+                "| Warm-up private bytes ({count} s) | — | — | {private} |
+| Warm-up working set | — | — | {working_set} |
+| Warm-up CPU (machine-normalized) | {cpu_avg:.3}% | — | {cpu_peak:.3}% |
+",
+                count = warmup.samples,
+                private = format_bytes(warmup.private_peak as f64),
+                working_set = format_bytes(warmup.working_set_peak as f64),
+                cpu_avg = warmup.cpu_total / f64::from(warmup.samples),
+                cpu_peak = warmup.cpu_peak,
+            )
+        })
+        .unwrap_or_default();
     format!(
         "\
 ## {date} — Benchmark
@@ -78,7 +120,7 @@ pub fn render_markdown(
 | Private bytes | {private_avg} | — | {private_peak} |
 | Working set | {working_set_avg} | — | {working_set_peak} |
 | CPU (machine-normalized) | {cpu_avg:.3}% | — | {cpu_peak:.3}% |
-
+{warmup}
 Launches are warm starts. A true cold start requires a reboot.
 ",
         date = machine.date,
@@ -96,6 +138,7 @@ Launches are warm starts. A true cold start requires a reboot.
         working_set_peak = format_bytes(resources.working_set_peak as f64),
         cpu_avg = resources.cpu_total / samples,
         cpu_peak = resources.cpu_peak,
+        warmup = warmup,
     )
 }
 
@@ -193,5 +236,27 @@ mod tests {
 Launches are warm starts. A true cold start requires a reboot.
 "
         );
+    }
+
+    #[test]
+    fn renders_warmup_rows_before_steady_state_notes() {
+        let machine = Machine {
+            date: "2026-12-16".into(),
+            cpu_name: "Test CPU".into(),
+            logical_processors: 8,
+            windows_build: "26100.123".into(),
+        };
+        let launches = LaunchStats::from_milliseconds(&mut [2.0]).unwrap();
+        let mut resources = ResourceStats::default();
+        let mut warmup = WarmupStats::default();
+        warmup.record(2048, 4096, 4.0);
+        warmup.record(1024, 2048, 2.0);
+        resources.set_warmup(warmup);
+        resources.record(1024, 4096, 1.0);
+        let markdown = render_markdown(&machine, "app.exe", 1024, &launches, &resources);
+        assert!(markdown.contains("| Warm-up private bytes (2 s) | — | — | 2.00 KiB |"));
+        assert!(markdown.contains("| Warm-up working set | — | — | 4.00 KiB |"));
+        assert!(markdown.contains("| Warm-up CPU (machine-normalized) | 3.000% | — | 4.000% |"));
+        assert!(markdown.contains("| Private bytes | 1.00 KiB | — | 1.00 KiB |"));
     }
 }
