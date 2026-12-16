@@ -3,7 +3,12 @@ use crate::{
     theme::Color,
 };
 use rtm_core::model::Icon;
-use std::{collections::HashMap, ffi::c_void, mem::size_of, sync::Arc};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    mem::{ManuallyDrop, size_of},
+    sync::{Arc, Mutex},
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, E_FAIL, HWND},
@@ -18,8 +23,9 @@ use windows::{
     core::{BOOL, IUnknown, IUnknownImpl, PCWSTR, Ref, Result, implement, w},
 };
 
-/// Layouts kept between frames; the cache grows to cover a frame's layouts when more are shown.
-/// Each cached DirectWrite layout holds about 15 KB of private memory, so the floor is small.
+/// Recorded texts kept between frames; the cache grows to cover a frame's texts when more are
+/// shown. A live DirectWrite layout holds about 15 KB of private memory, so only its glyph runs
+/// (a few hundred bytes) are kept.
 const LAYOUT_CAPACITY: usize = 32;
 const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
 const STANDARD_FONT: PCWSTR = w!("Segoe UI");
@@ -64,9 +70,189 @@ struct LayoutShape {
     style: TextStyle,
 }
 
+/// One glyph run captured from a DirectWrite layout, replayed without the layout.
+struct RecordedRun {
+    face: IDWriteFontFace,
+    em_size: f32,
+    x: f32,
+    y: f32,
+    mode: DWRITE_MEASURING_MODE,
+    sideways: BOOL,
+    bidi_level: u32,
+    /// First entry of this run in the shared glyph arrays of its [`CachedLayout`].
+    first: usize,
+    count: usize,
+    /// First entry in the shared offset array, when the run has glyph offsets.
+    offsets: Option<usize>,
+}
+
+/// Glyph runs of a laid-out text. Replaying them draws the same pixels as `Draw` on the layout.
+#[derive(Default)]
+struct Recording {
+    runs: Vec<RecordedRun>,
+    indices: Vec<u16>,
+    advances: Vec<f32>,
+    offsets: Vec<DWRITE_GLYPH_OFFSET>,
+}
+
+impl Recording {
+    fn take_all(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
 struct CachedLayout {
-    layout: IDWriteTextLayout,
+    recording: Recording,
+    /// Width of the laid-out text, for measuring.
+    width: f32,
     last_use: u64,
+}
+
+/// Text renderer that only records the glyph runs DirectWrite would draw, at origin (0, 0).
+#[implement(IDWriteTextRenderer)]
+struct RunRecorder {
+    recording: Arc<Mutex<Recording>>,
+    pixels_per_dip: f32,
+}
+
+impl IDWritePixelSnapping_Impl for RunRecorder_Impl {
+    fn IsPixelSnappingDisabled(&self, _context: *const c_void) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn GetCurrentTransform(
+        &self,
+        _context: *const c_void,
+        transform: *mut DWRITE_MATRIX,
+    ) -> Result<()> {
+        // SAFETY: DirectWrite passes a writable matrix for the duration of the call.
+        unsafe {
+            *transform = DWRITE_MATRIX {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: 0.0,
+                dy: 0.0,
+            };
+        }
+        Ok(())
+    }
+
+    fn GetPixelsPerDip(&self, _context: *const c_void) -> Result<f32> {
+        Ok(self.pixels_per_dip)
+    }
+}
+
+impl IDWriteTextRenderer_Impl for RunRecorder_Impl {
+    fn DrawGlyphRun(
+        &self,
+        _context: *const c_void,
+        x: f32,
+        y: f32,
+        mode: DWRITE_MEASURING_MODE,
+        run: *const DWRITE_GLYPH_RUN,
+        _description: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+        _effect: Ref<IUnknown>,
+    ) -> Result<()> {
+        // SAFETY: The glyph run comes from DirectWrite and stays valid for the call.
+        let Some(run) = (unsafe { run.as_ref() }) else {
+            return Ok(());
+        };
+        let Some(face) = run.fontFace.as_ref() else {
+            return Ok(());
+        };
+        let count = run.glyphCount as usize;
+        if count == 0 || run.glyphIndices.is_null() || run.glyphAdvances.is_null() {
+            return Ok(());
+        }
+        let Ok(mut recording) = self.recording.lock() else {
+            return Err(E_FAIL.into());
+        };
+        let first = recording.indices.len();
+        // SAFETY: A glyph run holds `glyphCount` indices and advances, and the same number of
+        // offsets when the pointer is not null; all stay valid for the call.
+        let offsets = unsafe {
+            recording
+                .indices
+                .extend_from_slice(std::slice::from_raw_parts(run.glyphIndices, count));
+            recording
+                .advances
+                .extend_from_slice(std::slice::from_raw_parts(run.glyphAdvances, count));
+            (!run.glyphOffsets.is_null()).then(|| {
+                let start = recording.offsets.len();
+                recording
+                    .offsets
+                    .extend_from_slice(std::slice::from_raw_parts(run.glyphOffsets, count));
+                start
+            })
+        };
+        recording.runs.push(RecordedRun {
+            face: face.clone(),
+            em_size: run.fontEmSize,
+            x,
+            y,
+            mode,
+            sideways: run.isSideways,
+            bidi_level: run.bidiLevel,
+            first,
+            count,
+            offsets,
+        });
+        Ok(())
+    }
+
+    fn DrawUnderline(
+        &self,
+        _context: *const c_void,
+        _x: f32,
+        _y: f32,
+        _underline: *const DWRITE_UNDERLINE,
+        _effect: Ref<IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn DrawStrikethrough(
+        &self,
+        _context: *const c_void,
+        _x: f32,
+        _y: f32,
+        _strikethrough: *const DWRITE_STRIKETHROUGH,
+        _effect: Ref<IUnknown>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn DrawInlineObject(
+        &self,
+        context: *const c_void,
+        x: f32,
+        y: f32,
+        object: Ref<IDWriteInlineObject>,
+        sideways: BOOL,
+        right_to_left: BOOL,
+        effect: Ref<IUnknown>,
+    ) -> Result<()> {
+        // The only inline object in use is the ellipsis trimming sign.
+        let Some(object) = object.as_ref() else {
+            return Ok(());
+        };
+        let renderer: IDWriteTextRenderer = self.to_interface();
+        // SAFETY: The object and context are valid for the callback, and the renderer is this
+        // live object.
+        unsafe {
+            object.Draw(
+                Some(context),
+                &renderer,
+                x,
+                y,
+                sideways.as_bool(),
+                right_to_left.as_bool(),
+                effect.as_ref(),
+            )
+        }
+    }
 }
 
 struct Text {
@@ -78,10 +264,11 @@ struct Text {
     layout_count: usize,
     usage: u64,
     frame_start: u64,
+    pixels_per_dip: f32,
 }
 
 impl Text {
-    fn new() -> Result<Self> {
+    fn new(pixels_per_dip: f32) -> Result<Self> {
         // SAFETY: DirectWrite creates and owns its factory, collection, and typography
         // objects. The font family is a static NUL-terminated string.
         let (factory, family, tabular) = unsafe {
@@ -113,6 +300,7 @@ impl Text {
             layout_count: 0,
             usage: 0,
             frame_start: 0,
+            pixels_per_dip,
         };
         text.rebuild_formats()?;
         Ok(text)
@@ -169,13 +357,14 @@ impl Text {
         Ok(())
     }
 
+    /// Returns the recorded glyph runs of `text`, laying it out and recording it on a miss.
     fn layout(
         &mut self,
         text: &str,
         width: f32,
         height: f32,
         style: TextStyle,
-    ) -> Result<&IDWriteTextLayout> {
+    ) -> Result<&CachedLayout> {
         self.usage += 1;
         let shape = LayoutShape {
             width: width.to_bits(),
@@ -205,10 +394,30 @@ impl Text {
                 }
                 layout
             };
+            let recording = Arc::new(Mutex::new(Recording::default()));
+            let recorder: IDWriteTextRenderer = RunRecorder {
+                recording: Arc::clone(&recording),
+                pixels_per_dip: self.pixels_per_dip,
+            }
+            .into();
+            let mut size = DWRITE_TEXT_METRICS::default();
+            // SAFETY: The recorder ignores the null context and lives through the synchronous
+            // Draw call, and the metrics output is writable.
+            unsafe {
+                layout.Draw(None, &recorder, 0.0, 0.0)?;
+                layout.GetMetrics(&mut size)?;
+            }
+            drop(recorder);
+            let mut recording = recording.lock().map_err(|_| E_FAIL)?.take_all();
+            recording.runs.shrink_to_fit();
+            recording.indices.shrink_to_fit();
+            recording.advances.shrink_to_fit();
+            recording.offsets.shrink_to_fit();
             bucket.insert(
                 text.to_owned(),
                 CachedLayout {
-                    layout,
+                    recording,
+                    width: size.width,
                     last_use: self.usage,
                 },
             );
@@ -216,7 +425,7 @@ impl Text {
         }
         let entry = bucket.get_mut(text).ok_or(E_FAIL)?;
         entry.last_use = self.usage;
-        Ok(&entry.layout)
+        Ok(entry)
     }
 
     /// Drops the least recently used layouts beyond the capacity. The capacity covers one
@@ -239,123 +448,6 @@ impl Text {
             !bucket.is_empty()
         });
         self.layout_count = self.layouts.values().map(HashMap::len).sum();
-    }
-}
-
-/// Per-draw state handed to the text renderer through DirectWrite's context pointer.
-struct DrawContext {
-    color: COLORREF,
-}
-
-/// Draws DirectWrite glyph runs into the GDI-compatible bitmap of [`Graphics`].
-#[implement(IDWriteTextRenderer)]
-struct GlyphRenderer {
-    target: IDWriteBitmapRenderTarget,
-    params: IDWriteRenderingParams,
-}
-
-impl IDWritePixelSnapping_Impl for GlyphRenderer_Impl {
-    fn IsPixelSnappingDisabled(&self, _context: *const c_void) -> Result<BOOL> {
-        Ok(false.into())
-    }
-
-    fn GetCurrentTransform(
-        &self,
-        _context: *const c_void,
-        transform: *mut DWRITE_MATRIX,
-    ) -> Result<()> {
-        // SAFETY: DirectWrite passes a writable matrix for the duration of the call.
-        unsafe {
-            *transform = DWRITE_MATRIX {
-                m11: 1.0,
-                m12: 0.0,
-                m21: 0.0,
-                m22: 1.0,
-                dx: 0.0,
-                dy: 0.0,
-            };
-        }
-        Ok(())
-    }
-
-    fn GetPixelsPerDip(&self, _context: *const c_void) -> Result<f32> {
-        // SAFETY: The target is a live COM object owned by this renderer.
-        Ok(unsafe { self.target.GetPixelsPerDip() })
-    }
-}
-
-impl IDWriteTextRenderer_Impl for GlyphRenderer_Impl {
-    fn DrawGlyphRun(
-        &self,
-        context: *const c_void,
-        x: f32,
-        y: f32,
-        mode: DWRITE_MEASURING_MODE,
-        run: *const DWRITE_GLYPH_RUN,
-        _description: *const DWRITE_GLYPH_RUN_DESCRIPTION,
-        _effect: Ref<IUnknown>,
-    ) -> Result<()> {
-        // SAFETY: Graphics::text passes a pointer to a DrawContext that outlives the Draw call.
-        let color = unsafe { (context as *const DrawContext).as_ref() }
-            .map_or(COLORREF(0), |context| context.color);
-        // SAFETY: The glyph run comes from DirectWrite and stays valid for the call, and the
-        // target and rendering parameters are live COM objects.
-        unsafe {
-            self.target
-                .DrawGlyphRun(x, y, mode, run, &self.params, color, None)
-        }
-    }
-
-    fn DrawUnderline(
-        &self,
-        _context: *const c_void,
-        _x: f32,
-        _y: f32,
-        _underline: *const DWRITE_UNDERLINE,
-        _effect: Ref<IUnknown>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn DrawStrikethrough(
-        &self,
-        _context: *const c_void,
-        _x: f32,
-        _y: f32,
-        _strikethrough: *const DWRITE_STRIKETHROUGH,
-        _effect: Ref<IUnknown>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn DrawInlineObject(
-        &self,
-        context: *const c_void,
-        x: f32,
-        y: f32,
-        object: Ref<IDWriteInlineObject>,
-        sideways: BOOL,
-        right_to_left: BOOL,
-        effect: Ref<IUnknown>,
-    ) -> Result<()> {
-        // The only inline object in use is the ellipsis trimming sign: draw it with this renderer.
-        let Some(object) = object.as_ref() else {
-            return Ok(());
-        };
-        let renderer: IDWriteTextRenderer = self.to_interface();
-        // SAFETY: The object and context are valid for the callback, and the renderer is this
-        // live object.
-        unsafe {
-            object.Draw(
-                Some(context),
-                &renderer,
-                x,
-                y,
-                sideways.as_bool(),
-                right_to_left.as_bool(),
-                effect.as_ref(),
-            )
-        }
     }
 }
 
@@ -794,7 +886,7 @@ pub struct Graphics {
     window: HWND,
     target: IDWriteBitmapRenderTarget,
     dc: HDC,
-    renderer: IDWriteTextRenderer,
+    params: IDWriteRenderingParams,
     surface: Surface,
     clip: Px,
     size: (u32, u32),
@@ -806,7 +898,7 @@ pub struct Graphics {
 
 impl Graphics {
     pub(crate) fn new(window: HWND, size: (u32, u32), dpi: Dpi) -> Result<Self> {
-        let text = Text::new()?;
+        let text = Text::new(dpi.scale())?;
         // SAFETY: The factory is live. The bitmap target owns its memory DC and DIB section,
         // and the rendering parameters are system defaults.
         let (target, params) = unsafe {
@@ -815,11 +907,6 @@ impl Graphics {
             target.SetPixelsPerDip(dpi.scale())?;
             (target, text.factory.CreateRenderingParams()?)
         };
-        let renderer = GlyphRenderer {
-            target: target.clone(),
-            params,
-        }
-        .into();
         // SAFETY: The target is live.
         let dc = unsafe { target.GetMemoryDC() };
         let surface = Self::read_surface(dc)?;
@@ -828,7 +915,7 @@ impl Graphics {
             window,
             target,
             dc,
-            renderer,
+            params,
             surface,
             clip,
             size,
@@ -885,6 +972,7 @@ impl Graphics {
             self.dpi = dpi;
             // SAFETY: The target is live.
             unsafe { self.target.SetPixelsPerDip(dpi.scale())? };
+            self.text.pixels_per_dip = dpi.scale();
             self.text.rebuild_formats()?;
         }
         self.clip = self.surface.bounds();
@@ -1189,30 +1277,47 @@ impl Graphics {
         if area.is_empty() {
             return Ok(());
         }
-        let layout = self.text.layout(text, rect.width(), rect.height(), style)?;
-        let context = DrawContext {
-            color: COLORREF(color.colorref()),
-        };
-        // SAFETY: The context outlives the synchronous Draw call. The layout trims its text to
-        // the cell width, and enclosing `clip` calls restrict the memory DC.
-        unsafe {
-            layout.Draw(
-                Some((&context as *const DrawContext).cast()),
-                &self.renderer,
-                rect.left,
-                rect.top,
-            )
+        let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
+        let recording = &entry.recording;
+        let color = COLORREF(color.colorref());
+        for run in &recording.runs {
+            // SAFETY: The arrays hold `count` entries from `first` (and the offsets from their own
+            // start), as recorded, and live in the cache entry for this call. The font face is
+            // bitwise-copied into a ManuallyDrop, so no reference is released, and the target and
+            // rendering parameters are live COM objects. The enclosing `clip` calls restrict the
+            // memory DC.
+            unsafe {
+                let glyph_run = DWRITE_GLYPH_RUN {
+                    fontFace: ManuallyDrop::new(Some(std::ptr::read(&run.face))),
+                    fontEmSize: run.em_size,
+                    glyphCount: run.count as u32,
+                    glyphIndices: recording.indices.as_ptr().add(run.first),
+                    glyphAdvances: recording.advances.as_ptr().add(run.first),
+                    glyphOffsets: run
+                        .offsets
+                        .map_or(std::ptr::null(), |at| recording.offsets.as_ptr().add(at)),
+                    isSideways: run.sideways,
+                    bidiLevel: run.bidi_level,
+                };
+                self.target.DrawGlyphRun(
+                    rect.left + run.x,
+                    rect.top + run.y,
+                    run.mode,
+                    &glyph_run,
+                    &self.params,
+                    color,
+                    None,
+                )?;
+            }
         }
+        Ok(())
     }
 
     pub fn measure(&mut self, text: &str, style: TextStyle) -> Result<f32> {
-        let layout = self
+        let entry = self
             .text
             .layout(text, f32::from(metrics::MAX_COLUMN), metrics::TOP, style)?;
-        let mut size = DWRITE_TEXT_METRICS::default();
-        // SAFETY: The metrics output is writable.
-        unsafe { layout.GetMetrics(&mut size)? };
-        Ok(size.width.round())
+        Ok(entry.width.round())
     }
 
     pub fn icon(&mut self, icon: &Arc<Icon>, rect: Rect) -> Result<()> {
