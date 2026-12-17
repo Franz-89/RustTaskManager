@@ -12,7 +12,7 @@ cargo xtask package --manifests-only            # only write them, from the zips
 cargo xtask package --manifests-only --version 0.1.0 --base-url https://example.org/releases/v0.1.0
 ```
 
-The command reads `target/package/RustTaskManager-<version>-x64.zip.sha256` and the arm64 one (both zips must exist: the ARM64 one comes from CI, download the release assets into `target/package`), and writes the filled manifests to `target/package/winget/<version>/`. The default URL is `https://github.com/Franz-89/RustTaskManager-releases/releases/download/v<version>/<zip name>`; use `--base-url` to change the folder.
+The command reads `target/package/RustTaskManager-<version>-x64.zip.sha256` and the arm64 one (both zips must exist: the ARM64 one comes from CI, download the release assets into `target/package`), and writes the filled manifests to `target/package/winget/<version>/`. The default URL is `https://github.com/Franz-89/RustTaskManager/releases/download/v<version>/<zip name>`; use `--base-url` to change the folder.
 
 ## Validate and test locally
 
