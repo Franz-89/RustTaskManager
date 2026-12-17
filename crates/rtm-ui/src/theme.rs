@@ -11,7 +11,10 @@ use windows_sys::{
         Foundation::{ERROR_SUCCESS, HWND},
         Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        },
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             WindowsAndMessaging::{
@@ -273,6 +276,33 @@ impl Theme {
         }
     }
 
+    /// Makes Windows draw popup menus (the "..." menu, the tray menu) dark or light like the
+    /// app. Uses the undocumented uxtheme ordinals; does nothing if they are missing.
+    pub(crate) fn apply_menu_mode(self) {
+        type SetMode = unsafe extern "system" fn(i32) -> i32;
+        type Flush = unsafe extern "system" fn();
+        // SAFETY: uxtheme.dll is a system DLL. Ordinals 135 and 136 are SetPreferredAppMode and
+        // FlushMenuThemes on Windows 10 1903 and later; on older builds the lookup fails (or the
+        // ordinal is a different function with a compatible shape, which 1809 documents as
+        // AllowDarkModeForApp) and we return early. The transmutes match those signatures.
+        unsafe {
+            let module = LoadLibraryW(w!("uxtheme.dll"));
+            if module.is_null() {
+                return;
+            }
+            let (Some(set), Some(flush)) = (
+                GetProcAddress(module, 135 as *const u8),
+                GetProcAddress(module, 136 as *const u8),
+            ) else {
+                return;
+            };
+            let set: SetMode = std::mem::transmute(set);
+            let flush: Flush = std::mem::transmute(flush);
+            set(menu_app_mode(self.dark, self.high_contrast));
+            flush();
+        }
+    }
+
     pub(crate) fn apply_title_bar(self, window: HWND) {
         let enabled = i32::from(self.dark);
         // SAFETY: The caller owns a valid HWND. The value is a Win32 BOOL of the expected size.
@@ -294,6 +324,12 @@ impl Theme {
             }
         }
     }
+}
+
+/// `PreferredAppMode` for popup menus: ForceDark (2) only for a dark theme that is not Windows
+/// high contrast, otherwise Default (0).
+fn menu_app_mode(dark: bool, high_contrast: bool) -> i32 {
+    if dark && !high_contrast { 2 } else { 0 }
 }
 
 fn registry_dword(path: PCWSTR, name: PCWSTR) -> Option<u32> {
@@ -335,6 +371,14 @@ mod tests {
     fn env_override_beats_preference() {
         assert!(!resolve_dark(Some(false), Dark, true));
         assert!(resolve_dark(Some(true), Light, false));
+    }
+
+    #[test]
+    fn menu_mode_is_force_dark_only_for_plain_dark() {
+        assert_eq!(menu_app_mode(true, false), 2);
+        assert_eq!(menu_app_mode(false, false), 0);
+        assert_eq!(menu_app_mode(true, true), 0);
+        assert_eq!(menu_app_mode(false, true), 0);
     }
 
     #[test]

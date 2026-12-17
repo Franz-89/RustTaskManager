@@ -182,6 +182,7 @@ pub fn run() -> Result<()> {
     let language = Language::current();
     let tray_start = launch_args.tray;
     let window = show_window(language, tray_start)?;
+    theme.apply_menu_mode();
     theme.apply_title_bar(window.hwnd);
 
     if !settings.compact_mode

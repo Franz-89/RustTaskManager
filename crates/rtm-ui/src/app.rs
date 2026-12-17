@@ -690,6 +690,7 @@ impl App {
             self.theme = theme;
             self.reset_motion();
             window::set_theme(theme);
+            theme.apply_menu_mode();
             theme.apply_title_bar(self.hwnd);
             if let Some(graphics) = &mut self.graphics {
                 graphics.clear_theme_cache();
@@ -1656,7 +1657,7 @@ impl App {
             minimize_to_tray: self.minimize_to_tray,
             cpu_per_core: self.processes.state.cpu_per_core,
             theme: theme::preference(),
-            system_dark: theme::system_prefers_dark(),
+            effective_dark: self.theme.dark,
             replace_tm,
             start_with_windows,
             record_in_background: self.record_in_background,

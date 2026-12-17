@@ -325,7 +325,8 @@ pub struct SettingsState {
     pub minimize_to_tray: bool,
     pub cpu_per_core: bool,
     pub theme: ThemePreference,
-    pub system_dark: bool,
+    /// The dark flag of the theme in use (`Theme::current()`), including overrides and high contrast.
+    pub effective_dark: bool,
     pub replace_tm: IntegrationState,
     pub start_with_windows: IntegrationState,
     pub record_in_background: bool,
@@ -431,11 +432,7 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
 fn status_text(id: SettingId, state: &SettingsState, language: Language) -> String {
     match id {
         SettingId::ThemeActive => {
-            let dark = match state.theme {
-                ThemePreference::System => state.system_dark,
-                ThemePreference::Light => false,
-                ThemePreference::Dark => true,
-            };
+            let dark = state.effective_dark;
             language
                 .get(if dark {
                     Key::SettingThemeDark
@@ -1706,9 +1703,11 @@ mod tests {
         assert_eq!(text(SettingId::VirusTotalStatus, &state), "Nessuna chiave");
         state.vt_key_saved = true;
         assert_eq!(text(SettingId::VirusTotalStatus, &state), "Chiave salvata");
-        state.system_dark = true;
+        state.effective_dark = true;
         assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
         state.theme = ThemePreference::Light;
+        assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
+        state.effective_dark = false;
         assert_eq!(text(SettingId::ThemeActive, &state), "Chiaro");
         assert_eq!(
             text(SettingId::AboutVersion, &state),
