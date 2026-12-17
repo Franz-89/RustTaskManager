@@ -1912,16 +1912,20 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
         diff.pane_structure_changed = true;
     }
 
-    for new_row in new.settings.rows.iter().chain(&new.banner) {
-        let Some(old_row) = old
-            .settings
+    // The rows keep their order between two trees of the same page: pair them by position.
+    let rows = |tree: &UiaTree| -> Vec<UiaSettingRow> {
+        tree.settings
             .rows
             .iter()
-            .chain(&old.banner)
-            .find(|row| row.id == new_row.id)
-        else {
+            .chain(&tree.banner)
+            .cloned()
+            .collect()
+    };
+    let (old_rows, new_rows) = (rows(old), rows(new));
+    for (old_row, new_row) in old_rows.iter().zip(&new_rows) {
+        if old_row.id != new_row.id {
             continue;
-        };
+        }
         match (&old_row.kind, &new_row.kind) {
             (UiaSettingKind::Toggle(was), UiaSettingKind::Toggle(now)) if was != now => {
                 diff.toggle_changes.push((new_row.id, *now));

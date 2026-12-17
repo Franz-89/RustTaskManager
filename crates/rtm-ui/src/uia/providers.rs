@@ -611,6 +611,19 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
             }
             NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _) => {
                 self.require_setting_available()?;
+                let stop = NodeId::SettingsControl(id);
+                let tree = self.bridge.lock_tree();
+                let focusable = tree.is_keyboard_focusable(stop);
+                let enabled = tree.is_enabled(stop);
+                drop(tree);
+                if !focusable {
+                    // A disabled or informative row is not a Tab stop.
+                    return Err(if enabled {
+                        err_invalid_op()
+                    } else {
+                        Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32))
+                    });
+                }
                 self.bridge.dispatch_action(UiaAction::FocusSetting(id));
             }
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),

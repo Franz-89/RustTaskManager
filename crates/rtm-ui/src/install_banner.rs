@@ -298,10 +298,9 @@ impl InstallBanner {
 
     pub fn mouse(&mut self, event: MouseEvent) -> Response {
         match event {
-            MouseEvent::Down(point, _) => self.hit(point).map_or_else(Response::default, |hit| {
-                self.focus = Some(hit);
-                self.activate(hit)
-            }),
+            MouseEvent::Down(point, _) => self
+                .hit(point)
+                .map_or_else(Response::default, |hit| self.activate(hit)),
             MouseEvent::Move(point) => self.set_hover(self.hit(point)),
             MouseEvent::Leave | MouseEvent::CaptureLost => self.set_hover(None),
             _ => Response::default(),
@@ -666,6 +665,27 @@ mod tests {
     }
 
     #[test]
+    fn tab_cycle_is_symmetric() {
+        // Forward: search -> card stops -> table. Backward is the exact reverse:
+        // table -> last card stop -> ... -> first -> search.
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        banner.focus_edge(false);
+        let mut forward = vec![banner.current_focus().unwrap()];
+        while banner.focus_step(false) {
+            forward.push(banner.current_focus().unwrap());
+        }
+        banner.focus_edge(true);
+        let mut backward = vec![banner.current_focus().unwrap()];
+        while banner.focus_step(true) {
+            backward.push(banner.current_focus().unwrap());
+        }
+        backward.reverse();
+        assert_eq!(forward, backward);
+    }
+
+    #[test]
     fn update_card_tab_stops_are_the_two_buttons() {
         let mut banner = InstallBanner::default();
         banner.set_offer(Offer::Update);
@@ -713,10 +733,11 @@ mod tests {
             .map(|row| row.id)
             .collect();
         assert_eq!(focused, vec![SettingId::OfferStartMenu]);
-        // A click focuses the control it hits.
+        // A click acts but never takes the keyboard focus.
+        banner.clear_focus();
         let install = banner.install_rect();
         click(&mut banner, install);
-        assert_eq!(banner.current_focus(), Some(Hit::Install));
+        assert!(!banner.has_focus());
         banner.set_offer(Offer::None);
         assert!(!banner.has_focus());
         assert!(banner.uia(Language::English).is_empty());

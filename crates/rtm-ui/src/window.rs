@@ -420,7 +420,6 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     }
     if app.banner_has_focus()
         && !ctrl
-        && !shift
         && matches!(
             key,
             VK_RETURN | VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_DELETE
@@ -609,7 +608,7 @@ extern "system" fn window_proc(
             return 0;
         }
         SEARCH_FOCUS => {
-            with_app(hwnd, App::request_paint);
+            with_app(hwnd, App::on_search_focus_change);
             return 0;
         }
         WM_COMMAND if wparam & 0xffff == SEARCH_ID && (wparam >> 16) as u32 == EN_CHANGE => {
@@ -1295,6 +1294,11 @@ pub fn capture(hwnd: HWND) {
 }
 
 /// Whether `hwnd` holds the mouse capture (a drag in progress).
+pub fn has_focus(hwnd: HWND) -> bool {
+    // SAFETY: GetFocus reads the focus of this UI thread.
+    unsafe { GetFocus() == hwnd }
+}
+
 pub fn has_capture(hwnd: HWND) -> bool {
     // SAFETY: GetCapture reads the capture of this UI thread.
     unsafe { GetCapture() == hwnd }

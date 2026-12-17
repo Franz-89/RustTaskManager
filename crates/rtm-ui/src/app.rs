@@ -364,6 +364,10 @@ impl App {
         let height_dips = dpi.dips(height as i32);
         self.chrome.layout(width_dips, height_dips);
         self.banner.layout(self.chrome.view, dpi);
+        if !self.banner_visible() {
+            // Hidden (compact mode, Settings): the focus must not come back with the card.
+            self.banner.clear_focus();
+        }
         let view = self.view_bounds();
         self.processes.layout(view, dpi);
         self.performance.layout(view, dpi);
@@ -1012,6 +1016,7 @@ impl App {
         if self.actions.picking {
             return;
         }
+        self.drop_banner_focus();
         if self.palette.is_none() {
             let mut palette = match Palette::new(self.hwnd, self.language, self.search_has_focus())
             {
@@ -1275,10 +1280,9 @@ impl App {
             self.keyboard_focus = false;
             self.request_paint();
         }
-        if matches!(event, MouseEvent::Down(..)) && self.banner.has_focus() {
-            // A click elsewhere takes the focus off the card; a click on it sets it again.
-            self.banner.clear_focus();
-            self.sync_uia(false);
+        if matches!(event, MouseEvent::Down(..)) {
+            // A click never leaves the keyboard focus on the card: it acts and lets go.
+            self.drop_banner_focus();
         }
         if let Some(palette) = &mut self.palette {
             if let MouseEvent::Down(point, _) = event {
@@ -1722,8 +1726,30 @@ impl App {
     }
 
     /// Whether the keyboard focus is on a control of the install card.
+    /// It must be the real focus target: the main window itself (not the search box or another
+    /// field) and no palette on top.
     pub fn banner_has_focus(&self) -> bool {
-        self.banner_visible() && self.banner.has_focus()
+        self.banner_visible()
+            && self.banner.has_focus()
+            && self.palette.is_none()
+            && window::has_focus(self.hwnd)
+    }
+
+    /// The focus moved to something that is not the card (the search box, the table, another tab).
+    fn drop_banner_focus(&mut self) {
+        if self.banner.has_focus() {
+            self.banner.clear_focus();
+            self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    /// The search box got or lost the keyboard focus.
+    pub fn on_search_focus_change(&mut self) {
+        if self.search_has_focus() {
+            self.drop_banner_focus();
+        }
+        self.request_paint();
     }
 
     /// Tab / Shift+Tab with the install card on screen. The card's controls sit between the
@@ -1733,6 +1759,10 @@ impl App {
         if !self.banner_visible() {
             self.banner.clear_focus();
             return false;
+        }
+        if self.banner.has_focus() && !self.banner_has_focus() {
+            // Stale: the focus is elsewhere now.
+            self.banner.clear_focus();
         }
         let handled = if self.banner.has_focus() {
             if self.banner.focus_step(backward) {
@@ -1785,6 +1815,9 @@ impl App {
     }
 
     fn run_command(&mut self, command: Command) {
+        if command_moves_focus_off_card(&command) {
+            self.drop_banner_focus();
+        }
         match command {
             Command::OpenSettings => {
                 if self.compact_mode {
@@ -2466,7 +2499,12 @@ impl App {
             mode_segments: self.processes.mode_segments(),
             diagnosis_badge: self.badge,
             banner: if self.banner_visible() {
-                self.banner.uia(self.language)
+                let has_focus = self.banner_has_focus();
+                let mut rows = self.banner.uia(self.language);
+                for row in &mut rows {
+                    row.focused &= has_focus;
+                }
+                rows
             } else {
                 Vec::new()
             },
@@ -2726,5 +2764,42 @@ fn log_frame(path: &std::path::Path, tab: Tab, elapsed: std::time::Duration) {
         .open(path)
     {
         let _ = writeln!(file, "{tab:?} {}", elapsed.as_micros());
+    }
+}
+
+/// The commands that put the keyboard focus on something other than the install card.
+fn command_moves_focus_off_card(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::FocusSearch
+            | Command::FocusTable
+            | Command::ClearSearch
+            | Command::SwitchTab(_)
+            | Command::OpenSettings
+            | Command::CloseSettings
+            | Command::ToggleCompactMode
+            | Command::OpenCommandPalette
+    )
+}
+
+#[cfg(test)]
+mod banner_focus_tests {
+    use super::*;
+
+    #[test]
+    fn every_focus_moving_command_drops_the_card_focus() {
+        for command in [
+            Command::FocusSearch,
+            Command::FocusTable,
+            Command::ClearSearch,
+            Command::SwitchTab(Tab::Services),
+            Command::OpenSettings,
+            Command::CloseSettings,
+            Command::ToggleCompactMode,
+            Command::OpenCommandPalette,
+        ] {
+            assert!(command_moves_focus_off_card(&command), "{command:?}");
+        }
+        assert!(!command_moves_focus_off_card(&Command::SampleNow));
     }
 }
