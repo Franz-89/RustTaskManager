@@ -688,6 +688,9 @@ impl App {
         self.numbers = numbers;
         if self.theme != theme {
             self.theme = theme;
+            if self.tab == Tab::Settings {
+                self.refresh_settings();
+            }
             self.reset_motion();
             window::set_theme(theme);
             theme.apply_menu_mode();

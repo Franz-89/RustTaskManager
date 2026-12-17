@@ -12,7 +12,7 @@ use windows_sys::{
         Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
         System::{
-            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         },
         UI::{
@@ -277,29 +277,15 @@ impl Theme {
     }
 
     /// Makes Windows draw popup menus (the "..." menu, the tray menu) dark or light like the
-    /// app. Uses the undocumented uxtheme ordinals; does nothing if they are missing.
+    /// app. Uses the undocumented uxtheme ordinals; does nothing if they are unavailable.
     pub(crate) fn apply_menu_mode(self) {
-        type SetMode = unsafe extern "system" fn(i32) -> i32;
-        type Flush = unsafe extern "system" fn();
-        // SAFETY: uxtheme.dll is a system DLL. Ordinals 135 and 136 are SetPreferredAppMode and
-        // FlushMenuThemes on Windows 10 1903 and later; on older builds the lookup fails (or the
-        // ordinal is a different function with a compatible shape, which 1809 documents as
-        // AllowDarkModeForApp) and we return early. The transmutes match those signatures.
-        unsafe {
-            let module = LoadLibraryW(w!("uxtheme.dll"));
-            if module.is_null() {
-                return;
+        if let Some((set, flush)) = *menu_api() {
+            // SAFETY: the pointers were resolved from uxtheme ordinals 135 and 136 on a Windows
+            // build that exports SetPreferredAppMode and FlushMenuThemes with these signatures.
+            unsafe {
+                set(menu_app_mode(self.dark, self.high_contrast));
+                flush();
             }
-            let (Some(set), Some(flush)) = (
-                GetProcAddress(module, 135 as *const u8),
-                GetProcAddress(module, 136 as *const u8),
-            ) else {
-                return;
-            };
-            let set: SetMode = std::mem::transmute(set);
-            let flush: Flush = std::mem::transmute(flush);
-            set(menu_app_mode(self.dark, self.high_contrast));
-            flush();
         }
     }
 
@@ -323,6 +309,72 @@ impl Theme {
                 );
             }
         }
+    }
+}
+
+type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+type FlushMenuThemes = unsafe extern "system" fn();
+
+/// First Windows 10 build (1903) where uxtheme ordinals 135 and 136 are SetPreferredAppMode
+/// and FlushMenuThemes; older builds export other functions there.
+const MENU_API_MIN_BUILD: u32 = 18362;
+
+/// The uxtheme menu functions, resolved once; `None` below `MENU_API_MIN_BUILD` or on failure.
+fn menu_api() -> &'static Option<(SetPreferredAppMode, FlushMenuThemes)> {
+    static API: OnceLock<Option<(SetPreferredAppMode, FlushMenuThemes)>> = OnceLock::new();
+    API.get_or_init(|| {
+        if windows_build()? < MENU_API_MIN_BUILD {
+            return None;
+        }
+        // SAFETY: uxtheme.dll is a system DLL; the transmutes match the signatures that the
+        // checked Windows builds export at these ordinals.
+        unsafe {
+            let module = LoadLibraryW(w!("uxtheme.dll"));
+            if module.is_null() {
+                return None;
+            }
+            let set = GetProcAddress(module, 135 as *const u8)?;
+            let flush = GetProcAddress(module, 136 as *const u8)?;
+            Some((
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(
+                    set,
+                ),
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemes>(flush),
+            ))
+        }
+    })
+}
+
+/// The Windows build number from `RtlGetVersion` (not subject to manifest version lies).
+fn windows_build() -> Option<u32> {
+    #[repr(C)]
+    struct VersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+    type RtlGetVersion = unsafe extern "system" fn(*mut VersionInfo) -> i32;
+    // SAFETY: ntdll.dll is always loaded; RtlGetVersion fills the RTL_OSVERSIONINFOW we pass.
+    unsafe {
+        let module = GetModuleHandleW(w!("ntdll.dll"));
+        if module.is_null() {
+            return None;
+        }
+        let function = GetProcAddress(module, c"RtlGetVersion".as_ptr().cast())?;
+        let function =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RtlGetVersion>(function);
+        let mut info = VersionInfo {
+            size: size_of::<VersionInfo>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            csd: [0; 128],
+        };
+        (function(&mut info) >= 0).then_some(info.build)
     }
 }
 
