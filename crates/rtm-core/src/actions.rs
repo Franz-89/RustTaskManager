@@ -1167,6 +1167,27 @@ mod tests {
     struct TestChild(Child);
 
     impl TestChild {
+        /// Starts a child and returns once it has printed its first output byte,
+        /// which means its start-up is over and it only waits from here on. A
+        /// process still starting can create threads after `NtSuspendProcess`
+        /// has enumerated its own, and those would never be suspended.
+        fn start_ready(exe: &str, args: &[&str]) -> Self {
+            use std::io::Read;
+            let mut child = Command::new(exe)
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut byte = [0_u8; 1];
+            let ready = child.stdout.as_mut().unwrap().read_exact(&mut byte);
+            let child = Self(child);
+            ready.unwrap();
+            child
+        }
+
         fn start(exe: &str, args: &[&str]) -> Self {
             Self(
                 Command::new(exe)
@@ -1204,7 +1225,7 @@ mod tests {
 
     #[test]
     fn live_changes_only_its_own_child() {
-        let child = TestChild::start("ping.exe", &["-n", "30", "127.0.0.1"]);
+        let child = TestChild::start_ready("ping.exe", &["-n", "30", "127.0.0.1"]);
         let key = child.key();
         assert!(!is_critical(key).unwrap());
         assert!(!end_task(key).unwrap());
