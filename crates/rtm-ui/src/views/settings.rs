@@ -6,7 +6,7 @@
 use super::View;
 use crate::{
     commands::{Command, Navigation, Refresh},
-    gfx::{Graphics, TextStyle},
+    gfx::{Graphics, TextStyle, wrap_widths},
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
@@ -32,9 +32,11 @@ const ROW_MIN_HEIGHT: f32 = 56.0;
 const ROW_PAD: f32 = 12.0;
 const TEXT_LINE: f32 = 18.0;
 /// Average width of a body text character, to guess how many lines a description wraps to.
-const CHAR_WIDTH: f32 = 7.5;
+const CHAR_WIDTH: f32 = 7.0;
 /// Space `Graphics::setting_row` keeps for the control, its gap and its padding.
-const TEXT_RESERVED: f32 = 240.0;
+const SETTING_ROW_RESERVED: f32 = 240.0;
+/// Gap and padding kept between the text and a control, besides the control itself.
+const CONTROL_MARGIN: f32 = 24.0;
 /// Width `Graphics::setting_row` gives the control on the right of a row.
 const CONTROL_AREA: f32 = 200.0;
 const CARD_TITLE_HEIGHT: f32 = 36.0;
@@ -42,7 +44,10 @@ const CARD_PAD: f32 = 8.0;
 const CARD_GAP: f32 = 16.0;
 const SEGMENT_WIDTH: f32 = 64.0;
 const SEGMENT_HEIGHT: f32 = 32.0;
-const BUTTON_WIDTH: f32 = 140.0;
+/// A button whose label was not measured yet.
+const BUTTON_WIDTH: f32 = 136.0;
+const BUTTON_MIN_WIDTH: f32 = 96.0;
+const BUTTON_PAD: f32 = 16.0;
 const BUTTON_HEIGHT: f32 = 32.0;
 const STATUS_HEIGHT: f32 = 24.0;
 /// Below this width of the text column a row puts its control under the text.
@@ -417,12 +422,44 @@ fn row_keys(id: SettingId) -> (Key, Key) {
 }
 
 /// Size in DIPs of the control of `id`.
-fn control_size(id: SettingId) -> (f32, f32) {
+fn control_size(id: SettingId, text: &TextMetrics) -> (f32, f32) {
     match control_for(id, &SettingsState::default()) {
         Control::Toggle(_) => (crate::gfx::TOGGLE_WIDTH, crate::gfx::TOGGLE_HEIGHT),
         Control::Segments(keys, _) => (SEGMENT_WIDTH * keys.len() as f32, SEGMENT_HEIGHT),
-        Control::Button(_) => (BUTTON_WIDTH, BUTTON_HEIGHT),
+        Control::Button(_) => (
+            text.row(id).map_or(BUTTON_WIDTH, |row| {
+                (row.button + 2.0 * BUTTON_PAD).max(BUTTON_MIN_WIDTH)
+            }),
+            BUTTON_HEIGHT,
+        ),
         Control::Status => (CONTROL_AREA, STATUS_HEIGHT),
+    }
+}
+
+/// Measured widths of one row's texts.
+#[derive(Clone, Debug, Default)]
+pub struct RowText {
+    pub title: f32,
+    /// The width of every word of the description.
+    pub words: Vec<f32>,
+    /// The widest label of the row's button, if it has one.
+    pub button: f32,
+}
+
+/// What `SettingsView::measure` learnt about the texts, so that the layout wraps exactly like
+/// the painting does. Empty until measured: the layout then estimates.
+#[derive(Clone, Debug, Default)]
+pub struct TextMetrics {
+    pub space: f32,
+    pub rows: Vec<(SettingId, RowText)>,
+}
+
+impl TextMetrics {
+    fn row(&self, id: SettingId) -> Option<&RowText> {
+        self.rows
+            .iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, row)| row)
     }
 }
 
@@ -474,8 +511,12 @@ pub struct PageLayout {
     card_offsets: Vec<f32>,
 }
 
-/// How many lines the description of `id` wraps to in `width`, whichever language it is shown in.
-fn description_lines(id: SettingId, width: f32) -> usize {
+/// How many lines the description of `id` wraps to in `width`: counted from the measured
+/// words, or guessed from the length of the text before the first measure.
+fn description_lines(id: SettingId, width: f32, text: &TextMetrics) -> usize {
+    if let Some(row) = text.row(id) {
+        return wrap_widths(&row.words, text.space, width).len();
+    }
     let (_, description) = row_keys(id);
     let chars = [Language::English, Language::Italian]
         .iter()
@@ -487,7 +528,7 @@ fn description_lines(id: SettingId, width: f32) -> usize {
 }
 
 /// Where everything goes in `bounds`, scrolled by `scroll` DIPs (clamped to the content).
-pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
+pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32, texts: &TextMetrics) -> PageLayout {
     let header = bounds.top + EDGE + BACK_HEIGHT + EDGE;
     let body = Rect::new(
         bounds.left + EDGE,
@@ -544,19 +585,18 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
         let mut rows = Vec::new();
         let mut row_top = y + CARD_TITLE_HEIGHT;
         for &(_, id, _, _) in ROWS.iter().filter(|row| row.0 == section) {
-            let (control_width, control_height) = control_size(id);
-            let extra = (control_width - CONTROL_AREA).max(0.0);
-            let column = card_width - TEXT_RESERVED - extra;
-            let stacked = column < MIN_TEXT_COLUMN;
-            // Stacked rows give the text the whole width (`setting_row` keeps 240 for a control).
+            let (control_width, control_height) = control_size(id, texts);
+            // The text column: what is left of the row after the padding and the control.
+            let column = card_width - ROW_PAD - control_width - CONTROL_MARGIN;
+            let title_width = texts.row(id).map_or(0.0, |row| row.title);
+            let stacked = column < MIN_TEXT_COLUMN || title_width > column;
             let text_width = if stacked {
                 card_width - 2.0 * ROW_PAD
             } else {
                 column
             }
             .max(0.0);
-            // One spare line, because the width of the text is only guessed.
-            let lines = description_lines(id, text_width) + 1;
+            let lines = description_lines(id, text_width, texts);
             let text_height = 2.0 * ROW_PAD + TEXT_LINE * (1 + lines) as f32;
             let left = viewport.left;
             let height = if stacked {
@@ -565,20 +605,18 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
                 ROW_MIN_HEIGHT.max(text_height)
             };
             let rect = Rect::new(left, row_top, left + card_width, row_top + height);
+            // `setting_row` keeps `SETTING_ROW_RESERVED` on the right of the rectangle it is given:
+            // widen that rectangle so that the text gets exactly `text_width`.
+            let text_right = rect.left + ROW_PAD + text_width + SETTING_ROW_RESERVED - ROW_PAD;
             let (text, control_left, control_top) = if stacked {
                 (
-                    Rect::new(
-                        rect.left,
-                        rect.top,
-                        rect.right + TEXT_RESERVED - 2.0 * ROW_PAD,
-                        rect.top + text_height,
-                    ),
+                    Rect::new(rect.left, rect.top, text_right, rect.top + text_height),
                     rect.left + ROW_PAD,
                     rect.top + text_height,
                 )
             } else {
                 (
-                    Rect::new(rect.left, rect.top, rect.right - extra, rect.bottom),
+                    Rect::new(rect.left, rect.top, text_right, rect.bottom),
                     rect.right - ROW_PAD - control_width,
                     rect.top + (height - control_height) / 2.0,
                 )
@@ -661,6 +699,7 @@ pub struct SettingsView {
     state: SettingsState,
     loaded: bool,
     page: PageLayout,
+    texts: TextMetrics,
     scroll: f32,
     selected: Section,
     hover: Option<Hit>,
@@ -697,6 +736,38 @@ impl SettingsView {
         if self.focus.is_some_and(|id| !is_enabled(id, &self.state)) {
             self.focus = None;
         }
+    }
+
+    /// Measures the texts of the rows (as `Chrome::measure` does for the tabs), so the layout
+    /// wraps the descriptions exactly like the painting. Call it again when the language or the
+    /// DPI changes.
+    pub fn measure(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
+        let mut metrics = TextMetrics::default();
+        for &(_, id, title, description) in ROWS {
+            let (words, space) = gfx.word_widths(language.get(description))?;
+            metrics.space = space;
+            let mut button = 0.0_f32;
+            let saved = SettingsState {
+                vt_key_saved: true,
+                ..SettingsState::default()
+            };
+            for state in [SettingsState::default(), saved] {
+                if let Control::Button(key) = control_for(id, &state) {
+                    button = button.max(gfx.measure(language.get(key), TextStyle::Body)?);
+                }
+            }
+            metrics.rows.push((
+                id,
+                RowText {
+                    title: gfx.measure(language.get(title), TextStyle::Body)?,
+                    words,
+                    button,
+                },
+            ));
+        }
+        self.texts = metrics;
+        self.relayout();
+        Ok(())
     }
 
     /// Called when the page opens: the next `set_state` is a fresh start, not a change.
@@ -809,7 +880,7 @@ impl SettingsView {
     }
 
     fn relayout(&mut self) {
-        self.page = layout_page(self.bounds, Dpi::new(self.dpi), self.scroll);
+        self.page = layout_page(self.bounds, Dpi::new(self.dpi), self.scroll, &self.texts);
         self.scroll = self.page.scroll;
     }
 
@@ -917,17 +988,11 @@ impl SettingsView {
         let theme = context.theme;
         let (title, description) = row_keys(row.id);
         let enabled = is_enabled(row.id, &self.state);
-        let plain = row.text == row.rect;
-        let hover_row = plain
-            && matches!(
-                self.hover,
-                Some(Hit::Control(id) | Hit::Segment(id, _)) if id == row.id
-            );
         gfx.setting_row(
             row.text,
             context.language.get(title),
             Some(context.language.get(description)),
-            hover_row,
+            false,
         )?;
         let ring = match control_for(row.id, &self.state) {
             Control::Toggle(on) => {
@@ -1173,11 +1238,21 @@ mod tests {
 
     #[test]
     fn nav_collapses_below_640_dip() {
-        let wide = layout_page(Rect::new(0.0, 0.0, 640.0, 800.0), Dpi::new(96), 0.0);
+        let wide = layout_page(
+            Rect::new(0.0, 0.0, 640.0, 800.0),
+            Dpi::new(96),
+            0.0,
+            &TextMetrics::default(),
+        );
         assert!(!wide.nav_collapsed);
         assert_eq!(wide.nav[0].1.width(), 200.0);
         assert!(wide.nav[1].1.top > wide.nav[0].1.top);
-        let narrow = layout_page(Rect::new(0.0, 0.0, 639.0, 800.0), Dpi::new(96), 0.0);
+        let narrow = layout_page(
+            Rect::new(0.0, 0.0, 639.0, 800.0),
+            Dpi::new(96),
+            0.0,
+            &TextMetrics::default(),
+        );
         assert!(narrow.nav_collapsed);
         assert!(narrow.nav.iter().all(|(_, r)| r.top == narrow.nav[0].1.top));
         assert!(narrow.viewport.top >= narrow.nav[0].1.bottom);
@@ -1192,13 +1267,18 @@ mod tests {
     #[test]
     fn scroll_is_clamped_to_content() {
         let bounds = Rect::new(0.0, 0.0, 900.0, 400.0);
-        let top = layout_page(bounds, Dpi::new(96), -50.0);
+        let top = layout_page(bounds, Dpi::new(96), -50.0, &TextMetrics::default());
         assert_eq!(top.scroll, 0.0);
         assert!(top.max_scroll > 0.0);
-        let end = layout_page(bounds, Dpi::new(96), 1.0e9);
+        let end = layout_page(bounds, Dpi::new(96), 1.0e9, &TextMetrics::default());
         assert_eq!(end.scroll, end.max_scroll);
         assert!((end.content_height - end.viewport.height() - end.max_scroll).abs() < 0.01);
-        let tall = layout_page(Rect::new(0.0, 0.0, 900.0, 5000.0), Dpi::new(96), 300.0);
+        let tall = layout_page(
+            Rect::new(0.0, 0.0, 900.0, 5000.0),
+            Dpi::new(96),
+            300.0,
+            &TextMetrics::default(),
+        );
         assert_eq!((tall.max_scroll, tall.scroll), (0.0, 0.0));
     }
 
@@ -1317,7 +1397,12 @@ mod tests {
     #[test]
     fn rows_never_overlap_and_narrow_rows_stack() {
         for width in [640.0, 700.0, 900.0, 1400.0] {
-            let page = layout_page(Rect::new(0.0, 0.0, width, 800.0), Dpi::new(96), 0.0);
+            let page = layout_page(
+                Rect::new(0.0, 0.0, width, 800.0),
+                Dpi::new(96),
+                0.0,
+                &TextMetrics::default(),
+            );
             let mut last_bottom = f32::MIN;
             for card in &page.cards {
                 assert!(card.rect.top >= last_bottom, "cards overlap at {width}");
@@ -1337,8 +1422,46 @@ mod tests {
                 last_bottom = card.rect.bottom;
             }
         }
-        let narrow = layout_page(Rect::new(0.0, 0.0, 640.0, 800.0), Dpi::new(96), 0.0);
-        assert!(narrow.cards.iter().flat_map(|c| &c.rows).all(|r| r.stacked));
+        // About 770 DIP wide: toggles stay beside their text, the wide Refresh control stacks.
+        let page = layout_page(
+            Rect::new(0.0, 0.0, 770.0, 800.0),
+            Dpi::new(96),
+            0.0,
+            &TextMetrics::default(),
+        );
+        let rows: Vec<_> = page.cards.iter().flat_map(|c| &c.rows).collect();
+        let stacked = |id| rows.iter().find(|r| r.id == id).unwrap().stacked;
+        assert!(!stacked(SettingId::AlwaysOnTop));
+        assert!(!stacked(SettingId::ReplaceTaskManager));
+        assert!(stacked(SettingId::Refresh));
+    }
+
+    #[test]
+    fn row_height_follows_the_measured_words() {
+        let bounds = Rect::new(0.0, 0.0, 900.0, 800.0);
+        let mut texts = TextMetrics {
+            space: 4.0,
+            rows: Vec::new(),
+        };
+        texts.rows.push((
+            SettingId::AlwaysOnTop,
+            RowText {
+                title: 80.0,
+                words: vec![100.0; 10],
+                button: 0.0,
+            },
+        ));
+        let page = layout_page(bounds, Dpi::new(96), 0.0, &texts);
+        let row = page
+            .cards
+            .iter()
+            .flat_map(|c| &c.rows)
+            .find(|r| r.id == SettingId::AlwaysOnTop)
+            .unwrap();
+        // Text column: 664 - 12 - (40 + 24) = 588 DIP: five 100 DIP words fit (516), six do not.
+        let lines = wrap_widths(&texts.rows[0].1.words, 4.0, 588.0).len();
+        assert_eq!(lines, 2);
+        assert_eq!(row.rect.height(), 56.0_f32.max(24.0 + 18.0 * 3.0));
     }
 
     #[test]

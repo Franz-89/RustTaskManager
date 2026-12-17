@@ -305,6 +305,7 @@ impl App {
     fn measure_controls(&mut self) -> Result<()> {
         if let Some(graphics) = &mut self.graphics {
             self.chrome.measure(graphics, self.language)?;
+            self.settings_view.measure(graphics, self.language)?;
             self.processes.measure_controls(graphics, self.language)?;
             self.performance.measure_controls(graphics, self.language)?;
             self.diagnosis.measure_controls(graphics, self.language)?;

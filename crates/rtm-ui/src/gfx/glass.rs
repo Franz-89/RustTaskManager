@@ -992,7 +992,41 @@ pub(crate) fn wrap_lines(
     Ok(lines)
 }
 
+/// Greedy word wrap with known widths: the word range of every line. `space` is the width of
+/// the gap between two words. The layout of the Settings page and `Graphics::setting_row` both
+/// wrap with this, so they always agree.
+pub(crate) fn wrap_widths(widths: &[f32], space: f32, width: f32) -> Vec<std::ops::Range<usize>> {
+    let mut lines = Vec::new();
+    let (mut start, mut used) = (0, 0.0);
+    for (index, &word) in widths.iter().enumerate() {
+        if index == start {
+            used = word;
+        } else if used + space + word <= width {
+            used += space + word;
+        } else {
+            lines.push(start..index);
+            start = index;
+            used = word;
+        }
+    }
+    if start < widths.len() {
+        lines.push(start..widths.len());
+    }
+    lines
+}
+
 impl Graphics {
+    /// Widths of the words of `text` and of the gap between words, in body text.
+    pub fn word_widths(&mut self, text: &str) -> Result<(Vec<f32>, f32)> {
+        let mut widths = Vec::new();
+        for word in text.split_whitespace() {
+            widths.push(self.measure(word, TextStyle::Body)?);
+        }
+        let space =
+            (self.measure("a a", TextStyle::Body)? - self.measure("aa", TextStyle::Body)?).max(1.0);
+        Ok((widths, space))
+    }
+
     // Reserve normal hit/scroll bounds, but continue painting into the
     // chrome. A nested grid inherits its details pane's clip.
     pub fn scroll_layer(&self, body: Rect, header: bool) -> Rect {
@@ -1238,9 +1272,12 @@ impl Graphics {
         let text_width = (control.left - SETTING_GAP - rect.left - SETTING_PAD).max(0.0);
         let mut lines = Vec::new();
         if let Some(description) = description {
-            lines = wrap_lines(description, text_width, |s| {
-                self.measure(s, TextStyle::Body)
-            })?;
+            let words: Vec<&str> = description.split_whitespace().collect();
+            let (widths, space) = self.word_widths(description)?;
+            lines = wrap_widths(&widths, space, text_width)
+                .into_iter()
+                .map(|range| words[range].join(" "))
+                .collect();
         }
         let block = SETTING_LINE * (1 + lines.len()) as f32;
         let mut y = rect.top + ((rect.height() - block) / 2.0).max(0.0);
