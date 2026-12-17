@@ -10,7 +10,7 @@ use super::{
     args::{LaunchArgs, format_key},
     autostart, confirm_task_dialog, format_win32_error, ifeo, is_elevated, launch, post_error,
     show_error_dialog,
-    single_instance::{self, PeerQuit},
+    single_instance::{self, Peer, PeerQuit},
 };
 use crate::strings::{Key, Language, wide};
 use rtm_core::{model::ProcessKey, update::is_newer};
@@ -718,22 +718,60 @@ fn run_flow(owner: HWND, name: &str, flow: impl FnOnce(isize) + Send + 'static) 
     {
         return;
     }
+    // Lets the next flow start however this one ends, a panic included.
+    let guard = FlowGuard;
     let owner_id = owner as isize;
     let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
         let _com = ComGuard::init();
-        flow(owner_id);
-        FLOW_RUNNING.store(false, Ordering::Release);
+        {
+            let _guard = guard;
+            flow(owner_id);
+        }
         if owner_id != 0 {
             super::post_settings_refresh(owner_id);
         }
     });
-    match spawned {
-        Ok(worker) if owner.is_null() => {
-            let _ = worker.join();
-        }
-        Ok(_) => {}
-        Err(_) => FLOW_RUNNING.store(false, Ordering::Release),
+    // A failed spawn drops the closure, and the guard with it.
+    if let Ok(worker) = spawned
+        && owner.is_null()
+    {
+        let _ = worker.join();
     }
+}
+
+/// Clears [`FLOW_RUNNING`] when dropped.
+struct FlowGuard;
+
+impl Drop for FlowGuard {
+    fn drop(&mut self) {
+        FLOW_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// The running instance that must give way: the installed copy, under its own name or a
+/// name an earlier update gave it. Any other copy keeps running.
+fn quit_target(peer: Option<Peer>, install_dir: Option<&Path>) -> Option<Peer> {
+    let dir = install_dir?;
+    peer.filter(|peer| single_instance::is_install_dir_image(&peer.exe.display().to_string(), dir))
+}
+
+/// Runs the elevated `helper` around the running instance: `capture` identifies it first,
+/// because the helper renames its exe and a renamed instance no longer looks like the
+/// installed copy; only when the helper succeeded is it asked to quit. A cancelled or failed
+/// helper leaves it running.
+fn with_peer_handover<P>(
+    capture: impl FnOnce() -> Option<P>,
+    helper: impl FnOnce() -> Result<(), u32>,
+    quit: impl FnOnce(&P) -> Option<PeerQuit>,
+) -> Result<Option<PeerQuit>, u32> {
+    let peer = capture();
+    helper()?;
+    Ok(peer.as_ref().and_then(quit))
+}
+
+/// The installed instance running now, captured before the helper renames its exe.
+fn capture_installed_peer() -> Option<Peer> {
+    quit_target(single_instance::find_peer(), install_dir().as_deref())
 }
 
 /// Starts the installed exe without elevation (an elevated window would hand its rights to
@@ -766,16 +804,25 @@ pub fn install_from_ui(owner: HWND, language: Language, choice: InstallChoice) {
 
 fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
     let failed = Key::InstallFailedTitle;
-    let helper = ifeo::run_elevated_helper(owner_id as HWND, &install_helper_arguments(choice));
-    if let Err(code) = helper {
-        report(
-            owner_id,
-            language,
-            failed,
-            &failure_text(code, language, Key::InstallCancelledBody),
-        );
-        return;
-    }
+    // An installed copy still running (often in the notification area) gives way to the new
+    // one, which then starts the same way.
+    let handover = with_peer_handover(
+        capture_installed_peer,
+        || ifeo::run_elevated_helper(owner_id as HWND, &install_helper_arguments(choice)),
+        single_instance::request_quit,
+    );
+    let peer_quit = match handover {
+        Ok(peer_quit) => peer_quit,
+        Err(code) => {
+            report(
+                owner_id,
+                language,
+                failed,
+                &failure_text(code, language, Key::InstallCancelledBody),
+            );
+            return;
+        }
+    };
     let Some(installed) = installed_exe() else {
         report(
             owner_id,
@@ -785,7 +832,7 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
         );
         return;
     };
-    for step in user_steps(helper, &install_steps(choice)) {
+    for step in user_steps(handover.map(|_| ()), &install_steps(choice)) {
         if step == Step::AutostartOn
             && let Err(code) = autostart::enable(&installed)
         {
@@ -795,11 +842,7 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
             report(owner_id, language, failed, &text);
         }
     }
-    // An installed copy still running (often in the notification area) gives way to the new
-    // one, which then starts the same way.
-    let peer_installed = single_instance::peer_exe()
-        .is_some_and(|peer| is_running_installed(&peer, Some(&installed)));
-    let tray = peer_installed && single_instance::request_peer_quit() == Some(PeerQuit::WasInTray);
+    let tray = peer_quit == Some(PeerQuit::WasInTray);
     let launched = rtm_core::actions::current_key()
         .and_then(|key| launch_installed(&installed, &relaunch_arguments(key, tray)));
     match launched {
@@ -815,9 +858,9 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
     }
 }
 
-/// Uninstalls from the UI or from `--uninstall` (with a null `owner`): asks first, lets
-/// another running instance quit, runs the elevated helper and, only if it succeeded, removes
-/// the Run value when it is ours. A window of the installed copy then closes, so that its
+/// Uninstalls from the UI or from `--uninstall` (with a null `owner`): asks first, runs the
+/// elevated helper and, only if it succeeded, lets the installed copy running in another
+/// instance quit and removes the Run value when it is ours. A window of the installed copy then closes, so that its
 /// folder can go.
 pub fn uninstall_from_ui(owner: HWND, language: Language) {
     let confirmed = confirm_task_dialog(
@@ -848,10 +891,14 @@ fn uninstall_flow(owner_id: isize, language: Language) {
     };
     let running_installed =
         env::current_exe().is_ok_and(|exe| is_running_installed(&exe, Some(&installed)));
-    // Another instance (the installed copy in the notification area, for one) lets go of the exe.
-    let _ = single_instance::request_peer_quit();
-    let helper = ifeo::run_elevated_helper(owner_id as HWND, "--uninstall-elevated");
-    if let Err(code) = helper {
+    // The installed copy running in another instance (in the notification area, for one)
+    // quits once the helper has moved its exe aside; a cancelled prompt leaves it running.
+    let handover = with_peer_handover(
+        capture_installed_peer,
+        || ifeo::run_elevated_helper(owner_id as HWND, "--uninstall-elevated"),
+        single_instance::request_quit,
+    );
+    if let Err(code) = handover {
         report(
             owner_id,
             language,
@@ -860,7 +907,7 @@ fn uninstall_flow(owner_id: isize, language: Language) {
         );
         return;
     }
-    for step in user_steps(helper, &uninstall_steps()) {
+    for step in user_steps(handover.map(|_| ()), &uninstall_steps()) {
         if step == Step::AutostartOffIfOurs
             && let Err(code) = autostart::disable(&installed)
         {
@@ -1216,6 +1263,69 @@ mod tests {
             settings_action(&installed(None), "0.2.0"),
             InstallAction::Update
         );
+    }
+
+    #[test]
+    fn only_the_installed_copy_is_asked_to_quit() {
+        let dir = Path::new(r"C:\Program Files\RustTaskManager");
+        let target = |exe: &str| quit_target(Some(Peer::with_exe(exe)), Some(dir));
+        let installed = r"C:\Program Files\RustTaskManager\rtm.exe";
+        assert_eq!(target(installed), Some(Peer::with_exe(installed)));
+        // A copy an earlier update moved aside and that still runs.
+        assert!(target(r"C:\Program Files\RustTaskManager\rtm.old.exe").is_some());
+        assert!(target(r"C:\Users\me\Downloads\rtm.exe").is_none());
+        assert!(target(r"C:\Tools\rtm.old.exe").is_none());
+        assert!(quit_target(None, Some(dir)).is_none());
+        assert!(quit_target(Some(Peer::with_exe(installed)), None).is_none());
+    }
+
+    #[test]
+    fn the_running_copy_is_captured_before_the_helper_renames_it() {
+        use std::cell::RefCell;
+        let log = RefCell::new(Vec::new());
+        // The helper renames the installed exe: a peer looked up afterwards is not found.
+        let renamed = RefCell::new(false);
+        let capture = || {
+            log.borrow_mut().push("capture");
+            (!*renamed.borrow()).then_some(7)
+        };
+        let helper = |result: Result<(), u32>| {
+            log.borrow_mut().push("helper");
+            *renamed.borrow_mut() = true;
+            result
+        };
+        let quit = |peer: &i32| {
+            log.borrow_mut().push("quit");
+            assert_eq!(*peer, 7);
+            Some(PeerQuit::WasInTray)
+        };
+        let done = with_peer_handover(capture, || helper(Ok(())), quit);
+        assert_eq!(done, Ok(Some(PeerQuit::WasInTray)));
+        assert_eq!(*log.borrow(), ["capture", "helper", "quit"]);
+
+        // A cancelled UAC prompt leaves the running copy alone.
+        log.borrow_mut().clear();
+        *renamed.borrow_mut() = false;
+        let done = with_peer_handover(capture, || helper(Err(ERROR_CANCELLED)), quit);
+        assert_eq!(done, Err(ERROR_CANCELLED));
+        assert_eq!(*log.borrow(), ["capture", "helper"]);
+
+        // Nothing running: nothing to ask.
+        log.borrow_mut().clear();
+        let done = with_peer_handover(|| None::<i32>, || helper(Ok(())), quit);
+        assert_eq!(done, Ok(None));
+        assert_eq!(*log.borrow(), ["helper"]);
+    }
+
+    #[test]
+    fn a_panicking_flow_lets_the_next_one_start() {
+        FLOW_RUNNING.store(true, Ordering::Release);
+        let result = std::panic::catch_unwind(|| {
+            let _guard = FlowGuard;
+            panic!("flow failed");
+        });
+        assert!(result.is_err());
+        assert!(!FLOW_RUNNING.load(Ordering::Acquire));
     }
 
     #[test]

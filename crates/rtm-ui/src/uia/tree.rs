@@ -1464,9 +1464,11 @@ impl UiaTree {
 
     pub(crate) fn is_keyboard_focusable(&self, node: NodeId) -> bool {
         if let NodeId::SettingsControl(id) = node {
-            return self
-                .setting_row(id)
-                .is_some_and(|row| row.enabled && row.kind != UiaSettingKind::Status);
+            // The install card is reached with the mouse or UI Automation, not with Tab.
+            return !id.is_offer()
+                && self
+                    .setting_row(id)
+                    .is_some_and(|row| row.enabled && row.kind != UiaSettingKind::Status);
         }
         matches!(
             node,
@@ -2545,7 +2547,9 @@ mod tests {
         assert!(tree.help_text(install).is_some_and(|help| !help.is_empty()));
         assert_eq!(tree.toggle_state(SettingId::OfferStartMenu), Some(true));
         assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(false));
-        assert!(tree.is_keyboard_focusable(install));
+        // The card has no Tab stops, so UIA must not offer keyboard focus.
+        assert!(!tree.is_keyboard_focusable(install));
+        assert!(!tree.is_keyboard_focusable(NodeId::SettingsControl(SettingId::OfferStartMenu)));
         // Gone with the card.
         let old = tree.clone();
         tree.banner.clear();

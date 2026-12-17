@@ -20,7 +20,7 @@ use crate::strings::wide;
 use rtm_core::model::ProcessKey;
 use std::{
     mem::size_of,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::OnceLock,
     thread,
@@ -142,11 +142,23 @@ pub fn quit_reply(hidden_in_tray: bool) -> LRESULT {
     }
 }
 
+/// Maps the reply to [`CopyDataEvent::QuitForUpdate`]; 0 (a rejected or undecodable
+/// message, or an old version that does not know the tag) means the peer did not agree.
 fn peer_quit_from_reply(reply: LRESULT) -> Option<PeerQuit> {
     match reply {
         REPLY_WAS_IN_TRAY => Some(PeerQuit::WasInTray),
         REPLY_WAS_VISIBLE => Some(PeerQuit::WasVisible),
         _ => None,
+    }
+}
+
+/// What `WM_COPYDATA` answers: 0 for a message that was rejected or could not be decoded
+/// (`event` is `None`), the quit reply for [`CopyDataEvent::QuitForUpdate`], 1 otherwise.
+pub fn copy_data_reply(event: Option<CopyDataEvent>, hidden_in_tray: bool) -> LRESULT {
+    match event {
+        None => 0,
+        Some(CopyDataEvent::QuitForUpdate) => quit_reply(hidden_in_tray),
+        Some(_) => 1,
     }
 }
 
@@ -486,9 +498,12 @@ fn is_genuine_instance(hwnd: HWND) -> bool {
     if process.is_null() {
         return false;
     }
+    let install_dir = super::install::install_dir();
     let genuine = process_image(process)
         .zip(std::env::current_exe().ok())
-        .is_some_and(|(image, ours)| is_genuine_image(&image, &ours.to_string_lossy()))
+        .is_some_and(|(image, ours)| {
+            is_genuine_image(&image, &ours.to_string_lossy(), install_dir.as_deref())
+        })
         && same_user(process)
         && same_session(pid);
     // SAFETY: The handle was opened above and is owned here.
@@ -538,16 +553,44 @@ pub fn same_image(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Whether `peer` is an image of this program: the very same file, or any copy of the
-/// executable (the file name is `rtm.exe`, whatever the folder).
-pub fn is_genuine_image(peer: &str, ours: &str) -> bool {
-    let file_name = peer
-        .trim()
+/// Whether `peer` is an image of this program: the very same file, any copy of the
+/// executable (the file name is `rtm.exe`, whatever the folder), or the installed copy after
+/// an update or an uninstall renamed it aside (see [`is_install_dir_image`]).
+pub fn is_genuine_image(peer: &str, ours: &str, install_dir: Option<&Path>) -> bool {
+    same_image(peer, ours)
+        || file_name(peer).eq_ignore_ascii_case(IMAGE_FILE_NAME)
+        || install_dir.is_some_and(|dir| is_install_dir_image(peer, dir))
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim()
         .trim_matches('"')
         .rsplit(['\\', '/'])
         .next()
-        .unwrap_or_default();
-    same_image(peer, ours) || file_name.eq_ignore_ascii_case(IMAGE_FILE_NAME)
+        .unwrap_or_default()
+}
+
+/// Whether `peer` is the installed exe, under its own name or under one of the names the
+/// install and uninstall give it while it runs: `rtm.old.exe`, `rtm.old.<pid>.exe` and
+/// `rtm.uninstall.<pid>.exe`. The renamed names count only inside `install_dir`.
+pub fn is_install_dir_image(peer: &str, install_dir: &Path) -> bool {
+    let peer = normalize_exe_path(peer);
+    let dir = normalize_exe_path(&install_dir.display().to_string());
+    let dir = dir.trim_end_matches('\\');
+    let Some((parent, name)) = peer.rsplit_once('\\') else {
+        return false;
+    };
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    };
+    !dir.is_empty()
+        && parent == dir
+        && (name == IMAGE_FILE_NAME
+            || name == "rtm.old.exe"
+            || numbered("rtm.old.")
+            || numbered("rtm.uninstall."))
 }
 
 /// Whether the `WM_COPYDATA` sender window named in `wparam` belongs to a genuine
@@ -605,37 +648,74 @@ fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) -> Optio
     None
 }
 
-/// The exe of the running instance (another process of this user and session), if any.
-pub fn peer_exe() -> Option<PathBuf> {
+/// A running instance (another process of this user and session), identified once so that
+/// it can still be reached after its exe was renamed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    hwnd: isize,
+    pid: u32,
+    pub exe: PathBuf,
+}
+
+#[cfg(test)]
+impl Peer {
+    /// A peer with no window, for decisions that only look at the exe.
+    pub fn with_exe(exe: &str) -> Self {
+        Self {
+            hwnd: 0,
+            pid: 0,
+            exe: PathBuf::from(exe),
+        }
+    }
+}
+
+/// The running instance, if any.
+pub fn find_peer() -> Option<Peer> {
     let (probe, target) = find_peer_window(window_class());
     if probe != Probe::Genuine {
         return None;
     }
+    let pid = window_pid(target);
     // SAFETY: OpenProcess accepts any PID; the handle is closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, window_pid(target)) };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
         return None;
     }
     let image = process_image(process);
     // SAFETY: The handle was opened above and is owned here.
     unsafe { CloseHandle(process) };
-    image.filter(|image| !image.is_empty()).map(PathBuf::from)
+    let exe = image.filter(|image| !image.is_empty()).map(PathBuf::from)?;
+    Some(Peer {
+        hwnd: target as isize,
+        pid,
+        exe,
+    })
 }
 
-/// Asks the running instance (another process) to exit for good, as "Exit" in its notification
-/// area menu does, and waits up to 5 s for it to end. `None` when there is no such instance or
-/// it did not answer.
-pub fn request_peer_quit() -> Option<PeerQuit> {
-    let (probe, target) = find_peer_window(window_class());
-    if probe != Probe::Genuine {
-        return None;
-    }
+/// The exe of the running instance, if any.
+pub fn peer_exe() -> Option<PathBuf> {
+    find_peer().map(|peer| peer.exe)
+}
+
+/// Asks `peer` to exit for good, as "Exit" in its notification area menu does, and waits up
+/// to 5 s for it to end. The window must still belong to the captured process: a closed
+/// instance whose handle went to another window is never asked. `None` when it is gone or
+/// did not agree.
+pub fn request_quit(peer: &Peer) -> Option<PeerQuit> {
+    let target = peer.hwnd as HWND;
+    // The process handle is taken first, so that the PID cannot be reused under the check.
     // SAFETY: OpenProcess accepts any PID; a null handle only skips the wait below.
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, window_pid(target)) };
-    let sender = SenderWindow::create();
-    let sender_hwnd = sender.as_ref().map_or(null_mut(), |sender| sender.0);
-    let reply = send_copy_data(target, sender_hwnd, COPYDATA_QUIT_FOR_UPDATE, &[]);
-    let quit = reply.and_then(peer_quit_from_reply);
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, peer.pid) };
+    // SAFETY: IsWindow accepts any handle value.
+    let same_window = unsafe { IsWindow(target) } != 0 && window_pid(target) == peer.pid;
+    let quit = if same_window {
+        let sender = SenderWindow::create();
+        let sender_hwnd = sender.as_ref().map_or(null_mut(), |sender| sender.0);
+        send_copy_data(target, sender_hwnd, COPYDATA_QUIT_FOR_UPDATE, &[])
+            .and_then(peer_quit_from_reply)
+    } else {
+        None
+    };
     if !process.is_null() {
         // SAFETY: The handle was opened above with SYNCHRONIZE and is closed right after.
         unsafe {
@@ -862,6 +942,26 @@ mod tests {
         assert_eq!(peer_quit_from_reply(1), Some(PeerQuit::WasInTray));
         assert_eq!(peer_quit_from_reply(2), Some(PeerQuit::WasVisible));
         assert_eq!(peer_quit_from_reply(0), None);
+        assert_eq!(peer_quit_from_reply(3), None);
+    }
+
+    #[test]
+    fn copy_data_reply_is_zero_for_rejected_messages() {
+        // A rejected sender or an undecodable message: 0, which the sender reads as no reply.
+        assert_eq!(copy_data_reply(None, true), 0);
+        assert_eq!(copy_data_reply(None, false), 0);
+        assert_eq!(peer_quit_from_reply(copy_data_reply(None, true)), None);
+        let quit = Some(CopyDataEvent::QuitForUpdate);
+        assert_eq!(
+            peer_quit_from_reply(copy_data_reply(quit, true)),
+            Some(PeerQuit::WasInTray)
+        );
+        assert_eq!(
+            peer_quit_from_reply(copy_data_reply(quit, false)),
+            Some(PeerQuit::WasVisible)
+        );
+        let tab = Some(CopyDataEvent::RequestedTab(RequestedTab::Processes));
+        assert_eq!(copy_data_reply(tab, true), 1);
     }
 
     #[test]
@@ -1014,18 +1114,55 @@ mod tests {
     #[test]
     fn any_copy_of_the_executable_is_a_genuine_peer() {
         let ours = r"C:\Tools\rtm.exe";
-        assert!(is_genuine_image(ours, ours));
-        assert!(is_genuine_image(r"D:\Other folder\RTM.EXE", ours));
-        assert!(is_genuine_image(r"\\?\D:\x\rtm.exe", ours));
+        assert!(is_genuine_image(ours, ours, None));
+        assert!(is_genuine_image(r"D:\Other folder\RTM.EXE", ours, None));
+        assert!(is_genuine_image(r"\\?\D:\x\rtm.exe", ours, None));
         // A renamed copy is still the same file when it is ours.
         assert!(is_genuine_image(
             r"C:\Tools\taskman.exe",
-            r"C:\Tools\taskman.exe"
+            r"C:\Tools\taskman.exe",
+            None
         ));
-        assert!(!is_genuine_image(r"C:\Windows\notepad.exe", ours));
-        assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours));
-        assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours));
-        assert!(!is_genuine_image("", ""));
+        assert!(!is_genuine_image(r"C:\Windows\notepad.exe", ours, None));
+        assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours, None));
+        assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours, None));
+        assert!(!is_genuine_image("", "", None));
+    }
+
+    #[test]
+    fn renamed_installed_copies_are_genuine_only_in_the_install_dir() {
+        let dir = Path::new(r"C:\Program Files\RustTaskManager");
+        let ours = r"C:\Users\me\Downloads\rtm.exe";
+        for name in [
+            "rtm.exe",
+            "RTM.OLD.EXE",
+            "rtm.old.exe",
+            "rtm.old.4242.exe",
+            "rtm.uninstall.17.exe",
+        ] {
+            let peer = format!(r"C:\Program Files\RustTaskManager\{name}");
+            assert!(is_install_dir_image(&peer, dir), "{name}");
+            assert!(is_genuine_image(&peer, ours, Some(dir)), "{name}");
+            let verbatim = format!(r"\\?\C:\Program Files\RustTaskManager\{name}");
+            assert!(is_genuine_image(&verbatim, ours, Some(dir)), "{name}");
+        }
+        // The same names elsewhere, or other names in the folder, are not ours.
+        for peer in [
+            r"C:\Tools\rtm.old.exe",
+            r"C:\Tools\rtm.uninstall.17.exe",
+            r"C:\Program Files\RustTaskManager\Sub\rtm.old.exe",
+            r"C:\Program Files\RustTaskManager\rtm.old..exe",
+            r"C:\Program Files\RustTaskManager\rtm.old.x.exe",
+            r"C:\Program Files\RustTaskManager\rtm.uninstall.exe",
+            r"C:\Program Files\RustTaskManager\other.exe",
+        ] {
+            assert!(!is_genuine_image(peer, ours, Some(dir)), "{peer}");
+        }
+        assert!(!is_genuine_image(
+            r"C:\Program Files\RustTaskManager\rtm.old.exe",
+            ours,
+            None
+        ));
     }
 
     #[test]

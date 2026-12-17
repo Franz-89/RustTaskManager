@@ -732,34 +732,37 @@ extern "system" fn window_proc(
         }
         WM_COPYDATA => {
             // wParam names the sender's window; a sender that is not one of our own
-            // instances is ignored.
-            if single_instance::sender_is_genuine(wparam) {
+            // instances is ignored and, like a message that cannot be decoded, gets 0.
+            let event = if single_instance::sender_is_genuine(wparam) {
                 // SAFETY: lparam is the LPARAM of the WM_COPYDATA message being handled.
-                match unsafe { single_instance::decode_copy_data(lparam) } {
-                    // An update replaces this exe: exit for good, as "Exit" in the
-                    // notification area menu does, and tell where the window was.
-                    Some(CopyDataEvent::QuitForUpdate) => {
-                        let in_tray = with_app(hwnd, |app| {
-                            let in_tray = app.is_hidden_to_tray();
-                            app.execute(Command::CloseWindow);
-                            in_tray
-                        })
-                        .unwrap_or_else(|| {
-                            post_close(hwnd);
-                            false
-                        });
-                        return single_instance::quit_reply(in_tray);
-                    }
-                    Some(CopyDataEvent::SelectProcess(key)) => {
-                        with_app(hwnd, |app| app.on_forwarded_select(key));
-                    }
-                    Some(CopyDataEvent::RequestedTab(tab)) => {
-                        with_app(hwnd, |app| app.on_forwarded_tab(tab));
-                    }
-                    None => {}
+                unsafe { single_instance::decode_copy_data(lparam) }
+            } else {
+                None
+            };
+            let mut in_tray = false;
+            match event {
+                // An update replaces this exe: exit for good, as "Exit" in the
+                // notification area menu does, and tell where the window was.
+                Some(CopyDataEvent::QuitForUpdate) => {
+                    in_tray = with_app(hwnd, |app| {
+                        let in_tray = app.is_hidden_to_tray();
+                        app.execute(Command::CloseWindow);
+                        in_tray
+                    })
+                    .unwrap_or_else(|| {
+                        post_close(hwnd);
+                        false
+                    });
                 }
+                Some(CopyDataEvent::SelectProcess(key)) => {
+                    with_app(hwnd, |app| app.on_forwarded_select(key));
+                }
+                Some(CopyDataEvent::RequestedTab(tab)) => {
+                    with_app(hwnd, |app| app.on_forwarded_tab(tab));
+                }
+                None => {}
             }
-            return 1;
+            return single_instance::copy_data_reply(event, in_tray);
         }
         WHO_RESULT => {
             with_app(hwnd, App::on_who_result);
@@ -1244,6 +1247,12 @@ pub fn focus(hwnd: HWND) {
 pub fn capture(hwnd: HWND) {
     // SAFETY: The caller is handling mouse input on the owning window thread.
     unsafe { SetCapture(hwnd) };
+}
+
+/// Whether `hwnd` holds the mouse capture (a drag in progress).
+pub fn has_capture(hwnd: HWND) -> bool {
+    // SAFETY: GetCapture reads the capture of this UI thread.
+    unsafe { GetCapture() == hwnd }
 }
 
 pub fn release_capture(hwnd: HWND) {

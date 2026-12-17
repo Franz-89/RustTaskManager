@@ -1299,7 +1299,8 @@ impl App {
             self.hover_gear = hovering_gear;
             self.request_paint();
         }
-        if self.banner_visible() {
+        // A drag of the view (a column, a scroll bar) keeps its events while it crosses the card.
+        if self.banner_visible() && !window::has_capture(self.hwnd) {
             let point = match event {
                 MouseEvent::Down(point, _) | MouseEvent::Move(point) => Some(point),
                 _ => None,
