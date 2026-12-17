@@ -8,6 +8,8 @@ use std::{
     process::ExitCode,
 };
 
+#[cfg(windows)]
+mod icon;
 mod package;
 #[cfg(any(windows, test))]
 mod report;
@@ -23,6 +25,7 @@ Usage:
   cargo xtask bench [--exe <path>] [--runs N] [--secs S] [--warmup W] [--tab <tab>] [--real-settings] [--out <file>]
   cargo xtask bench --taskmgr [--runs N] [--secs S] [--warmup W] [--out <file>]
   cargo xtask single-instance [--exe <path>]
+  cargo xtask icon
   cargo xtask stress [--secs S] [--cpu] [--memory] [--exe <path>] [--tab <tab>] [--real-settings] [--out <file>]
 
 Builds and measures release rtm.exe by default.
@@ -76,6 +79,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             raw.remove(0);
             return stress_command(raw);
         }
+        #[cfg(windows)]
+        Some("icon") => return icon::run(),
         Some("package") => {
             raw.remove(0);
             return package_command(raw);

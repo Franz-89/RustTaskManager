@@ -1,6 +1,7 @@
 use crate::{
     commands::{Refresh, Tab},
     metrics,
+    theme::ThemePreference,
     view_model::{
         AUTO_NAME_WIDTH, Column, ColumnSetting, Mode, Sort, default_columns, normalize_width,
     },
@@ -20,6 +21,7 @@ pub struct Placement {
 pub struct Settings {
     pub placement: Option<Placement>,
     pub tab: Tab,
+    pub theme: ThemePreference,
     pub mode: Mode,
     pub sort: Sort,
     pub columns: Vec<ColumnSetting>,
@@ -40,6 +42,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// Unix time of the last update check (0 = never).
     pub last_update_check: u64,
+    /// The version for which "Not now" hid the install card.
+    pub install_prompt_dismissed: Option<String>,
 }
 
 impl Default for Settings {
@@ -47,6 +51,7 @@ impl Default for Settings {
         Self {
             placement: None,
             tab: Tab::default(),
+            theme: ThemePreference::default(),
             mode: Mode::default(),
             sort: Sort::default(),
             columns: default_columns(),
@@ -61,6 +66,7 @@ impl Default for Settings {
             details_height: 0,
             check_updates: false,
             last_update_check: 0,
+            install_prompt_dismissed: None,
         }
     }
 }
@@ -119,6 +125,9 @@ impl Settings {
                     "services" => settings.tab = Tab::Services,
                     _ => {}
                 },
+                ("view", "theme") => {
+                    settings.theme = ThemePreference::from_id(value).unwrap_or_default();
+                }
                 ("view", "mode") => {
                     if let Some(mode) = Mode::ALL.into_iter().find(|mode| mode.id() == value) {
                         settings.mode = mode;
@@ -148,6 +157,9 @@ impl Settings {
                 ("integration", "compact_mode") => set_bool(&mut settings.compact_mode, value),
                 ("integration", "minimize_to_tray") => {
                     set_bool(&mut settings.minimize_to_tray, value);
+                }
+                ("integration", "install_dismissed") => {
+                    settings.install_prompt_dismissed = parse_version(value);
                 }
                 ("history", "record_in_background") => {
                     set_bool(&mut settings.record_in_background, value);
@@ -210,15 +222,17 @@ impl Settings {
             );
         }
         let tab = match self.tab {
-            Tab::Processes => "processes",
             Tab::Performance => "performance",
             Tab::Diagnosis => "diagnosis",
             Tab::Startup => "startup",
+            // The Settings page is never the saved tab: the app passes its return tab.
+            Tab::Processes | Tab::Settings => "processes",
             Tab::Services => "services",
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            "[view]\ntab={tab}\ntheme={}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\ninstall_dismissed={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            self.theme.id(),
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
@@ -229,6 +243,7 @@ impl Settings {
             u8::from(self.always_on_top),
             u8::from(self.compact_mode),
             u8::from(self.minimize_to_tray),
+            self.install_prompt_dismissed.as_deref().unwrap_or_default(),
             u8::from(self.record_in_background),
             u8::from(self.services_non_microsoft),
             u8::from(self.check_updates),
@@ -276,6 +291,17 @@ fn set_bool(slot: &mut bool, value: &str) {
     }
 }
 
+/// A version such as `0.2.0` (or `1.0.0-rc.1`); anything else is `None`.
+fn parse_version(value: &str) -> Option<String> {
+    let value = value.trim();
+    let valid = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'));
+    valid.then(|| value.to_owned())
+}
+
 fn parse_column(id: &str, value: &str) -> Option<ColumnSetting> {
     let column = Column::from_id(id)?;
     let (width, visible) = value.split_once(',')?;
@@ -310,6 +336,7 @@ mod tests {
                 maximized: true,
             }),
             tab: Tab::Diagnosis,
+            theme: ThemePreference::Dark,
             mode: Mode::List,
             sort: Sort {
                 column: Column::Memory,
@@ -326,6 +353,7 @@ mod tests {
             details_height: 312,
             check_updates: true,
             last_update_check: 1_800_000_000,
+            install_prompt_dismissed: Some("0.2.0".to_owned()),
             ..Settings::default()
         };
         settings.columns.swap(0, 3);
@@ -336,6 +364,57 @@ mod tests {
             Settings::parse(&Settings::default().serialize()),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn install_dismissed_is_read_from_the_integration_section() {
+        let settings = Settings::parse("[integration]\ninstall_dismissed=0.3.1\n");
+        assert_eq!(settings.install_prompt_dismissed.as_deref(), Some("0.3.1"));
+        assert!(
+            Settings::default()
+                .serialize()
+                .contains("[integration]\nalways_on_top=0\ncompact_mode=0\nminimize_to_tray=0\ninstall_dismissed=\n")
+        );
+        // Empty, or anything that is not a version, means not dismissed.
+        for value in ["", "   ", "a b", "0.2.0;x"] {
+            let text = format!("[integration]\ninstall_dismissed={value}\n");
+            assert_eq!(
+                Settings::parse(&text).install_prompt_dismissed,
+                None,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_tab_is_never_persisted() {
+        let settings = Settings {
+            tab: Tab::Settings,
+            ..Settings::default()
+        };
+        assert!(settings.serialize().contains("tab=processes"));
+        assert_eq!(Settings::parse("[view]\ntab=settings").tab, Tab::Processes);
+    }
+
+    #[test]
+    fn theme_round_trips() {
+        for theme in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            let settings = Settings {
+                theme,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.serialize()).theme, theme);
+        }
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_system() {
+        let settings = Settings::parse("[view]\ntheme=sepia\n");
+        assert_eq!(settings.theme, ThemePreference::System);
     }
 
     #[test]

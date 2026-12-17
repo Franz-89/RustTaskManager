@@ -3,7 +3,9 @@ use crate::{
     theme::{Color, Theme},
 };
 mod glass;
-pub(crate) use glass::Glass;
+pub(crate) use glass::{
+    Glass, TOGGLE_HEIGHT, TOGGLE_WIDTH, info_badge_rect, wrap_lines, wrap_widths,
+};
 use rtm_core::model::Icon;
 use std::{
     collections::HashMap,
@@ -31,6 +33,10 @@ use windows::{
 const LAYOUT_CAPACITY: usize = 32;
 const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
 const STANDARD_FONT: PCWSTR = w!("Segoe UI");
+/// Symbol fonts, newest first: Windows 11 ships the first, Windows 10 the second.
+const ICON_FONTS: [PCWSTR; 2] = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")];
+/// Size of a glyph of the icon font, in DIPs.
+const ICON_SIZE: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -44,10 +50,12 @@ pub enum TextStyle {
     Center,
     Large,
     Section,
+    /// A glyph of the system icon font (`Graphics::has_icon_font` tells whether there is one).
+    Icon,
 }
 
 impl TextStyle {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Body,
         Self::Numeric,
         Self::Header,
@@ -57,6 +65,7 @@ impl TextStyle {
         Self::Center,
         Self::Large,
         Self::Section,
+        Self::Icon,
     ];
 
     fn numeric(self) -> bool {
@@ -105,8 +114,19 @@ impl Recording {
     }
 }
 
+/// How far the ink of a layout extends beyond its layout box, in DIPs (positive = outside).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Overhang {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
 struct CachedLayout {
     recording: Recording,
+    /// Ink extent relative to the layout box, so `text` knows what a draw can touch.
+    overhang: Overhang,
     /// Width of the laid-out text, for measuring.
     width: f32,
     last_use: u64,
@@ -262,6 +282,7 @@ impl IDWriteTextRenderer_Impl for RunRecorder_Impl {
 struct Text {
     factory: IDWriteFactory,
     family: PCWSTR,
+    icon_family: Option<PCWSTR>,
     formats: Vec<IDWriteTextFormat>,
     tabular: IDWriteTypography,
     layouts: HashMap<LayoutShape, HashMap<String, CachedLayout>>,
@@ -275,12 +296,12 @@ impl Text {
     fn new(pixels_per_dip: f32) -> Result<Self> {
         // SAFETY: DirectWrite creates and owns its factory, collection, and typography
         // objects. The font family is a static NUL-terminated string.
-        let (factory, family, tabular) = unsafe {
+        let (factory, family, icon_family, tabular) = unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut fonts = None;
             factory.GetSystemFontCollection(&mut fonts, false)?;
             let mut found = Default::default();
-            if let Some(fonts) = fonts {
+            if let Some(fonts) = &fonts {
                 fonts.FindFamilyName(VARIABLE_FONT, &mut 0, &mut found)?;
             }
             let family = if found.as_bool() {
@@ -288,16 +309,28 @@ impl Text {
             } else {
                 STANDARD_FONT
             };
+            let mut icon_family = None;
+            if let Some(fonts) = &fonts {
+                for name in ICON_FONTS {
+                    let mut present = Default::default();
+                    if fonts.FindFamilyName(name, &mut 0, &mut present).is_ok() && present.as_bool()
+                    {
+                        icon_family = Some(name);
+                        break;
+                    }
+                }
+            }
             let tabular = factory.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE {
                 nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
                 parameter: 1,
             })?;
-            (factory, family, tabular)
+            (factory, family, icon_family, tabular)
         };
         let mut text = Self {
             factory,
             family,
+            icon_family,
             tabular,
             formats: Vec::new(),
             layouts: HashMap::new(),
@@ -321,11 +354,12 @@ impl Text {
                     TextStyle::Large => (metrics::LARGE_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                     TextStyle::Tab => (metrics::TAB_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                     TextStyle::Section => (15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                    TextStyle::Icon => (ICON_SIZE, DWRITE_FONT_WEIGHT_NORMAL),
                     _ => (metrics::BODY_TEXT, DWRITE_FONT_WEIGHT_NORMAL),
                 };
                 let alignment = if matches!(style, TextStyle::Numeric | TextStyle::NumericHeader) {
                     DWRITE_TEXT_ALIGNMENT_TRAILING
-                } else if style == TextStyle::Center {
+                } else if matches!(style, TextStyle::Center | TextStyle::Icon) {
                     DWRITE_TEXT_ALIGNMENT_CENTER
                 } else {
                     DWRITE_TEXT_ALIGNMENT_LEADING
@@ -333,8 +367,12 @@ impl Text {
                 // SAFETY: Both strings are static and NUL terminated, and the trimming structure
                 // and its sign are valid for the duration of their calls.
                 unsafe {
+                    let family = match (style, self.icon_family) {
+                        (TextStyle::Icon, Some(icons)) => icons,
+                        _ => self.family,
+                    };
                     let format = self.factory.CreateTextFormat(
-                        self.family,
+                        family,
                         None,
                         weight,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -408,10 +446,11 @@ impl Text {
             let mut size = DWRITE_TEXT_METRICS::default();
             // SAFETY: The recorder ignores the null context and lives through the synchronous
             // Draw call, and the metrics output is writable.
-            unsafe {
+            let ink = unsafe {
                 layout.Draw(None, &recorder, 0.0, 0.0)?;
                 layout.GetMetrics(&mut size)?;
-            }
+                layout.GetOverhangMetrics()?
+            };
             drop(recorder);
             let mut recording = recording.lock().map_err(|_| E_FAIL)?.take_all();
             recording.runs.shrink_to_fit();
@@ -422,6 +461,12 @@ impl Text {
                 text.to_owned(),
                 CachedLayout {
                     recording,
+                    overhang: Overhang {
+                        left: ink.left,
+                        top: ink.top,
+                        right: ink.right,
+                        bottom: ink.bottom,
+                    },
                     width: size.width,
                     last_use: self.usage,
                 },
@@ -480,6 +525,61 @@ impl Px {
     }
 }
 
+/// Extra pixels around the ink: horizontally for the ClearType spread and glyph snapping,
+/// vertically for antialiasing.
+const INK_MARGIN_X: i32 = 2;
+
+/// Pixels a text draw can touch: the layout box at (`left`, `top`) DIPs, sized `width` x `height`,
+/// grown by its ink `overhang` and a small antialias margin, scaled to pixels.
+fn ink_reach(left: f32, top: f32, width: f32, height: f32, overhang: Overhang, scale: f32) -> Px {
+    Px {
+        left: ((left - overhang.left) * scale).floor() as i32 - INK_MARGIN_X,
+        top: ((top - overhang.top) * scale).floor() as i32 - 1,
+        right: ((left + width + overhang.right) * scale).ceil() as i32 + INK_MARGIN_X,
+        bottom: ((top + height + overhang.bottom) * scale).ceil() as i32 + 1,
+    }
+}
+
+/// The parts of `reach` outside `clip` as four disjoint rectangles (top, bottom, left, right;
+/// empty ones included), so only those pixels need saving around a draw that may overflow.
+fn outside_strips(reach: Px, clip: Px) -> [Px; 4] {
+    let none = Px {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if reach.is_empty() {
+        return [none; 4];
+    }
+    let inside = reach.intersect(clip);
+    if inside.is_empty() {
+        return [reach, none, none, none];
+    }
+    [
+        Px {
+            bottom: inside.top,
+            ..reach
+        },
+        Px {
+            top: inside.bottom,
+            ..reach
+        },
+        Px {
+            right: inside.left,
+            top: inside.top,
+            bottom: inside.bottom,
+            ..reach
+        },
+        Px {
+            left: inside.right,
+            top: inside.top,
+            bottom: inside.bottom,
+            ..reach
+        },
+    ]
+}
+
 /// The 32-bit top-down or bottom-up pixel memory behind the DirectWrite bitmap target.
 struct Surface {
     bits: *mut u32,
@@ -504,6 +604,23 @@ impl Surface {
         // SAFETY: `bits` points to `height` rows of `stride` pixels owned by the GDI bitmap.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride * self.height as usize) }
             .fill(value);
+    }
+
+    /// Appends the pixels of `area` (inside the surface) to `out`, row by row.
+    fn copy_out(&mut self, area: Px, out: &mut Vec<u32>) {
+        for y in area.top..area.bottom {
+            out.extend_from_slice(&self.row(y)[area.left as usize..area.right as usize]);
+        }
+    }
+
+    /// Writes back pixels saved by [`Self::copy_out`]; returns how many were consumed.
+    fn copy_back(&mut self, area: Px, saved: &[u32]) -> usize {
+        let width = (area.right - area.left) as usize;
+        for (index, y) in (area.top..area.bottom).enumerate() {
+            self.row(y)[area.left as usize..area.right as usize]
+                .copy_from_slice(&saved[index * width..(index + 1) * width]);
+        }
+        width * (area.bottom - area.top) as usize
     }
 
     /// Returns the pixels of row `y`, which must lie inside the surface.
@@ -904,6 +1021,8 @@ pub struct Graphics {
     graph_pts: Vec<Point>,
     material: glass::Material,
     origin: i32,
+    /// Scratch for the pixels `text` saves outside the clip; reused to avoid allocations.
+    text_saved: Vec<u32>,
     pub keyboard_focus: bool,
 }
 
@@ -943,6 +1062,7 @@ impl Graphics {
             graph_pts: Vec::new(),
             material: glass::Material::default(),
             origin: 0,
+            text_saved: Vec::new(),
             keyboard_focus: false,
         })
     }
@@ -1010,6 +1130,11 @@ impl Graphics {
             style,
             self.dpi,
         );
+    }
+
+    /// Whether the system has a symbol font for `TextStyle::Icon`.
+    pub(crate) fn has_icon_font(&self) -> bool {
+        self.text.icon_family.is_some()
     }
 
     pub(crate) fn variable_font(&self) -> bool {
@@ -1348,15 +1473,56 @@ impl Graphics {
         if area.is_empty() {
             return Ok(());
         }
+        // The GDI clip of the memory DC does not stop glyphs from being blended, so the pixels of
+        // the strips of the text's real ink outside the clip are saved before drawing and put
+        // back after. Text whose ink stays inside the clip pays nothing.
         let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
-        let recording = &entry.recording;
+        let reach = ink_reach(
+            rect.left,
+            rect.top - self.dpi.dips(self.origin),
+            rect.width(),
+            rect.height(),
+            entry.overhang,
+            self.dpi.scale(),
+        )
+        .intersect(self.surface.bounds());
+        let strips = outside_strips(reach, self.clip);
+        let mut saved = std::mem::take(&mut self.text_saved);
+        saved.clear();
+        for strip in strips.iter().filter(|strip| !strip.is_empty()) {
+            self.surface.copy_out(*strip, &mut saved);
+        }
+        let result = Self::draw_runs(
+            &self.target,
+            &self.params,
+            &entry.recording,
+            rect,
+            self.dpi.dips(self.origin),
+            color,
+        );
+        let mut at = 0;
+        for strip in strips.iter().filter(|strip| !strip.is_empty()) {
+            at += self.surface.copy_back(*strip, &saved[at..]);
+        }
+        self.text_saved = saved;
+        result
+    }
+
+    fn draw_runs(
+        target: &IDWriteBitmapRenderTarget,
+        params: &IDWriteRenderingParams,
+        recording: &Recording,
+        rect: Rect,
+        origin_dips: f32,
+        color: Color,
+    ) -> Result<()> {
         let color = COLORREF(color.colorref());
         for run in &recording.runs {
             // SAFETY: The arrays hold `count` entries from `first` (and the offsets from their own
             // start), as recorded, and live in the cache entry for this call. The font face is
             // bitwise-copied into a ManuallyDrop, so no reference is released, and the target and
-            // rendering parameters are live COM objects. The enclosing `clip` calls restrict the
-            // memory DC.
+            // rendering parameters are live COM objects. The memory DC clip does not limit the
+            // glyphs; `text` puts back the pixels outside the clip.
             unsafe {
                 let glyph_run = DWRITE_GLYPH_RUN {
                     fontFace: ManuallyDrop::new(Some(std::ptr::read(&run.face))),
@@ -1370,12 +1536,12 @@ impl Graphics {
                     isSideways: run.sideways,
                     bidiLevel: run.bidi_level,
                 };
-                self.target.DrawGlyphRun(
+                target.DrawGlyphRun(
                     rect.left + run.x,
-                    rect.top + run.y - self.dpi.dips(self.origin),
+                    rect.top + run.y - origin_dips,
                     run.mode,
                     &glyph_run,
-                    &self.params,
+                    params,
                     color,
                     None,
                 )?;
@@ -1703,6 +1869,193 @@ mod tests {
             .filter(|&x| pixels[5 * 24 + x] == 0x0000_ff00)
             .count();
         assert!(lit > 4 && lit < 15, "expected dashed pixels, got {lit}");
+    }
+
+    #[test]
+    fn ink_reach_grows_the_box_by_overhang_and_a_margin() {
+        let overhang = Overhang {
+            left: 1.0,
+            top: 2.0,
+            right: 0.5,
+            bottom: 0.0,
+        };
+        let reach = ink_reach(10.0, 20.0, 30.0, 8.0, overhang, 2.0);
+        assert_eq!(
+            reach,
+            Px {
+                left: 16,
+                top: 35,
+                right: 83,
+                bottom: 57,
+            }
+        );
+        // No overhang: just the box plus the antialias pixel.
+        let plain = ink_reach(10.0, 20.0, 30.0, 8.0, Overhang::default(), 1.0);
+        assert_eq!(
+            plain,
+            Px {
+                left: 8,
+                top: 19,
+                right: 42,
+                bottom: 29,
+            }
+        );
+    }
+
+    #[test]
+    fn reach_inside_the_clip_needs_no_strips() {
+        let clip = Px {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 40,
+        };
+        let reach = ink_reach(10.0, 10.0, 30.0, 10.0, Overhang::default(), 1.0);
+        assert!(outside_strips(reach, clip).iter().all(|s| s.is_empty()));
+        let crossing = ink_reach(10.0, 10.0, 30.0, 10.0, Overhang::default(), 1.0);
+        let tight = Px { top: 12, ..clip };
+        assert!(
+            outside_strips(crossing, tight)
+                .iter()
+                .any(|s| !s.is_empty())
+        );
+    }
+
+    /// Draws text of several shapes through a clip and checks nothing outside the clip changes.
+    #[test]
+    fn text_never_changes_pixels_outside_the_clip() {
+        const SENTINEL: u32 = 0x0012_3456;
+        let mut g = Graphics::new(HWND::default(), (240, 80), Dpi::new(96)).unwrap();
+        let long = "A very long process name that cannot possibly fit inside its box";
+        let cases = [
+            // Ellipsis trimming wider than the box, rect inside the clip.
+            (
+                long,
+                TextStyle::Body,
+                (30.0, 12.0, 120.0, 30.0),
+                (20.0, 5.0, 130.0, 40.0),
+            ),
+            // Same, rect crossing the clip on every side.
+            (
+                long,
+                TextStyle::Body,
+                (10.0, 2.0, 150.0, 45.0),
+                (40.0, 10.0, 110.0, 35.0),
+            ),
+            // Centered and right-aligned, rect crossing the clip.
+            (
+                "Centered text",
+                TextStyle::Center,
+                (10.0, 5.0, 150.0, 40.0),
+                (50.0, 12.0, 100.0, 30.0),
+            ),
+            (
+                "123,456 KB",
+                TextStyle::Numeric,
+                (10.0, 5.0, 150.0, 40.0),
+                (50.0, 12.0, 100.0, 30.0),
+            ),
+            // Rect shorter than the line height.
+            (
+                "Tiny box",
+                TextStyle::Center,
+                (40.0, 20.0, 110.0, 24.0),
+                (45.0, 21.0, 105.0, 23.0),
+            ),
+            (
+                "Large",
+                TextStyle::Large,
+                (40.0, 15.0, 150.0, 25.0),
+                (60.0, 18.0, 120.0, 22.0),
+            ),
+        ];
+        for (index, (text, style, r, c)) in cases.into_iter().enumerate() {
+            let rect = Rect {
+                left: r.0,
+                top: r.1,
+                right: r.2,
+                bottom: r.3,
+            };
+            let clip = Rect {
+                left: c.0,
+                top: c.1,
+                right: c.2,
+                bottom: c.3,
+            };
+            g.surface.fill(SENTINEL);
+            g.clip(clip, |g| g.text(text, rect, style, Color::rgb(0xff_ff_ff)))
+                .unwrap();
+            let inside = g.to_pixels(clip);
+            let mut changed_inside = 0;
+            for y in 0..g.surface.height {
+                for x in 0..g.surface.width {
+                    let value = g.surface.row(y)[x as usize];
+                    let in_clip = x >= inside.left
+                        && x < inside.right
+                        && y >= inside.top
+                        && y < inside.bottom;
+                    if in_clip {
+                        changed_inside += usize::from(value != SENTINEL);
+                    } else {
+                        assert_eq!(value, SENTINEL, "case {index}: pixel ({x}, {y}) changed");
+                    }
+                }
+            }
+            assert!(changed_inside > 0, "case {index}: nothing was drawn inside");
+        }
+    }
+
+    #[test]
+    fn outside_strips_cover_exactly_the_part_outside_the_clip() {
+        let px = |left, top, right, bottom| Px {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let covered = |reach: Px, clip: Px| -> Vec<(i32, i32)> {
+            let mut points = Vec::new();
+            for strip in outside_strips(reach, clip) {
+                for y in strip.top..strip.bottom.max(strip.top) {
+                    for x in strip.left..strip.right.max(strip.left) {
+                        points.push((x, y));
+                    }
+                }
+            }
+            points.sort_unstable();
+            points
+        };
+        let expected = |reach: Px, clip: Px| -> Vec<(i32, i32)> {
+            let mut points = Vec::new();
+            for y in reach.top..reach.bottom {
+                for x in reach.left..reach.right {
+                    let inside =
+                        x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom;
+                    if !inside {
+                        points.push((x, y));
+                    }
+                }
+            }
+            points.sort_unstable();
+            points
+        };
+        let reach = px(10, 10, 30, 20);
+        // Inside, each edge crossed, corners, fully outside, and empty.
+        for clip in [
+            px(0, 0, 100, 100),
+            px(15, 0, 100, 100),
+            px(0, 0, 25, 100),
+            px(0, 12, 100, 100),
+            px(0, 0, 100, 15),
+            px(15, 12, 25, 15),
+            px(25, 15, 100, 100),
+            px(40, 40, 50, 50),
+            px(0, 0, 0, 0),
+        ] {
+            assert_eq!(covered(reach, clip), expected(reach, clip), "{clip:?}");
+        }
+        assert!(covered(reach, px(0, 0, 100, 100)).is_empty());
+        assert!(covered(px(5, 5, 5, 9), px(0, 0, 100, 100)).is_empty());
     }
 
     #[test]

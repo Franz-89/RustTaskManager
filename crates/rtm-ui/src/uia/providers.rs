@@ -4,7 +4,8 @@
 use super::{
     UiaAction, UiaBridge,
     tree::{
-        HitResult, NodeId, PropertyQuery, RowId, dip_rect_to_screen_uia, row_runtime_id, runtime_id,
+        HitResult, NodeId, PropertyQuery, RowId, UiaSettingKind, dip_rect_to_screen_uia,
+        row_runtime_id, runtime_id,
     },
     variant::{
         make_i32_safearray, make_unknown_safearray, variant_as_bool, variant_as_bstr, variant_bool,
@@ -26,21 +27,23 @@ use windows::Win32::{
         IRawElementProviderSimple, IRawElementProviderSimple_Impl, ISelectionItemProvider,
         ISelectionItemProvider_Impl, ISelectionProvider, ISelectionProvider_Impl,
         ITableItemProvider, ITableItemProvider_Impl, ITableProvider, ITableProvider_Impl,
-        IValueProvider, IValueProvider_Impl, IVirtualizedItemProvider,
-        IVirtualizedItemProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
-        NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
-        NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_OverrideProvider,
-        ProviderOptions_ServerSideProvider, RowOrColumnMajor, RowOrColumnMajor_RowMajor,
+        IToggleProvider, IToggleProvider_Impl, IValueProvider, IValueProvider_Impl,
+        IVirtualizedItemProvider, IVirtualizedItemProvider_Impl, NavigateDirection,
+        NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
+        NavigateDirection_Parent, NavigateDirection_PreviousSibling, ProviderOptions,
+        ProviderOptions_OverrideProvider, ProviderOptions_ServerSideProvider, RowOrColumnMajor,
+        RowOrColumnMajor_RowMajor, ToggleState, ToggleState_Off, ToggleState_On,
         UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
-        UIA_E_ELEMENTNOTAVAILABLE, UIA_E_INVALIDOPERATION, UIA_ExpandCollapsePatternId,
-        UIA_FrameworkIdPropertyId, UIA_GridItemPatternId, UIA_GridPatternId,
-        UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
-        UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
-        UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-        UIA_ItemContainerPatternId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-        UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
-        UIA_SelectionPatternId, UIA_TableItemPatternId, UIA_TablePatternId, UIA_ValuePatternId,
-        UIA_VirtualizedItemPatternId, UiaHostProviderFromHwnd, UiaRect,
+        UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION,
+        UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId, UIA_GridItemPatternId,
+        UIA_GridPatternId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
+        UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
+        UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+        UIA_IsOffscreenPropertyId, UIA_ItemContainerPatternId, UIA_NamePropertyId, UIA_PATTERN_ID,
+        UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+        UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_TableItemPatternId,
+        UIA_TablePatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_VirtualizedItemPatternId,
+        UiaHostProviderFromHwnd, UiaRect,
     },
 };
 use windows_core::{
@@ -351,6 +354,7 @@ impl IRawElementProviderFragment_Impl for SearchHostProvider_Impl {
     IExpandCollapseProvider,
     IItemContainerProvider,
     IInvokeProvider,
+    IToggleProvider,
     IValueProvider
 )]
 pub(crate) struct NodeProvider {
@@ -359,6 +363,15 @@ pub(crate) struct NodeProvider {
 }
 
 impl NodeProvider_Impl {
+    /// Refuses an action on a Settings control that is not on screen (another tab is shown).
+    fn require_setting_available(&self) -> Result<()> {
+        if self.bridge.lock_tree().setting_available(self.id) {
+            Ok(())
+        } else {
+            Err(err_not_available())
+        }
+    }
+
     fn select_pane_tab(&self, index: usize) {
         let tab = self
             .bridge
@@ -372,19 +385,30 @@ impl NodeProvider_Impl {
         }
     }
 
+    /// Whether this node is a Settings row whose control is of the kind `test` accepts.
+    fn setting_kind_is(&self, test: impl Fn(&UiaSettingKind) -> bool) -> bool {
+        let NodeId::SettingsControl(id) = self.id else {
+            return false;
+        };
+        self.bridge.lock_tree().setting_kind(id).is_some_and(test)
+    }
+
     fn supports_pattern(&self, patternid: UIA_PATTERN_ID) -> bool {
         match patternid {
-            UIA_SelectionPatternId => matches!(
-                self.id,
-                NodeId::TabList
-                    | NodeId::ModeSwitch
-                    | NodeId::ProcessTable
-                    | NodeId::ResourceList
-                    | NodeId::CpuGraphMode
-                    | NodeId::DiagFindings
-                    | NodeId::ListView
-                    | NodeId::PaneTabs
-            ),
+            UIA_SelectionPatternId => {
+                matches!(
+                    self.id,
+                    NodeId::TabList
+                        | NodeId::ModeSwitch
+                        | NodeId::ProcessTable
+                        | NodeId::ResourceList
+                        | NodeId::CpuGraphMode
+                        | NodeId::DiagFindings
+                        | NodeId::ListView
+                        | NodeId::PaneTabs
+                        | NodeId::SettingsNav
+                ) || self.setting_kind_is(|kind| matches!(kind, UiaSettingKind::Choice(_)))
+            }
             UIA_SelectionItemPatternId => matches!(
                 self.id,
                 NodeId::TabItem(_)
@@ -395,6 +419,8 @@ impl NodeProvider_Impl {
                     | NodeId::DiagFinding(_)
                     | NodeId::ListRow(_)
                     | NodeId::PaneTab(_)
+                    | NodeId::SettingsNavItem(_)
+                    | NodeId::SettingsSegment(..)
             ),
             UIA_GridPatternId | UIA_TablePatternId | UIA_ItemContainerPatternId => {
                 matches!(self.id, NodeId::ProcessTable)
@@ -410,16 +436,24 @@ impl NodeProvider_Impl {
                     .is_some_and(|r| r.expandable),
                 _ => false,
             },
-            UIA_InvokePatternId => matches!(
-                self.id,
-                NodeId::OverflowButton
-                    | NodeId::HeaderItem(_)
-                    | NodeId::DiagFindingButton(..)
-                    | NodeId::DiagResultButton(..)
-                    | NodeId::DiagBrowse
-                    | NodeId::DiagFind
-                    | NodeId::ListButton(_)
-            ),
+            UIA_TogglePatternId => {
+                self.setting_kind_is(|kind| matches!(kind, UiaSettingKind::Toggle(_)))
+            }
+            UIA_InvokePatternId => {
+                matches!(self.id, NodeId::SettingsBack)
+                    || self.setting_kind_is(|kind| matches!(kind, UiaSettingKind::Button))
+                    || matches!(
+                        self.id,
+                        NodeId::SettingsButton
+                            | NodeId::OverflowButton
+                            | NodeId::HeaderItem(_)
+                            | NodeId::DiagFindingButton(..)
+                            | NodeId::DiagResultButton(..)
+                            | NodeId::DiagBrowse
+                            | NodeId::DiagFind
+                            | NodeId::ListButton(_)
+                    )
+            }
             UIA_ValuePatternId => {
                 matches!(self.id, NodeId::StatusBar | NodeId::ProcessCell(_, _))
             }
@@ -570,6 +604,28 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             NodeId::PaneTab(idx) => self.select_pane_tab(idx),
+            NodeId::SettingsNavItem(section) => {
+                self.require_setting_available()?;
+                self.bridge
+                    .dispatch_action(UiaAction::SelectSettingsSection(section));
+            }
+            NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _) => {
+                self.require_setting_available()?;
+                let stop = NodeId::SettingsControl(id);
+                let tree = self.bridge.lock_tree();
+                let focusable = tree.is_keyboard_focusable(stop);
+                let enabled = tree.is_enabled(stop);
+                drop(tree);
+                if !focusable {
+                    // A disabled or informative row is not a Tab stop.
+                    return Err(if enabled {
+                        err_invalid_op()
+                    } else {
+                        Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32))
+                    });
+                }
+                self.bridge.dispatch_action(UiaAction::FocusSetting(id));
+            }
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),
         }
         Ok(())
@@ -628,6 +684,29 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
                 .map(NodeId::PaneTab)
                 .into_iter()
                 .collect(),
+            NodeId::SettingsNav => tree
+                .settings
+                .nav
+                .iter()
+                .find(|item| item.selected)
+                .map(|item| NodeId::SettingsNavItem(item.section))
+                .into_iter()
+                .collect(),
+            NodeId::SettingsControl(id) => match tree
+                .settings
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| &row.kind)
+            {
+                Some(UiaSettingKind::Choice(segments)) => segments
+                    .iter()
+                    .position(|segment| segment.selected)
+                    .map(|index| NodeId::SettingsSegment(id, index as u8))
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         drop(tree);
@@ -650,6 +729,8 @@ impl ISelectionProvider_Impl for NodeProvider_Impl {
                 | NodeId::ResourceList
                 | NodeId::CpuGraphMode
                 | NodeId::PaneTabs
+                | NodeId::SettingsNav
+                | NodeId::SettingsControl(_)
         )))
     }
 }
@@ -674,6 +755,19 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             NodeId::PaneTab(idx) => self.select_pane_tab(idx),
+            NodeId::SettingsNavItem(section) => {
+                self.require_setting_available()?;
+                self.bridge
+                    .dispatch_action(UiaAction::SelectSettingsSection(section));
+            }
+            NodeId::SettingsSegment(id, index) => {
+                self.require_setting_available()?;
+                if !self.bridge.lock_tree().is_enabled(self.id) {
+                    return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+                }
+                self.bridge
+                    .dispatch_action(UiaAction::SelectSettingSegment(id, index));
+            }
             _ => return Err(err_invalid_op()),
         }
         Ok(())
@@ -694,6 +788,8 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             | NodeId::DiagFinding(_)
             | NodeId::ListRow(_)
             | NodeId::PaneTab(_)
+            | NodeId::SettingsNavItem(_)
+            | NodeId::SettingsSegment(..)
             | NodeId::CpuGraphModeItem(_) => self.Select(),
             _ => Err(err_invalid_op()),
         }
@@ -733,6 +829,8 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::DiagFinding(_) => NodeId::DiagFindings,
             NodeId::ListRow(_) => NodeId::ListView,
             NodeId::PaneTab(_) => NodeId::PaneTabs,
+            NodeId::SettingsNavItem(_) => NodeId::SettingsNav,
+            NodeId::SettingsSegment(id, _) => NodeId::SettingsControl(id),
             _ => return ok_null(),
         };
         Ok(make_node_simple(Arc::clone(&self.bridge), container))
@@ -989,6 +1087,18 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
             return Err(err_not_available());
         }
         match self.id {
+            NodeId::SettingsButton => self.bridge.dispatch_action(UiaAction::OpenSettings),
+            NodeId::SettingsBack => self.bridge.dispatch_action(UiaAction::CloseSettings),
+            NodeId::SettingsControl(id) => {
+                self.require_setting_available()?;
+                if !self.setting_kind_is(|kind| matches!(kind, UiaSettingKind::Button)) {
+                    return Err(err_invalid_op());
+                }
+                if !self.bridge.lock_tree().is_enabled(self.id) {
+                    return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+                }
+                self.bridge.dispatch_action(UiaAction::InvokeSetting(id));
+            }
             NodeId::OverflowButton => self.bridge.dispatch_action(UiaAction::OpenOverflow),
             NodeId::HeaderItem(col) => self.bridge.dispatch_action(UiaAction::SortBy(col)),
             NodeId::DiagFindingButton(idx, kind) => self
@@ -1005,6 +1115,44 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
             _ => return Err(err_invalid_op()),
         }
         Ok(())
+    }
+}
+
+impl IToggleProvider_Impl for NodeProvider_Impl {
+    fn Toggle(&self) -> Result<()> {
+        if !self.bridge.is_alive() {
+            return Err(err_not_available());
+        }
+        let NodeId::SettingsControl(id) = self.id else {
+            return Err(err_invalid_op());
+        };
+        let tree = self.bridge.lock_tree();
+        if !tree.setting_available(self.id) {
+            return Err(err_not_available());
+        }
+        if tree.toggle_state(id).is_none() {
+            return Err(err_invalid_op());
+        }
+        if !tree.is_enabled(self.id) {
+            return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
+        }
+        drop(tree);
+        self.bridge.dispatch_action(UiaAction::Toggle(id));
+        Ok(())
+    }
+
+    fn ToggleState(&self) -> Result<ToggleState> {
+        if !self.bridge.is_alive() {
+            return Err(err_not_available());
+        }
+        let NodeId::SettingsControl(id) = self.id else {
+            return Err(err_invalid_op());
+        };
+        match self.bridge.lock_tree().toggle_state(id) {
+            Some(true) => Ok(ToggleState_On),
+            Some(false) => Ok(ToggleState_Off),
+            None => Err(err_invalid_op()),
+        }
     }
 }
 

@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod compact;
 pub mod explorer;
 pub mod ifeo;
+pub mod install;
 pub mod launch;
 pub mod run_task;
 pub mod single_instance;
@@ -14,9 +15,15 @@ pub mod tray;
 
 use crate::strings::wide;
 use std::{
+    ffi::OsString,
     mem::size_of,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::{null, null_mut},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use windows_sys::{
     Win32::{
@@ -26,16 +33,20 @@ use windows_sys::{
             Com::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
             },
+            SystemInformation::GetSystemDirectoryW,
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
         UI::{
             Controls::{
-                TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOGCONFIG,
-                TASKDIALOGCONFIG_0, TD_ERROR_ICON, TD_INFORMATION_ICON, TD_WARNING_ICON,
-                TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialog,
-                TaskDialogIndirect,
+                PFTASKDIALOGCALLBACK, TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS,
+                TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON, TD_INFORMATION_ICON,
+                TD_WARNING_ICON, TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TDN_CREATED, TaskDialogIndirect,
             },
-            WindowsAndMessaging::{IDCANCEL, PostMessageW, WM_APP},
+            WindowsAndMessaging::{
+                BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL, PostMessageW, SWP_NOMOVE,
+                SWP_NOSIZE, SetForegroundWindow, SetWindowPos, WM_APP,
+            },
         },
     },
     core::PCWSTR,
@@ -65,24 +76,54 @@ pub fn is_elevated() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
+/// TaskDialog callback that brings the dialog to the foreground once it exists.
+unsafe extern "system" fn raise_dialog_callback(
+    hwnd: HWND,
+    msg: u32,
+    _wparam: usize,
+    _lparam: isize,
+    _data: isize,
+) -> i32 {
+    if msg == TDN_CREATED as u32 {
+        // SAFETY: `hwnd` is the live TaskDialog window passed by the notification.
+        unsafe {
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+            // The foreground lock may refuse the calls above: a momentary topmost state still
+            // puts the dialog in front of the other windows.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+    0
+}
+
+/// The callback to put in `pfCallback`: an owner-less dialog (one opened by a launch with no
+/// window, e.g. from Windows' "Installed apps") is raised to the foreground so it does not
+/// appear behind other windows; owned dialogs keep the default behavior.
+pub fn raise_if_ownerless(owner: HWND) -> PFTASKDIALOGCALLBACK {
+    owner.is_null().then_some(raise_dialog_callback as _)
+}
+
 /// Displays a simple TaskDialog with an OK button and the chosen system icon.
 pub fn show_task_dialog(owner: HWND, title: &str, instruction: &str, content: &str, icon: PCWSTR) {
     let title = wide(title);
     let instruction = wide(instruction);
     let content = wide(content);
-    // SAFETY: All wide strings are NUL-terminated and live across the synchronous TaskDialog call.
-    unsafe {
-        TaskDialog(
-            owner,
-            null_mut(),
-            title.as_ptr(),
-            instruction.as_ptr(),
-            content.as_ptr(),
-            TDCBF_OK_BUTTON,
-            icon,
-            null_mut(),
-        );
-    }
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_OK_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: icon },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        pfCallback: raise_if_ownerless(owner),
+        ..Default::default()
+    };
+    // SAFETY: `config` and all wide strings are NUL-terminated and live across the synchronous call.
+    unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
 }
 
 pub fn show_info_dialog(owner: HWND, title: &str, instruction: &str, content: &str) {
@@ -126,6 +167,7 @@ pub fn confirm_task_dialog(
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         nDefaultButton: if default_cancel { IDCANCEL } else { CONFIRM_ID },
+        pfCallback: raise_if_ownerless(owner),
         ..Default::default()
     };
     let mut pressed = 0i32;
@@ -174,6 +216,16 @@ pub fn post_error(owner: isize, title: &str, instruction: &str, content: &str) {
     unsafe { PostMessageW(owner as HWND, ASYNC_RESULT, 0, 0) };
 }
 
+/// Posted to the main window when a worker finished (done, cancelled or failed): the
+/// Settings page reads the registry again.
+pub const SETTINGS_REFRESH: u32 = WM_APP + 41;
+
+/// Tells the UI thread that a worker is over. `owner` is the main window handle as an integer.
+pub fn post_settings_refresh(owner: isize) {
+    // SAFETY: The message carries no pointers and posting to a closed window fails.
+    unsafe { PostMessageW(owner as HWND, SETTINGS_REFRESH, 0, 0) };
+}
+
 /// Show the errors queued by worker threads. Called on the UI thread.
 pub fn show_pending_errors(owner: HWND) {
     let errors = ASYNC_ERRORS
@@ -182,6 +234,39 @@ pub fn show_pending_errors(owner: HWND) {
         .unwrap_or_default();
     for error in errors {
         show_error_dialog(owner, &error.title, &error.instruction, &error.content);
+    }
+}
+
+/// `%SystemRoot%\System32`, from the system rather than the environment. Elevated helpers
+/// work from it, so that no folder they may delete is their current directory.
+pub fn system_dir() -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: The buffer is writable for its stated length.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (len > 0 && len < buffer.len()).then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// An elevated change (install, uninstall or the IFEO switch) is running.
+static ELEVATED_WORK: AtomicBool = AtomicBool::new(false);
+
+/// The one elevated change allowed at a time: two helpers at once could each undo what the
+/// other wrote. Dropping it (a panic included) lets the next one start.
+#[must_use]
+pub struct ElevatedWork(());
+
+impl ElevatedWork {
+    /// `None` while another elevated change is running.
+    pub fn try_begin() -> Option<Self> {
+        ELEVATED_WORK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then_some(Self(()))
+    }
+}
+
+impl Drop for ElevatedWork {
+    fn drop(&mut self) {
+        ELEVATED_WORK.store(false, Ordering::Release);
     }
 }
 
@@ -208,5 +293,23 @@ impl Drop for ComGuard {
             // SAFETY: Balances the successful CoInitializeEx call on this thread.
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_elevated_change_at_a_time_and_a_panic_releases_it() {
+        let first = ElevatedWork::try_begin().expect("free at first");
+        // An install and an IFEO toggle share the lock.
+        assert!(ElevatedWork::try_begin().is_none());
+        let result = std::panic::catch_unwind(move || {
+            let _held = first;
+            panic!("flow failed");
+        });
+        assert!(result.is_err());
+        assert!(ElevatedWork::try_begin().is_some());
     }
 }

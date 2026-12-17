@@ -7,7 +7,10 @@ use crate::{
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     view_model::{Column, Mode, Section},
-    views::diagnosis::{ButtonKind, UiaDiagItem},
+    views::{
+        diagnosis::{ButtonKind, UiaDiagItem},
+        settings::{Section as SettingsSection, SettingId},
+    },
 };
 use rtm_core::model::ProcessKey;
 use windows::Win32::UI::Accessibility::{
@@ -16,8 +19,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_CONTROLTYPE_ID, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
     UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
     UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UiaAppendRuntimeId, UiaRect,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UiaAppendRuntimeId, UiaRect,
 };
 
 /// Stable identity for a row in the process table (process/group or section header).
@@ -43,6 +47,7 @@ pub(crate) enum NodeId {
     TabList,
     TabItem(Tab),
     SearchBox,
+    SettingsButton,
     OverflowButton,
     ModeSwitch,
     ModeItem(Mode),
@@ -82,6 +87,15 @@ pub(crate) enum NodeId {
     PaneField(usize),
     PaneList,
     PaneRow(usize),
+    /// The Back button of the Settings page.
+    SettingsBack,
+    /// The section list of the Settings page and its items.
+    SettingsNav,
+    SettingsNavItem(SettingsSection),
+    /// One row's control on the Settings page (toggle, choice, button or status text).
+    SettingsControl(SettingId),
+    /// One segment of a choice control.
+    SettingsSegment(SettingId, u8),
 }
 
 /// Result of hit-testing a client DIP point against [`UiaTree`].
@@ -100,6 +114,8 @@ pub(crate) struct UiaHeaderItem {
     pub(crate) column: Column,
     pub(crate) col_index: usize,
     pub(crate) name: String,
+    /// The plain-language explanation shown as the header tooltip.
+    pub(crate) help: Option<String>,
     pub(crate) rect: Rect,
     pub(crate) offscreen: bool,
 }
@@ -186,6 +202,8 @@ pub(crate) struct UiaPaneItem {
     pub(crate) rect: Rect,
     pub(crate) offscreen: bool,
     pub(crate) selected: bool,
+    /// The explanation of the label, shown as the element's help text.
+    pub(crate) help: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -205,6 +223,52 @@ pub(crate) struct UiaPane {
     pub(crate) list_rect: Rect,
 }
 
+/// What the control of a Settings row is.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum UiaSettingKind {
+    Toggle(bool),
+    /// The segments, each with its label and whether it is the chosen one.
+    Choice(Vec<UiaSegment>),
+    Button,
+    Status,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UiaSegment {
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaSettingNav {
+    pub(crate) section: SettingsSection,
+    pub(crate) name: String,
+    pub(crate) rect: Rect,
+    pub(crate) selected: bool,
+    pub(crate) focused: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UiaSettingRow {
+    pub(crate) id: SettingId,
+    pub(crate) name: String,
+    pub(crate) help: String,
+    pub(crate) kind: UiaSettingKind,
+    /// The control, clipped to the scrolled viewport.
+    pub(crate) rect: Rect,
+    pub(crate) enabled: bool,
+    pub(crate) focused: bool,
+}
+
+/// The Settings page.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UiaSettings {
+    pub(crate) back: Rect,
+    pub(crate) nav: Vec<UiaSettingNav>,
+    pub(crate) rows: Vec<UiaSettingRow>,
+}
+
 /// Immutable snapshot of the window's accessible UI tree. Built only when UIA is active.
 #[derive(Clone, Debug)]
 pub(crate) struct UiaTree {
@@ -214,6 +278,7 @@ pub(crate) struct UiaTree {
     pub(crate) tab: Tab,
     pub(crate) tabs: [(Tab, Rect); Tab::COUNT],
     pub(crate) search_rect: Rect,
+    pub(crate) gear_rect: Rect,
     pub(crate) overflow_rect: Rect,
     pub(crate) status_rect: Rect,
     pub(crate) status_text: String,
@@ -235,6 +300,8 @@ pub(crate) struct UiaTree {
     pub(crate) perf_detail_title: String,
     pub(crate) cpu_toggle: Option<[UiaCpuToggleItem; 2]>,
     pub(crate) perf_figures: Vec<(String, Rect)>,
+    /// The explanation of each figure's label, when it has one; parallel to `perf_figures`.
+    pub(crate) perf_figure_help: Vec<Option<String>>,
     // Compact view
     pub(crate) compact_texts: Vec<(String, Rect)>,
     pub(crate) compact_list_rect: Rect,
@@ -257,6 +324,10 @@ pub(crate) struct UiaTree {
     pub(crate) list_buttons: Vec<UiaListButton>,
     // Details pane (Processes tab)
     pub(crate) pane: Option<UiaPane>,
+    // Settings page
+    pub(crate) settings: UiaSettings,
+    /// The controls of the install card above the view (empty when it is not shown).
+    pub(crate) banner: Vec<UiaSettingRow>,
 }
 
 impl Default for UiaTree {
@@ -268,6 +339,7 @@ impl Default for UiaTree {
             tab: Tab::Processes,
             tabs: Tab::ALL.map(|tab| (tab, Rect::default())),
             search_rect: Rect::default(),
+            gear_rect: Rect::default(),
             overflow_rect: Rect::default(),
             status_rect: Rect::default(),
             status_text: String::new(),
@@ -291,6 +363,7 @@ impl Default for UiaTree {
             perf_detail_title: String::new(),
             cpu_toggle: None,
             perf_figures: Vec::new(),
+            perf_figure_help: Vec::new(),
             compact_texts: Vec::new(),
             compact_list_rect: Rect::default(),
             compact_items: Vec::new(),
@@ -309,6 +382,8 @@ impl Default for UiaTree {
             list_rows: Vec::new(),
             list_buttons: Vec::new(),
             pane: None,
+            settings: UiaSettings::default(),
+            banner: Vec::new(),
         }
     }
 }
@@ -351,10 +426,31 @@ pub(crate) struct TreeDiff {
     pub(crate) diagnosis_structure_changed: bool,
     pub(crate) pane_structure_changed: bool,
     pub(crate) focus_changed: Option<NodeId>,
+    /// Switches (of the Settings page or the install card) whose state changed, with the new one.
+    pub(crate) toggle_changes: Vec<(SettingId, bool)>,
+    /// Segments newly chosen in a choice row of the Settings page.
+    pub(crate) segment_selected: Vec<(SettingId, u8)>,
 }
 
 impl UiaTree {
     pub(crate) fn root_children(&self) -> Vec<NodeId> {
+        let mut children = self.view_root_children();
+        // The install card sits between the top bar and the view.
+        if let Some(index) = children
+            .iter()
+            .position(|&node| node == NodeId::OverflowButton)
+        {
+            children.splice(
+                index + 1..index + 1,
+                self.banner
+                    .iter()
+                    .map(|row| NodeId::SettingsControl(row.id)),
+            );
+        }
+        children
+    }
+
+    fn view_root_children(&self) -> Vec<NodeId> {
         if self.compact_mode {
             let mut children: Vec<NodeId> = (0..self.compact_texts.len())
                 .map(NodeId::CompactText)
@@ -367,6 +463,7 @@ impl UiaTree {
                 let mut children = vec![
                     NodeId::TabList,
                     NodeId::SearchBox,
+                    NodeId::SettingsButton,
                     NodeId::OverflowButton,
                     NodeId::ModeSwitch,
                     NodeId::ProcessTable,
@@ -380,6 +477,7 @@ impl UiaTree {
             Tab::Performance => vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ResourceList,
                 NodeId::PerfDetails,
@@ -389,6 +487,7 @@ impl UiaTree {
                 let mut children = vec![
                     NodeId::TabList,
                     NodeId::SearchBox,
+                    NodeId::SettingsButton,
                     NodeId::OverflowButton,
                     NodeId::DiagTimeline,
                     NodeId::DiagFindings,
@@ -401,9 +500,32 @@ impl UiaTree {
                 children
             }
             Tab::Startup | Tab::Services => {
-                let mut children = vec![NodeId::TabList, NodeId::SearchBox, NodeId::OverflowButton];
+                let mut children = vec![
+                    NodeId::TabList,
+                    NodeId::SearchBox,
+                    NodeId::SettingsButton,
+                    NodeId::OverflowButton,
+                ];
                 children.extend((0..self.list_buttons.len()).map(NodeId::ListButton));
                 children.extend([NodeId::ListView, NodeId::StatusBar]);
+                children
+            }
+            Tab::Settings => {
+                let mut children = vec![
+                    NodeId::TabList,
+                    NodeId::SearchBox,
+                    NodeId::SettingsButton,
+                    NodeId::OverflowButton,
+                    NodeId::SettingsBack,
+                    NodeId::SettingsNav,
+                ];
+                children.extend(
+                    self.settings
+                        .rows
+                        .iter()
+                        .map(|row| NodeId::SettingsControl(row.id)),
+                );
+                children.push(NodeId::StatusBar);
                 children
             }
         }
@@ -472,6 +594,18 @@ impl UiaTree {
                 .map(|item| diag_buttons(item, |kind| NodeId::DiagFindingButton(index, kind)))
                 .unwrap_or_default(),
             NodeId::ListView => (0..self.list_rows.len()).map(NodeId::ListRow).collect(),
+            NodeId::SettingsNav => self
+                .settings
+                .nav
+                .iter()
+                .map(|item| NodeId::SettingsNavItem(item.section))
+                .collect(),
+            NodeId::SettingsControl(id) => match self.setting_row(id).map(|row| &row.kind) {
+                Some(UiaSettingKind::Choice(segments)) => (0..segments.len())
+                    .map(|index| NodeId::SettingsSegment(id, index as u8))
+                    .collect(),
+                _ => Vec::new(),
+            },
             NodeId::PaneGroup => self.pane.as_ref().map_or_else(Vec::new, |pane| {
                 let mut list = vec![NodeId::PaneTabs];
                 list.extend((0..pane.fields.len()).map(NodeId::PaneField));
@@ -507,6 +641,7 @@ impl UiaTree {
         match node {
             NodeId::TabList
             | NodeId::SearchBox
+            | NodeId::SettingsButton
             | NodeId::OverflowButton
             | NodeId::ModeSwitch
             | NodeId::ProcessTable
@@ -523,7 +658,12 @@ impl UiaTree {
             | NodeId::DiagFind
             | NodeId::ListView
             | NodeId::PaneGroup
-            | NodeId::ListButton(_) => None,
+            | NodeId::ListButton(_)
+            | NodeId::SettingsBack
+            | NodeId::SettingsNav
+            | NodeId::SettingsControl(_) => None,
+            NodeId::SettingsNavItem(_) => Some(NodeId::SettingsNav),
+            NodeId::SettingsSegment(id, _) => Some(NodeId::SettingsControl(id)),
             NodeId::ListRow(_) => Some(NodeId::ListView),
             NodeId::PaneTabs | NodeId::PaneField(_) | NodeId::PaneList => Some(NodeId::PaneGroup),
             NodeId::PaneTab(_) => Some(NodeId::PaneTabs),
@@ -600,6 +740,10 @@ impl UiaTree {
         if self.compact_mode {
             return None;
         }
+        // The install card sits above every view but Settings, and its Tab stops come first.
+        if let Some(row) = self.banner.iter().find(|row| row.focused) {
+            return Some(NodeId::SettingsControl(row.id));
+        }
         match self.tab {
             Tab::Processes => {
                 if let Some(row_id) = self.focused_row
@@ -629,6 +773,66 @@ impl UiaTree {
                     .position(|row| row.selected)
                     .map_or(NodeId::ListView, NodeId::ListRow),
             ),
+            Tab::Settings => self
+                .settings
+                .nav
+                .iter()
+                .find(|item| item.focused)
+                .map(|item| NodeId::SettingsNavItem(item.section))
+                .or_else(|| {
+                    self.settings
+                        .rows
+                        .iter()
+                        .find(|row| row.focused)
+                        .map(|row| NodeId::SettingsControl(row.id))
+                }),
+        }
+    }
+
+    /// The control kind of a Settings row or install-card control, which decides its UIA patterns.
+    pub(crate) fn setting_kind(&self, id: SettingId) -> Option<&UiaSettingKind> {
+        self.setting_row(id).map(|row| &row.kind)
+    }
+
+    /// Whether the Settings control or install-card control `node` is on screen now. UI Automation
+    /// actions on a Settings control are refused while another tab is shown.
+    pub(crate) fn setting_available(&self, node: NodeId) -> bool {
+        if let NodeId::SettingsNavItem(_) = node {
+            return !self.compact_mode && self.tab == Tab::Settings;
+        }
+        let (NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _)) = node else {
+            return true;
+        };
+        if self.compact_mode {
+            return false;
+        }
+        if id.is_offer() {
+            self.banner.iter().any(|row| row.id == id)
+        } else {
+            self.tab == Tab::Settings && self.settings.rows.iter().any(|row| row.id == id)
+        }
+    }
+
+    fn setting_row(&self, id: SettingId) -> Option<&UiaSettingRow> {
+        self.settings
+            .rows
+            .iter()
+            .chain(&self.banner)
+            .find(|row| row.id == id)
+    }
+
+    /// The state of a toggle row (`None` for any other kind of row).
+    pub(crate) fn toggle_state(&self, id: SettingId) -> Option<bool> {
+        match self.setting_row(id)?.kind {
+            UiaSettingKind::Toggle(on) => Some(on),
+            _ => None,
+        }
+    }
+
+    fn segment(&self, id: SettingId, index: u8) -> Option<&UiaSegment> {
+        match &self.setting_row(id)?.kind {
+            UiaSettingKind::Choice(segments) => segments.get(usize::from(index)),
+            _ => None,
         }
     }
 
@@ -658,11 +862,19 @@ impl UiaTree {
                 return HitResult::Node(NodeId::TabItem(tab));
             }
         }
+        if self.gear_rect.contains(point) {
+            return HitResult::Node(NodeId::SettingsButton);
+        }
         if self.overflow_rect.contains(point) {
             return HitResult::Node(NodeId::OverflowButton);
         }
         if self.status_rect.contains(point) {
             return HitResult::Node(NodeId::StatusBar);
+        }
+        for row in &self.banner {
+            if row.rect.contains(point) {
+                return HitResult::Node(NodeId::SettingsControl(row.id));
+            }
         }
 
         match self.tab {
@@ -791,6 +1003,27 @@ impl UiaTree {
                     return HitResult::Node(NodeId::ListView);
                 }
             }
+            Tab::Settings => {
+                if self.settings.back.contains(point) {
+                    return HitResult::Node(NodeId::SettingsBack);
+                }
+                for item in &self.settings.nav {
+                    if item.rect.contains(point) {
+                        return HitResult::Node(NodeId::SettingsNavItem(item.section));
+                    }
+                }
+                for row in &self.settings.rows {
+                    if !row.rect.contains(point) {
+                        continue;
+                    }
+                    if let UiaSettingKind::Choice(segments) = &row.kind
+                        && let Some(index) = segments.iter().position(|s| s.rect.contains(point))
+                    {
+                        return HitResult::Node(NodeId::SettingsSegment(row.id, index as u8));
+                    }
+                    return HitResult::Node(NodeId::SettingsControl(row.id));
+                }
+            }
         }
         HitResult::Root
     }
@@ -819,7 +1052,7 @@ impl UiaTree {
             | NodeId::DiagBrowse
             | NodeId::DiagFind => UIA_ButtonControlTypeId,
             NodeId::SearchBox => windows::Win32::UI::Accessibility::UIA_EditControlTypeId,
-            NodeId::OverflowButton => UIA_ButtonControlTypeId,
+            NodeId::SettingsButton | NodeId::OverflowButton => UIA_ButtonControlTypeId,
             NodeId::ProcessTable => UIA_DataGridControlTypeId,
             NodeId::TableHeader => UIA_HeaderControlTypeId,
             NodeId::HeaderItem(_) => UIA_HeaderItemControlTypeId,
@@ -832,6 +1065,15 @@ impl UiaTree {
             NodeId::ResourceList | NodeId::CompactList => UIA_ListControlTypeId,
             NodeId::ResourceItem(_) | NodeId::CompactItem(_) => UIA_ListItemControlTypeId,
             NodeId::PerfDetails => UIA_GroupControlTypeId,
+            NodeId::SettingsBack => UIA_ButtonControlTypeId,
+            NodeId::SettingsNav => UIA_ListControlTypeId,
+            NodeId::SettingsNavItem(_) => UIA_ListItemControlTypeId,
+            NodeId::SettingsSegment(..) => UIA_RadioButtonControlTypeId,
+            NodeId::SettingsControl(id) => match self.setting_row(id).map(|row| &row.kind) {
+                Some(UiaSettingKind::Choice(_)) => UIA_GroupControlTypeId,
+                Some(UiaSettingKind::Status) => UIA_TextControlTypeId,
+                _ => UIA_ButtonControlTypeId,
+            },
         }
     }
 
@@ -847,6 +1089,9 @@ impl UiaTree {
             NodeId::TabItem(Tab::Diagnosis) => lang.get(Key::Diagnosis).to_owned(),
             NodeId::TabItem(Tab::Startup) => lang.get(Key::Startup).to_owned(),
             NodeId::TabItem(Tab::Services) => lang.get(Key::Services).to_owned(),
+            NodeId::TabItem(Tab::Settings) | NodeId::SettingsButton => {
+                lang.get(Key::UiaSettings).to_owned()
+            }
             NodeId::ListView => self.list_title.clone(),
             NodeId::PaneGroup => self
                 .pane
@@ -981,6 +1226,23 @@ impl UiaTree {
                 .unwrap_or_default(),
             NodeId::DiagBrowse => lang.get(Key::Browse).to_owned(),
             NodeId::DiagFind => lang.get(Key::WhoFind).to_owned(),
+            NodeId::SettingsBack => lang.get(Key::Back).to_owned(),
+            NodeId::SettingsNav => lang.get(Key::SettingsTitle).to_owned(),
+            NodeId::SettingsNavItem(section) => self
+                .settings
+                .nav
+                .iter()
+                .find(|item| item.section == section)
+                .map(|item| item.name.clone())
+                .unwrap_or_default(),
+            NodeId::SettingsControl(id) => self
+                .setting_row(id)
+                .map(|row| row.name.clone())
+                .unwrap_or_default(),
+            NodeId::SettingsSegment(id, index) => self
+                .segment(id, index)
+                .map(|segment| segment.name.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -990,6 +1252,12 @@ impl UiaTree {
             NodeId::DiagFinding(index) => self.diag_findings.get(index).map(|i| i.help.clone()),
             NodeId::DiagResult(index) => self.diag_results.get(index).map(|i| i.help.clone()),
             NodeId::ListRow(index) => self.list_rows.get(index).map(|row| row.help.clone()),
+            NodeId::SettingsControl(id) => self.setting_row(id).map(|row| row.help.clone()),
+            NodeId::HeaderItem(col) => self.header_by_column(col)?.help.clone(),
+            NodeId::PerfFigure(index) => self.perf_figure_help.get(index)?.clone(),
+            NodeId::PaneField(index) => self.pane.as_ref()?.fields.get(index)?.help.clone(),
+            NodeId::DiagTimeline => Some(self.language.get(Key::HelpDiagTimeline).to_owned()),
+            NodeId::DiagFind => Some(self.language.get(Key::HelpDiagWhoBar).to_owned()),
             _ => None,
         }
     }
@@ -1002,6 +1270,8 @@ impl UiaTree {
             NodeId::TabItem(Tab::Diagnosis) => "TabDiagnosis".to_owned(),
             NodeId::TabItem(Tab::Startup) => "TabStartup".to_owned(),
             NodeId::TabItem(Tab::Services) => "TabServices".to_owned(),
+            NodeId::TabItem(Tab::Settings) => "TabSettings".to_owned(),
+            NodeId::SettingsButton => "SettingsButton".to_owned(),
             NodeId::ListView => "ListView".to_owned(),
             NodeId::PaneGroup => "DetailsPane".to_owned(),
             NodeId::PaneTabs => "DetailsTabs".to_owned(),
@@ -1045,6 +1315,11 @@ impl UiaTree {
             }
             NodeId::DiagBrowse => "WhoBrowse".to_owned(),
             NodeId::DiagFind => "WhoFindPort".to_owned(),
+            NodeId::SettingsBack => "SettingsBack".to_owned(),
+            NodeId::SettingsNav => "SettingsNav".to_owned(),
+            NodeId::SettingsNavItem(section) => format!("SettingsNav_{section:?}"),
+            NodeId::SettingsControl(id) => format!("Setting_{id:?}"),
+            NodeId::SettingsSegment(id, index) => format!("Setting_{id:?}_{index}"),
         }
     }
 
@@ -1097,6 +1372,7 @@ impl UiaTree {
                 .find(|&&(t, _)| t == tab)
                 .map_or(Rect::default(), |&(_, rect)| rect),
             NodeId::SearchBox => self.search_rect,
+            NodeId::SettingsButton => self.gear_rect,
             NodeId::OverflowButton => self.overflow_rect,
             NodeId::ModeSwitch => union_rect(
                 union_rect(self.mode_segments[0].1, self.mode_segments[1].1),
@@ -1171,6 +1447,26 @@ impl UiaTree {
                 .unwrap_or_default(),
             NodeId::DiagBrowse => self.diag_browse_rect,
             NodeId::DiagFind => self.diag_find_rect,
+            NodeId::SettingsBack => self.settings.back,
+            NodeId::SettingsNav => self
+                .settings
+                .nav
+                .iter()
+                .map(|item| item.rect)
+                .reduce(union_rect)
+                .unwrap_or_default(),
+            NodeId::SettingsNavItem(section) => self
+                .settings
+                .nav
+                .iter()
+                .find(|item| item.section == section)
+                .map_or(Rect::default(), |item| item.rect),
+            NodeId::SettingsControl(id) => {
+                self.setting_row(id).map_or(Rect::default(), |row| row.rect)
+            }
+            NodeId::SettingsSegment(id, index) => self
+                .segment(id, index)
+                .map_or(Rect::default(), |segment| segment.rect),
         }
     }
 
@@ -1203,11 +1499,19 @@ impl UiaTree {
                 .list_buttons
                 .get(index)
                 .is_none_or(|button| button.enabled),
+            NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _) => {
+                self.setting_row(id).is_none_or(|row| row.enabled)
+            }
             _ => true,
         }
     }
 
     pub(crate) fn is_keyboard_focusable(&self, node: NodeId) -> bool {
+        if let NodeId::SettingsControl(id) = node {
+            return self
+                .setting_row(id)
+                .is_some_and(|row| row.enabled && row.kind != UiaSettingKind::Status);
+        }
         matches!(
             node,
             NodeId::TabItem(_)
@@ -1228,6 +1532,7 @@ impl UiaTree {
                 | NodeId::ListRow(_)
                 | NodeId::ListButton(_)
                 | NodeId::PaneTab(_)
+                | NodeId::SettingsNavItem(_)
         )
     }
 
@@ -1235,6 +1540,14 @@ impl UiaTree {
         match node {
             NodeId::TabItem(tab) => self.tab == tab,
             NodeId::ModeItem(mode) => self.mode == mode,
+            NodeId::SettingsNavItem(section) => self
+                .settings
+                .nav
+                .iter()
+                .any(|item| item.section == section && item.selected),
+            NodeId::SettingsSegment(id, index) => self
+                .segment(id, index)
+                .is_some_and(|segment| segment.selected),
             NodeId::ProcessRow(row_id) => self
                 .visible_row(row_id)
                 .map(|r| r.selected)
@@ -1357,6 +1670,13 @@ pub(crate) fn runtime_id(node: NodeId) -> Vec<i32> {
         NodeId::TabItem(Tab::Diagnosis) => vec![prefix, 2, 2],
         NodeId::TabItem(Tab::Startup) => vec![prefix, 2, 3],
         NodeId::TabItem(Tab::Services) => vec![prefix, 2, 4],
+        NodeId::TabItem(Tab::Settings) => vec![prefix, 2, 5],
+        NodeId::SettingsButton => vec![prefix, 43],
+        NodeId::SettingsBack => vec![prefix, 44],
+        NodeId::SettingsNav => vec![prefix, 45],
+        NodeId::SettingsNavItem(section) => vec![prefix, 46, section as i32],
+        NodeId::SettingsControl(id) => vec![prefix, 47, id as i32],
+        NodeId::SettingsSegment(id, index) => vec![prefix, 48, id as i32, i32::from(index)],
         NodeId::ListView => vec![prefix, 34],
         NodeId::ListRow(idx) => vec![prefix, 35, idx as i32],
         NodeId::ListButton(idx) => vec![prefix, 36, idx as i32],
@@ -1479,7 +1799,10 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
 pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool) -> TreeDiff {
     let mut diff = TreeDiff::default();
 
-    if old.compact_mode != new.compact_mode || old.tab != new.tab {
+    if old.compact_mode != new.compact_mode
+        || old.tab != new.tab
+        || old.banner.len() != new.banner.len()
+    {
         diff.root_structure_changed = true;
     }
     if !new.compact_mode && old.tab != new.tab {
@@ -1589,6 +1912,34 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
         diff.pane_structure_changed = true;
     }
 
+    let old_rows: std::collections::HashMap<SettingId, &UiaSettingRow> = old
+        .settings
+        .rows
+        .iter()
+        .chain(&old.banner)
+        .map(|row| (row.id, row))
+        .collect();
+    for new_row in new.settings.rows.iter().chain(&new.banner) {
+        let Some(old_row) = old_rows.get(&new_row.id) else {
+            continue;
+        };
+        match (&old_row.kind, &new_row.kind) {
+            (UiaSettingKind::Toggle(was), UiaSettingKind::Toggle(now)) if was != now => {
+                diff.toggle_changes.push((new_row.id, *now));
+            }
+            (UiaSettingKind::Choice(was), UiaSettingKind::Choice(now)) => {
+                let chosen = |segments: &[UiaSegment]| segments.iter().position(|s| s.selected);
+                if let Some(index) = chosen(now)
+                    && chosen(was) != Some(index)
+                    && was.len() == now.len()
+                {
+                    diff.segment_selected.push((new_row.id, index as u8));
+                }
+            }
+            _ => {}
+        }
+    }
+
     if main_window_focused {
         let old_focus = old.focused_node();
         let new_focus = new.focused_node();
@@ -1684,6 +2035,7 @@ mod tests {
                     column: Column::Name,
                     col_index: 0,
                     name: "Name".to_owned(),
+                    help: None,
                     rect: Rect::new(0.0, 86.0, 300.0, 114.0),
                     offscreen: false,
                 },
@@ -1691,6 +2043,7 @@ mod tests {
                     column: Column::Cpu,
                     col_index: 1,
                     name: "CPU 12%".to_owned(),
+                    help: None,
                     rect: Rect::new(300.0, 86.0, 400.0, 114.0),
                     offscreen: false,
                 },
@@ -1794,6 +2147,7 @@ mod tests {
             vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ModeSwitch,
                 NodeId::ProcessTable,
@@ -1803,6 +2157,10 @@ mod tests {
         assert_eq!(tree.next_sibling(NodeId::TabList), Some(NodeId::SearchBox));
         assert_eq!(
             tree.next_sibling(NodeId::SearchBox),
+            Some(NodeId::SettingsButton)
+        );
+        assert_eq!(
+            tree.next_sibling(NodeId::SettingsButton),
             Some(NodeId::OverflowButton)
         );
         assert_eq!(
@@ -1820,6 +2178,26 @@ mod tests {
                 Column::Cpu
             )),
             Some(NodeId::ProcessRow(RowId::Process(sample_key(10))))
+        );
+    }
+
+    #[test]
+    fn settings_button_is_a_named_invokable_button() {
+        let mut tree = sample_tree();
+        tree.gear_rect = Rect::new(1042.0, 8.0, 1050.0, 36.0);
+        assert_eq!(
+            tree.hit_test(Point { x: 1046.0, y: 20.0 }),
+            HitResult::Node(NodeId::SettingsButton)
+        );
+        assert_eq!(
+            tree.control_type(NodeId::SettingsButton),
+            UIA_ButtonControlTypeId
+        );
+        assert_eq!(tree.automation_id(NodeId::SettingsButton), "SettingsButton");
+        assert!(!tree.name(NodeId::SettingsButton).is_empty());
+        assert_ne!(
+            runtime_id(NodeId::SettingsButton),
+            runtime_id(NodeId::OverflowButton)
         );
     }
 
@@ -1969,6 +2347,7 @@ mod tests {
             vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ResourceList,
                 NodeId::PerfDetails,
@@ -2034,6 +2413,7 @@ mod tests {
             rect: Rect::new(0.0, top, 1100.0, top + 22.0),
             offscreen: false,
             selected: false,
+            help: None,
         };
         UiaPane {
             name: "rtm.exe (PID 1)".to_owned(),
@@ -2115,6 +2495,7 @@ mod tests {
                 rect: Rect::new(0.0, 520.0, 1100.0, 542.0),
                 offscreen: false,
                 selected: true,
+                help: None,
             }],
         });
         tree.pane = Some(pane);
@@ -2173,5 +2554,323 @@ mod tests {
             tree.name(NodeId::DiagResultButton(1, ButtonKind::Show)),
             tree.name(NodeId::DiagResultButton(0, ButtonKind::Show))
         );
+    }
+
+    fn settings_tree() -> UiaTree {
+        use crate::views::{
+            View,
+            settings::{SettingsState, SettingsView},
+        };
+        let mut view = SettingsView::default();
+        view.set_state(SettingsState {
+            always_on_top: true,
+            ..SettingsState::default()
+        });
+        view.layout(Rect::new(0.0, 0.0, 900.0, 5000.0), Dpi::new(96));
+        UiaTree {
+            language: Language::English,
+            tab: Tab::Settings,
+            settings: view.uia(Language::English),
+            ..UiaTree::default()
+        }
+    }
+
+    #[test]
+    fn header_items_expose_their_help_text() {
+        let mut tree = sample_tree();
+        tree.headers[1].help = Some("Explained".to_owned());
+        assert_eq!(
+            tree.help_text(NodeId::HeaderItem(Column::Cpu)).as_deref(),
+            Some("Explained")
+        );
+        assert_eq!(tree.help_text(NodeId::HeaderItem(Column::Name)), None);
+    }
+
+    #[test]
+    fn settings_nodes_expose_name_and_help_text() {
+        let tree = settings_tree();
+        let node = NodeId::SettingsControl(SettingId::AlwaysOnTop);
+        assert_eq!(tree.name(node), Language::English.get(Key::AlwaysOnTop));
+        assert_eq!(
+            tree.help_text(node).as_deref(),
+            Some(Language::English.get(Key::SettingAlwaysOnTopDesc))
+        );
+        assert_eq!(tree.control_type(node), UIA_ButtonControlTypeId);
+        assert_eq!(tree.toggle_state(SettingId::AlwaysOnTop), Some(true));
+        assert_eq!(tree.toggle_state(SettingId::CompactMode), Some(false));
+        assert_eq!(tree.toggle_state(SettingId::Theme), None);
+        assert!(tree.root_children().contains(&NodeId::SettingsBack));
+        assert!(tree.root_children().contains(&node));
+    }
+
+    #[test]
+    fn install_card_controls_sit_after_the_top_bar() {
+        use crate::{install_banner::InstallBanner, integration::install::Offer};
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(Rect::new(0.0, 60.0, 900.0, 700.0), Dpi::new(96));
+        let mut tree = UiaTree {
+            language: Language::English,
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        let install = NodeId::SettingsControl(SettingId::OfferInstall);
+        let children = tree.root_children();
+        let overflow = children
+            .iter()
+            .position(|&node| node == NodeId::OverflowButton)
+            .unwrap();
+        assert_eq!(
+            children[overflow + 1],
+            NodeId::SettingsControl(SettingId::OfferReplaceTm)
+        );
+        assert!(children.contains(&install));
+        assert_eq!(
+            tree.name(install),
+            Language::English.get(Key::InstallButton)
+        );
+        assert!(tree.help_text(install).is_some_and(|help| !help.is_empty()));
+        assert_eq!(tree.toggle_state(SettingId::OfferStartMenu), Some(true));
+        assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(false));
+        // The switches are Toggle controls and the buttons Invoke controls (providers key on this).
+        assert!(matches!(
+            tree.setting_kind(SettingId::OfferStartMenu),
+            Some(UiaSettingKind::Toggle(true))
+        ));
+        assert!(matches!(
+            tree.setting_kind(SettingId::OfferReplaceTm),
+            Some(UiaSettingKind::Toggle(false))
+        ));
+        assert_eq!(
+            tree.setting_kind(SettingId::OfferInstall),
+            Some(&UiaSettingKind::Button)
+        );
+        assert_eq!(
+            tree.setting_kind(SettingId::OfferDismiss),
+            Some(&UiaSettingKind::Button)
+        );
+        // The card's controls are Tab stops, so UIA offers keyboard focus.
+        assert!(tree.is_keyboard_focusable(install));
+        assert!(tree.is_keyboard_focusable(NodeId::SettingsControl(SettingId::OfferStartMenu)));
+        // Unfocused, the table keeps the focus; a focused control of the card takes it.
+        assert_eq!(tree.focused_node(), Some(NodeId::ProcessTable));
+        tree.banner[1].focused = true;
+        assert_eq!(
+            tree.focused_node(),
+            Some(NodeId::SettingsControl(SettingId::OfferAutostart))
+        );
+        assert_eq!(
+            diff_trees(&UiaTree::default(), &tree, true).focus_changed,
+            Some(NodeId::SettingsControl(SettingId::OfferAutostart))
+        );
+        tree.banner[1].focused = false;
+        // Gone with the card.
+        let old = tree.clone();
+        tree.banner.clear();
+        assert!(!tree.root_children().contains(&install));
+        assert!(diff_trees(&old, &tree, true).root_structure_changed);
+    }
+
+    #[test]
+    fn settings_value_changes_raise_toggle_and_selection_events() {
+        let old = settings_tree();
+        let mut new = old.clone();
+        for row in &mut new.settings.rows {
+            match (&row.id, &mut row.kind) {
+                (SettingId::AlwaysOnTop, UiaSettingKind::Toggle(on)) => *on = !*on,
+                (SettingId::Theme, UiaSettingKind::Choice(segments)) => {
+                    let chosen = segments.iter().position(|s| s.selected).unwrap();
+                    segments[chosen].selected = false;
+                    segments[(chosen + 1) % 3].selected = true;
+                }
+                _ => {}
+            }
+        }
+        let diff = diff_trees(&old, &new, true);
+        assert_eq!(diff.toggle_changes, vec![(SettingId::AlwaysOnTop, false)]);
+        let chosen = new.settings.rows.iter().find(|r| r.id == SettingId::Theme);
+        let Some(UiaSettingKind::Choice(segments)) = chosen.map(|r| &r.kind) else {
+            panic!("theme is a choice");
+        };
+        let index = segments.iter().position(|s| s.selected).unwrap() as u8;
+        assert_eq!(diff.segment_selected, vec![(SettingId::Theme, index)]);
+        // Nothing changed: nothing raised.
+        let same = diff_trees(&old, &old, true);
+        assert!(same.toggle_changes.is_empty() && same.segment_selected.is_empty());
+    }
+
+    #[test]
+    fn a_shifting_row_list_does_not_hide_a_toggle_change() {
+        let old = settings_tree();
+        let mut new = old.clone();
+        // A row appears at the top (the list shifts) and a switch flips in the same sync.
+        let first = new.settings.rows.remove(0);
+        new.settings.rows.push(first);
+        let flipped = new
+            .settings
+            .rows
+            .iter_mut()
+            .find(|row| row.id == SettingId::AlwaysOnTop)
+            .unwrap();
+        let UiaSettingKind::Toggle(on) = &mut flipped.kind else {
+            panic!("always on top is a switch");
+        };
+        *on = !*on;
+        let now = *on;
+        assert_eq!(
+            diff_trees(&old, &new, true).toggle_changes,
+            vec![(SettingId::AlwaysOnTop, now)]
+        );
+    }
+
+    #[test]
+    fn install_card_switch_changes_raise_toggle_events() {
+        use crate::{install_banner::InstallBanner, integration::install::Offer};
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(Rect::new(0.0, 60.0, 900.0, 700.0), Dpi::new(96));
+        let old = UiaTree {
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        banner.activate_id(SettingId::OfferAutostart);
+        let new = UiaTree {
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        let now = new.toggle_state(SettingId::OfferAutostart).unwrap();
+        assert_eq!(
+            diff_trees(&old, &new, true).toggle_changes,
+            vec![(SettingId::OfferAutostart, now)]
+        );
+    }
+
+    #[test]
+    fn settings_actions_are_refused_unless_the_page_is_shown() {
+        let tree = settings_tree();
+        let toggle = NodeId::SettingsControl(SettingId::AlwaysOnTop);
+        let segment = NodeId::SettingsSegment(SettingId::Theme, 1);
+        let nav = NodeId::SettingsNavItem(SettingsSection::General);
+        for node in [toggle, segment, nav] {
+            assert!(tree.setting_available(node));
+        }
+        // Another tab (the page's rows are then not even built), or compact mode.
+        let mut elsewhere = tree.clone();
+        elsewhere.tab = Tab::Processes;
+        let mut compact = tree.clone();
+        compact.compact_mode = true;
+        for hidden in [elsewhere, compact] {
+            for node in [toggle, segment, nav] {
+                assert!(!hidden.setting_available(node));
+            }
+        }
+        let mut stale = tree.clone();
+        stale.settings = UiaSettings::default();
+        assert!(!stale.setting_available(toggle));
+        // Controls of the card follow the card, not the tab.
+        let offer = NodeId::SettingsControl(SettingId::OfferInstall);
+        assert!(!tree.setting_available(offer));
+        // Other nodes are never refused here.
+        assert!(tree.setting_available(NodeId::ProcessTable));
+    }
+
+    #[test]
+    fn settings_navigation_lists_every_section() {
+        let tree = settings_tree();
+        let items = tree.children(NodeId::SettingsNav);
+        assert_eq!(items.len(), 6);
+        assert_eq!(tree.control_type(items[0]), UIA_ListItemControlTypeId);
+        assert!(tree.is_selected(items[0]));
+        assert!(!tree.is_selected(items[1]));
+        assert_eq!(tree.parent(items[2]), Some(NodeId::SettingsNav));
+    }
+
+    #[test]
+    fn settings_theme_choice_exposes_three_radio_segments() {
+        let tree = settings_tree();
+        let theme = NodeId::SettingsControl(SettingId::Theme);
+        let segments = tree.children(theme);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            tree.control_type(segments[0]),
+            windows::Win32::UI::Accessibility::UIA_RadioButtonControlTypeId
+        );
+        assert!(tree.is_selected(segments[0]));
+        assert!(!tree.is_selected(segments[1]));
+        assert_eq!(tree.parent(segments[1]), Some(theme));
+    }
+
+    #[test]
+    fn settings_status_rows_carry_their_text_in_the_name() {
+        let tree = settings_tree();
+        let version = NodeId::SettingsControl(SettingId::AboutVersion);
+        assert_eq!(tree.control_type(version), UIA_TextControlTypeId);
+        assert!(
+            tree.name(version)
+                .ends_with(crate::integration::about::APP_VERSION)
+        );
+        assert!(tree.help_text(version).is_some());
+    }
+
+    #[test]
+    fn settings_nodes_have_unique_runtime_ids() {
+        let tree = settings_tree();
+        let mut nodes = vec![NodeId::SettingsBack, NodeId::SettingsNav];
+        nodes.extend(tree.children(NodeId::SettingsNav));
+        for id in tree.root_children() {
+            if matches!(id, NodeId::SettingsControl(_)) {
+                nodes.push(id);
+                nodes.extend(tree.children(id));
+            }
+        }
+        let ids: HashSet<Vec<i32>> = nodes.iter().copied().map(runtime_id).collect();
+        assert_eq!(ids.len(), nodes.len());
+    }
+
+    #[test]
+    fn settings_hit_test_finds_back_and_controls() {
+        let tree = settings_tree();
+        let back = tree.settings.back;
+        let centre = |r: Rect| Point {
+            x: (r.left + r.right) / 2.0,
+            y: (r.top + r.bottom) / 2.0,
+        };
+        assert_eq!(
+            tree.hit_test(centre(back)),
+            HitResult::Node(NodeId::SettingsBack)
+        );
+        let theme = NodeId::SettingsControl(SettingId::Theme);
+        let segment = tree.children(theme)[1];
+        assert_eq!(
+            tree.hit_test(centre(tree.dip_rect(segment))),
+            HitResult::Node(segment)
+        );
+        let toggle = NodeId::SettingsControl(SettingId::AlwaysOnTop);
+        assert_eq!(
+            tree.hit_test(centre(tree.dip_rect(toggle))),
+            HitResult::Node(toggle)
+        );
+    }
+
+    #[test]
+    fn figures_and_pane_fields_expose_help_text() {
+        let mut tree = UiaTree {
+            perf_figures: vec![
+                ("Speed: 3 GHz".to_owned(), Rect::default()),
+                ("Utilization: 1%".to_owned(), Rect::default()),
+            ],
+            perf_figure_help: vec![Some("Explained".to_owned()), None],
+            language: Language::English,
+            ..UiaTree::default()
+        };
+        assert_eq!(
+            tree.help_text(NodeId::PerfFigure(0)).as_deref(),
+            Some("Explained")
+        );
+        assert_eq!(tree.help_text(NodeId::PerfFigure(1)), None);
+        assert_eq!(tree.help_text(NodeId::PerfFigure(5)), None);
+        assert!(tree.help_text(NodeId::DiagTimeline).is_some());
+        tree.pane = Some(sample_pane());
+        assert_eq!(tree.help_text(NodeId::PaneField(0)), None);
     }
 }

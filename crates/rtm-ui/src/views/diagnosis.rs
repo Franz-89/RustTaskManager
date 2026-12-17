@@ -15,6 +15,7 @@ use crate::{
     strings::{Key, Language},
     table::{Capture, Modifiers, MouseEvent, PaintContext, Response},
     theme::{Color, Theme},
+    tooltip::{Badges, HelpTarget},
     who::{WhoRow, WhoState},
 };
 use rtm_core::{
@@ -62,6 +63,8 @@ const BLOCK_ROWS: usize = 5;
 const BLOCK_HEADER: f32 = 24.0;
 const LINE_HEIGHT: f32 = 18.0;
 const PORT_WIDTH: f32 = 84.0;
+/// Room the edit keeps on each side of its text: the cell padding and the edit's own inset.
+const CUE_MARGIN: f32 = crate::metrics::CELL_PAD + 2.0;
 const FIELD_HEIGHT: f32 = 28.0;
 const SPLIT_FRACTION: f32 = 0.55;
 const MIN_FINDINGS_WIDTH: f32 = 320.0;
@@ -364,6 +367,9 @@ struct Widths {
     handles: f32,
     browse: f32,
     port_label: f32,
+    /// The full hint of the search field.
+    cue: f32,
+    cue_short: f32,
     find: f32,
     show: f32,
     end: f32,
@@ -373,10 +379,12 @@ struct Widths {
 impl Default for Widths {
     fn default() -> Self {
         Self {
-            who_label: 80.0,
+            who_label: 98.0,
             handles: 96.0,
             browse: 84.0,
             port_label: 32.0,
+            cue: 0.0,
+            cue_short: 0.0,
             find: 56.0,
             show: 56.0,
             end: 76.0,
@@ -414,6 +422,7 @@ pub struct DiagnosisView {
     dragging: bool,
     findings_scroll: f32,
     details_scroll: f32,
+    badges: Badges,
 }
 
 impl DiagnosisView {
@@ -440,12 +449,14 @@ impl DiagnosisView {
             dragging: false,
             findings_scroll: 0.0,
             details_scroll: 0.0,
+            badges: Badges::default(),
         }
     }
 
     pub fn measure_controls(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
         let pad = 24.0;
-        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)? + 8.0;
+        // Room after the text for its info badge (4 DIP gap and 14 DIP circle).
+        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)? + 8.0 + 18.0;
         let port_label = gfx.measure(language.get(Key::WhoPort), TextStyle::Body)?;
         let mut button =
             |key| -> Result<f32> { Ok(gfx.measure(language.get(key), TextStyle::Body)? + pad) };
@@ -454,6 +465,8 @@ impl DiagnosisView {
             handles: button(Key::HandlesFind)?,
             browse: button(Key::Browse)?,
             port_label,
+            cue: button(Key::HandlesFieldCue)? - pad,
+            cue_short: button(Key::HandlesFieldCueShort)? - pad,
             find: button(Key::WhoFind)?,
             show: button(Key::DiagShow)?,
             end: button(Key::DiagEndTask)?.max(button(Key::HandlesCloseAction)?),
@@ -491,6 +504,19 @@ impl DiagnosisView {
     /// Where the port field goes.
     pub(crate) fn port_rect(&self) -> Rect {
         self.layout.port
+    }
+
+    /// The hint of the search field: the full one when it fits, a shorter one in a narrow window.
+    pub(crate) fn drop_cue(&self) -> Option<Key> {
+        // The edit keeps a margin on both sides of its text.
+        let room = self.layout.drop_zone.width() - 2.0 * CUE_MARGIN;
+        if self.widths.cue <= room {
+            Some(Key::HandlesFieldCue)
+        } else if self.widths.cue_short <= room {
+            Some(Key::HandlesFieldCueShort)
+        } else {
+            None
+        }
     }
 
     /// Where the file / handle search text field goes.
@@ -776,6 +802,12 @@ impl DiagnosisView {
 
     // --- cursor -----------------------------------------------------------------------
 
+    /// Where the clock of the cursor (and its "live" note) is drawn.
+    fn live_rect(&self) -> Rect {
+        let title = self.layout.title;
+        Rect::new(title.right - 220.0, title.top, title.right, title.bottom)
+    }
+
     fn axis(&self, history: &SystemHistory) -> Option<Axis> {
         let first = history.time_ms(history.first_seq())?;
         let last = history.time_ms(history.last_seq()?)?;
@@ -926,9 +958,15 @@ impl DiagnosisView {
                 let copy =
                     diagnosis_text::finding_copy(finding, now, context.language, context.numbers);
                 let rect = crate::uia::clip_rect(self.card_rect(index), body);
+                let help = match diagnosis_text::finding_title_help(&finding.kind) {
+                    Some((_, explanation)) => {
+                        format!("{} {}", copy.help, context.language.get(explanation))
+                    }
+                    None => copy.help,
+                };
                 UiaDiagItem {
                     name: copy.title,
-                    help: copy.help,
+                    help,
                     offscreen: rect.height() <= 0.0,
                     rect,
                     selected: self.selected == Some(finding.id),
@@ -1181,6 +1219,14 @@ impl DiagnosisView {
             )
         );
         gfx.text(&title, l.title, TextStyle::Section, theme.text)?;
+        self.badges.paint(
+            gfx,
+            context,
+            l.title,
+            &title,
+            TextStyle::Section,
+            (Key::DiagTimeline, Key::HelpDiagTimeline),
+        )?;
         let Some((axis, seq)) = axis.zip(seq) else {
             return gfx.text(
                 lang.get(Key::DiagWaiting),
@@ -1199,17 +1245,7 @@ impl DiagnosisView {
         } else {
             local_clock(cursor_ms, true)
         };
-        gfx.text(
-            &live,
-            Rect::new(
-                l.title.right - 220.0,
-                l.title.top,
-                l.title.right,
-                l.title.bottom,
-            ),
-            TextStyle::Numeric,
-            theme.text,
-        )?;
+        gfx.text(&live, self.live_rect(), TextStyle::Numeric, theme.text)?;
 
         let rows = RowContext::new(self.snapshot.as_deref());
         let width = l.graph_right - l.graph_left;
@@ -1427,14 +1463,15 @@ impl DiagnosisView {
                     &[("time", &local_clock(time, false))],
                 );
                 let since_width = 120.0;
+                let title_rect = Rect::new(
+                    card.left + CARD_TEXT_LEFT,
+                    card.top + 6.0,
+                    card.right - since_width - PAD - 4.0,
+                    card.top + 26.0,
+                );
                 gfx.text(
                     &title,
-                    Rect::new(
-                        card.left + CARD_TEXT_LEFT,
-                        card.top + 6.0,
-                        card.right - since_width - PAD - 4.0,
-                        card.top + 26.0,
-                    ),
+                    title_rect,
                     TextStyle::Header,
                     if resolved {
                         theme.secondary
@@ -1442,6 +1479,16 @@ impl DiagnosisView {
                         theme.text
                     },
                 )?;
+                if let Some(explained) = diagnosis_text::finding_title_help(&finding.kind) {
+                    self.badges.paint(
+                        gfx,
+                        context,
+                        title_rect,
+                        &title,
+                        TextStyle::Header,
+                        explained,
+                    )?;
+                }
                 gfx.text(
                     &since,
                     Rect::new(
@@ -1819,6 +1866,14 @@ impl DiagnosisView {
             TextStyle::Header,
             theme.text,
         )?;
+        self.badges.paint(
+            gfx,
+            context,
+            l.who_label,
+            lang.get(Key::WhoUses),
+            TextStyle::Header,
+            (Key::WhoUses, Key::HelpDiagWhoBar),
+        )?;
         gfx.button(l.drop_zone, false);
         let hint = if matches!(self.who, Some(WhoState::Searching { .. })) {
             lang.get(Key::WhoSearching)
@@ -1984,7 +2039,26 @@ impl View for DiagnosisView {
         self.clamp_scrolls();
     }
 
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        if let Some(target) = self.badges.target_at(point) {
+            return Some(target);
+        }
+        let live = self.live_rect();
+        if self.cursor.is_live()
+            && live.contains(point)
+            && self.axis(&self.history.borrow()).is_some()
+        {
+            return Some(HelpTarget {
+                title: Key::DiagLive,
+                body: Key::HelpDiagLive,
+                anchor: live,
+            });
+        }
+        None
+    }
+
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+        self.badges.begin();
         gfx.card(self.timeline_rect());
         gfx.card(self.details_rect());
         let history = self.history.borrow();
@@ -1999,8 +2073,9 @@ impl View for DiagnosisView {
         match event {
             MouseEvent::Move(point) => {
                 self.pointer = Some(point);
+                let badge = self.badges.track(Some(point));
                 if self.dragging {
-                    return if self.move_cursor_to_x(point.x) {
+                    return if self.move_cursor_to_x(point.x) || badge {
                         Response::changed()
                     } else {
                         Response::default()
@@ -2011,16 +2086,20 @@ impl View for DiagnosisView {
                     self.hover = hit;
                     return Response::changed();
                 }
+                if badge {
+                    return Response::changed();
+                }
             }
             MouseEvent::Leave => {
                 self.pointer = None;
-                if self.hover != Hit::None {
+                if self.badges.track(None) || self.hover != Hit::None {
                     self.hover = Hit::None;
                     return Response::changed();
                 }
             }
             MouseEvent::Down(point, _) => {
                 self.pointer = Some(point);
+                self.badges.track(Some(point));
                 match self.hit(point) {
                     Hit::Timeline => {
                         self.dragging = true;
@@ -2608,5 +2687,32 @@ mod tests {
         let expected = ((noon_utc as i64 + offset) % 86_400_000) / 1000;
         let (h, m, s) = (expected / 3600, expected % 3600 / 60, expected % 60);
         assert_eq!(text, format!("{h:02}:{m:02}:{s:02}"));
+    }
+
+    #[test]
+    fn a_narrow_search_field_gets_the_short_hint() {
+        let mut view = view(10);
+        view.widths.cue = 1000.0;
+        view.widths.cue_short = 50.0;
+        view.layout(Rect::new(0.0, 44.0, 1100.0, 696.0), Dpi::new(96));
+        assert_eq!(view.drop_cue(), Some(Key::HandlesFieldCueShort));
+        view.widths.cue = 50.0;
+        assert_eq!(view.drop_cue(), Some(Key::HandlesFieldCue));
+        view.widths.cue = 1000.0;
+        view.widths.cue_short = 1000.0;
+        assert_eq!(view.drop_cue(), None);
+    }
+
+    #[test]
+    fn the_live_readout_explains_itself_only_while_live() {
+        let mut view = view(120);
+        let live = view.live_rect();
+        let point = Point {
+            x: (live.left + live.right) / 2.0,
+            y: (live.top + live.bottom) / 2.0,
+        };
+        assert_eq!(view.help_at(point).map(|t| t.body), Some(Key::HelpDiagLive));
+        view.step_cursor(-5);
+        assert_eq!(view.help_at(point), None);
     }
 }

@@ -49,6 +49,16 @@ impl ServiceColumn {
         }
     }
 
+    pub fn help(self) -> Option<Key> {
+        match self {
+            Self::Pid => Some(Key::HelpPid),
+            Self::Startup => Some(Key::HelpSvcStartupType),
+            Self::Host => Some(Key::HelpSvcHostProcess),
+            Self::Account => Some(Key::HelpSvcAccount),
+            _ => None,
+        }
+    }
+
     pub fn numeric(self) -> bool {
         self == Self::Pid
     }
@@ -478,6 +488,15 @@ pub(crate) fn dependency_text(service: &ServiceInfo, language: Language) -> Stri
 mod tests {
     use super::*;
     use rtm_core::services::ServiceType;
+
+    #[test]
+    fn only_technical_service_columns_have_help() {
+        assert_eq!(ServiceColumn::Name.help(), None);
+        assert_eq!(ServiceColumn::Startup.help(), Some(Key::HelpSvcStartupType));
+        assert_eq!(ServiceColumn::Host.help(), Some(Key::HelpSvcHostProcess));
+        assert_eq!(ServiceColumn::Account.help(), Some(Key::HelpSvcAccount));
+        assert_eq!(ServiceColumn::Pid.help(), Some(Key::HelpPid));
+    }
 
     pub(crate) fn service(name: &str, state: ServiceState, ms: bool) -> ServiceInfo {
         ServiceInfo {

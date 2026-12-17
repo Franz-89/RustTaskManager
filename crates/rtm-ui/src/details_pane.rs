@@ -13,6 +13,7 @@ use crate::{
     metrics::{self as m, Point, Rect},
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response},
+    tooltip::{Badges, HelpTarget},
     uia::{UiaPane, UiaPaneItem, UiaPaneList, UiaPaneTab, clip_rect},
 };
 use rtm_core::model::ProcessKey;
@@ -148,6 +149,21 @@ pub(crate) struct DetailsPane {
     mod_sort: ModSort,
     mod_grid: Grid,
     mod_widths: Vec<u16>,
+    badges: Badges,
+}
+
+/// The explanation of a General field, when its label is a technical term.
+fn field_help(label: Key) -> Option<Key> {
+    Some(match label {
+        Key::FieldImage => Key::HelpFieldImage,
+        Key::FieldCommandLine => Key::HelpCommandLine,
+        Key::FieldWorkingDirectory => Key::HelpFieldWorkingDirectory,
+        Key::FieldSignature => Key::HelpSignature,
+        Key::FieldSha256 => Key::HelpFieldSha256,
+        Key::FieldParent => Key::HelpParentPid,
+        Key::FieldVirusTotal => Key::HelpFieldVirusTotal,
+        _ => return None,
+    })
 }
 
 fn clamp_height(height: f32, available: f32) -> f32 {
@@ -189,6 +205,35 @@ impl DetailsPane {
     /// Whether the point is on the open pane (the splitter included).
     pub fn contains(&self, point: Point) -> bool {
         self.open && self.bounds.contains(point)
+    }
+
+    /// The explanation for what is under `point`: the info badge of a General field.
+    pub fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        if let Some(target) = self.badges.target_at(point) {
+            return Some(target);
+        }
+        self.target?;
+        match self.tab {
+            SubTab::General => None,
+            SubTab::Network => {
+                let (index, anchor) = self.net_grid.header_column_at(point)?;
+                let column = *NetColumn::ALL.get(index)?;
+                Some(HelpTarget {
+                    title: column.title(),
+                    body: column.help()?,
+                    anchor,
+                })
+            }
+            SubTab::Modules => {
+                let (index, anchor) = self.mod_grid.header_column_at(point)?;
+                let column = *ModColumn::ALL.get(index)?;
+                Some(HelpTarget {
+                    title: column.title(),
+                    body: column.help()?,
+                    anchor,
+                })
+            }
+        }
     }
 
     /// Restores the saved height (DIPs); 0 or too small means the default.
@@ -451,14 +496,16 @@ impl DetailsPane {
         match event {
             MouseEvent::Leave => {
                 self.pointer = None;
+                self.badges.track(None);
                 return None;
             }
             MouseEvent::Move(point) => {
                 let was = self.pointer;
                 self.pointer = inside.then_some(point);
+                let badge = self.badges.track(self.pointer);
                 if !inside {
                     // Let the table see the move; repaint if the hover left the pane.
-                    return was.map(|_| Response::changed());
+                    return (was.is_some() || badge).then(Response::changed);
                 }
             }
             MouseEvent::Wheel { .. } => {
@@ -591,6 +638,7 @@ impl DetailsPane {
             return Ok(());
         }
         let theme = context.theme;
+        self.badges.begin();
         gfx.restore_ambient(self.bounds);
         gfx.card(self.strip.inset(CARD_INSET, 0.0));
         let segments: Vec<_> = self.segments().collect();
@@ -683,17 +731,28 @@ impl DetailsPane {
             if !self.fits(row) {
                 continue;
             }
+            let label = Rect::new(
+                row.left + m::TOP_PAD,
+                row.top,
+                row.left + m::TOP_PAD + LABEL_WIDTH - m::CELL_PAD,
+                row.bottom,
+            );
             gfx.text(
                 context.language.get(field.label),
-                Rect::new(
-                    row.left + m::TOP_PAD,
-                    row.top,
-                    row.left + m::TOP_PAD + LABEL_WIDTH - m::CELL_PAD,
-                    row.bottom,
-                ),
+                label,
                 TextStyle::Body,
                 theme.secondary,
             )?;
+            if let Some(body) = field_help(field.label) {
+                self.badges.paint(
+                    gfx,
+                    context,
+                    label,
+                    context.language.get(field.label),
+                    TextStyle::Body,
+                    (field.label, body),
+                )?;
+            }
             let color = match field.style {
                 FieldStyle::Normal => theme.text,
                 FieldStyle::Dim => theme.secondary,
@@ -895,6 +954,7 @@ impl DetailsPane {
                             rect: clip_rect(rect, self.body),
                             offscreen: !self.fits(rect),
                             selected: false,
+                            help: field_help(field.label).map(|body| language.get(body).to_owned()),
                         });
                     }
                 }
@@ -967,6 +1027,7 @@ impl DetailsPane {
             rect: clip_rect(rect, self.body),
             offscreen: !self.fits(rect),
             selected: grid.selected() == Some(index),
+            help: None,
         }
     }
 
@@ -1008,6 +1069,7 @@ fn set_split_cursor(sizing: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::Dpi;
 
     fn pane() -> DetailsPane {
         let mut pane = DetailsPane::new(200.0);
@@ -1128,5 +1190,74 @@ mod tests {
         assert!(!pane.set_target(Some(key(1)), "a".into()));
         assert!(pane.set_target(Some(key(2)), "b".into()));
         assert_eq!(pane.module_rows_shown(), 0);
+    }
+
+    #[test]
+    fn technical_field_labels_have_info_badges() {
+        assert_eq!(field_help(Key::FieldSha256), Some(Key::HelpFieldSha256));
+        assert_eq!(field_help(Key::FieldParent), Some(Key::HelpParentPid));
+        assert_eq!(field_help(Key::FieldUser), None);
+        let pane = pane();
+        let label = Rect::new(10.0, 300.0, 150.0, 322.0);
+        let badge = pane
+            .badges
+            .add(
+                label,
+                60.0,
+                Dpi::new(96),
+                Key::FieldSha256,
+                Key::HelpFieldSha256,
+            )
+            .expect("room");
+        let target = pane
+            .help_at(at(badge.left + 7.0, badge.top + 7.0))
+            .expect("the badge explains itself");
+        assert_eq!(target.body, Key::HelpFieldSha256);
+    }
+
+    #[test]
+    fn network_and_module_headers_explain_technical_columns() {
+        let mut pane = pane();
+        pane.set_target(
+            Some(ProcessKey {
+                pid: 1,
+                create_time: 1,
+            }),
+            "x".into(),
+        );
+        let header = |pane: &DetailsPane, index: usize| {
+            let grid = if pane.tab == SubTab::Network {
+                &pane.net_grid
+            } else {
+                &pane.mod_grid
+            };
+            let rect = grid.header_rect();
+            let mut x = rect.left + 2.0;
+            let mut found = None;
+            while x < rect.right {
+                let point = at(x, (rect.top + rect.bottom) / 2.0);
+                if let Some((i, _)) = grid.header_column_at(point)
+                    && i == index
+                {
+                    found = Some(point);
+                    break;
+                }
+                x += 5.0;
+            }
+            found
+        };
+        pane.set_tab(SubTab::Network);
+        pane.layout(Rect::new(0.0, 0.0, 1400.0, 600.0));
+        let point = header(&pane, 0).expect("protocol header");
+        assert_eq!(
+            pane.help_at(point).map(|t| t.body),
+            Some(Key::HelpNetProtocol)
+        );
+        let point = header(&pane, 1).expect("address header");
+        assert_eq!(pane.help_at(point), None);
+        pane.set_tab(SubTab::Modules);
+        pane.layout(Rect::new(0.0, 0.0, 1400.0, 600.0));
+        let point = header(&pane, 2).expect("base header");
+        assert_eq!(pane.help_at(point).map(|t| t.body), Some(Key::HelpModBase));
     }
 }

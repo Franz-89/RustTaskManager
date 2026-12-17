@@ -208,6 +208,9 @@ impl Mailbox {
     }
 }
 
+/// The project page.
+const REPOSITORY_URL: &str = "https://github.com/Franz-89/RustTaskManager";
+
 /// Opens a web page in the default browser (on a worker: the shell may be slow to answer).
 fn open_url(url: String) {
     let _ = spawn("rtm-open-url", move || {
@@ -384,6 +387,7 @@ pub(super) fn handles(command: Command) -> bool {
             | Command::ToggleCheckUpdates
             | Command::CheckUpdatesNow
             | Command::OpenUpdatePage
+            | Command::OpenRepository
     )
 }
 
@@ -552,6 +556,7 @@ impl App {
                     open_url(url.to_owned());
                 }
             }
+            Command::OpenRepository => open_url(REPOSITORY_URL.to_owned()),
             _ => {}
         }
     }

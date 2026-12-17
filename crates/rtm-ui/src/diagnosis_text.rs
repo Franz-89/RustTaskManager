@@ -47,6 +47,19 @@ pub(crate) fn duration_text(duration: Duration, language: Language) -> String {
     }
 }
 
+/// The heading and the explanation behind the info badge of a finding's title, for the kinds
+/// whose wording needs one.
+pub(crate) fn finding_title_help(kind: &FindingKind) -> Option<(Key, Key)> {
+    Some(match kind {
+        FindingKind::MemoryGrowth { .. } => (Key::Memory, Key::HelpFindingMemoryGrowthTitle),
+        FindingKind::HandleGrowth { .. } => (Key::Handles, Key::HelpFindingHandleGrowthTitle),
+        FindingKind::CommitHigh { .. } => (Key::Committed, Key::HelpFindingCommitTitle),
+        FindingKind::HeavyPaging { .. } => (Key::PagingFile, Key::HelpFindingPagingTitle),
+        FindingKind::PagefilePressure { .. } => (Key::PagingFile, Key::HelpFindingPagefileTitle),
+        _ => return None,
+    })
+}
+
 /// The process a finding is about, when it is about one.
 pub(crate) fn finding_process(kind: &FindingKind) -> Option<ProcessKey> {
     match kind {
@@ -394,5 +407,19 @@ mod tests {
         assert_eq!(text(60), "1 min");
         assert_eq!(text(3_599), "59 min");
         assert_eq!(text(3_900), "1 h 05 min");
+    }
+
+    #[test]
+    fn titles_with_technical_terms_have_an_explanation() {
+        let kinds = all_kinds();
+        let explained = kinds
+            .iter()
+            .filter(|kind| finding_title_help(kind).is_some())
+            .count();
+        assert_eq!(explained, 5);
+        assert_eq!(
+            finding_title_help(&FindingKind::CommitHigh { percent: 91.0 }),
+            Some((Key::Committed, Key::HelpFindingCommitTitle))
+        );
     }
 }

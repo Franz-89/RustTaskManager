@@ -16,6 +16,7 @@ use crate::{
     strings::{Key, Language},
     table::{Capture, Modifiers, MouseEvent, PaintContext, Response},
     theme::Color,
+    tooltip::HelpTarget,
     uia::{UiaListButton, UiaListRow},
 };
 use rtm_core::{
@@ -587,6 +588,16 @@ impl ServicesView {
 }
 
 impl View for ServicesView {
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        let (index, anchor) = self.grid.header_column_at(point)?;
+        let column = *ServiceColumn::ALL.get(index)?;
+        Some(HelpTarget {
+            title: column.title(),
+            body: column.help()?,
+            anchor,
+        })
+    }
+
     fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
         self.bounds = bounds;
         self.toolbar = Rect::new(

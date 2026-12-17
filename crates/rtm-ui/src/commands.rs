@@ -1,4 +1,8 @@
-use crate::view_model::{Column, Mode};
+use crate::{
+    integration::install::InstallChoice,
+    theme::ThemePreference,
+    view_model::{Column, Mode},
+};
 use rtm_core::model::ProcessKey;
 use std::time::Duration;
 
@@ -10,6 +14,8 @@ pub enum Tab {
     Diagnosis,
     Startup,
     Services,
+    /// The Settings page. Hidden: not in `ALL`, not in the tab capsule, never persisted.
+    Settings,
 }
 
 impl Tab {
@@ -29,7 +35,7 @@ impl Tab {
             Self::Performance => Self::Diagnosis,
             Self::Diagnosis => Self::Startup,
             Self::Startup => Self::Services,
-            Self::Services => Self::Processes,
+            Self::Services | Self::Settings => Self::Processes,
         }
     }
 }
@@ -112,11 +118,16 @@ pub enum Command {
     FocusTable,
     ClearSearch,
     OpenCommandPalette,
+    OpenSettings,
+    CloseSettings,
     Navigate(Navigation),
     NewTask,
     RestartExplorer,
     RestartAsAdministrator,
     ToggleAlwaysOnTop,
+    /// Turn the "are you sure?" prompt before ending a task on or off.
+    ToggleEndTaskConfirmation,
+    SetTheme(ThemePreference),
     ToggleCompactMode,
     ToggleMinimizeToTray,
     ToggleReplaceTaskManager,
@@ -195,6 +206,17 @@ pub enum Command {
     ToggleCheckUpdates,
     CheckUpdatesNow,
     OpenUpdatePage,
+    /// Open the project page in the browser.
+    OpenRepository,
+    /// Install (or update) the copy in Program Files with these integrations.
+    Install(InstallChoice),
+    /// Remove the copy in Program Files, after a confirmation.
+    Uninstall,
+    /// Write the installed copy again into a Task Manager replacement that points at a file
+    /// which no longer exists.
+    RepairIntegration,
+    /// "Not now" on the install card: hide it for this version.
+    DismissInstallOffer,
 }
 
 impl Command {
@@ -218,5 +240,16 @@ impl Command {
                 | Self::CopyCommandLine
                 | Self::CreateMemoryDump
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_from_settings_goes_to_processes() {
+        assert_eq!(Tab::Settings.next(), Tab::Processes);
+        assert!(!Tab::ALL.contains(&Tab::Settings));
     }
 }

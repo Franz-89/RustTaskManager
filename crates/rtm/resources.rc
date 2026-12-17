@@ -1,0 +1,33 @@
+// Version information and icon for rtm.exe. The manifest is embedded by build.rs
+// (embed-manifest) and must not be repeated here.
+#include <winver.h>
+
+1 ICON "assets/rtm.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    RTM_VERSION_COMMA
+PRODUCTVERSION RTM_VERSION_COMMA
+FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+FILEFLAGS      0
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Franz-89"
+            VALUE "FileDescription",  "RustTaskManager"
+            VALUE "FileVersion",      RTM_VERSION_STR
+            VALUE "InternalName",     "rtm"
+            VALUE "OriginalFilename", "rtm.exe"
+            VALUE "ProductName",      "RustTaskManager"
+            VALUE "ProductVersion",   RTM_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

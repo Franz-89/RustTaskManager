@@ -61,7 +61,8 @@ pub struct LaunchArgs {
     /// The previous instance an elevated restart waits for.
     pub restart_from: Option<ProcessKey>,
     pub ifeo: Option<IfeoMode>,
-    /// Allow `--ifeo on` to replace a `Debugger` value written by another program.
+    /// Allow `--ifeo on`, or the IFEO step of `--install-elevated`, to replace a `Debugger`
+    /// value written by another program.
     pub force: bool,
     pub dry_run: bool,
     /// Started by Windows in place of `taskmgr.exe` (the Image File Execution
@@ -69,6 +70,16 @@ pub struct LaunchArgs {
     pub via_ifeo: bool,
     /// `--tray`: start hidden in the notification area (what "Start with Windows" runs).
     pub tray: bool,
+    /// `--install-elevated`: the elevated install helper.
+    pub install_elevated: bool,
+    /// `--replace-tm`: the install helper also enables the IFEO replacement.
+    pub replace_tm: bool,
+    /// `--start-menu`: the install helper also creates the Start menu shortcut.
+    pub start_menu: bool,
+    /// `--uninstall-elevated`: the elevated uninstall helper.
+    pub uninstall_elevated: bool,
+    /// `--uninstall`: the user-side uninstall flow.
+    pub uninstall: bool,
 }
 
 /// Formats a process identity the way `--select` and `--restart-from` expect it.
@@ -127,6 +138,11 @@ where
             "--dry-run" => parsed.dry_run = true,
             "--force" => parsed.force = true,
             "--tray" => parsed.tray = true,
+            "--install-elevated" => parsed.install_elevated = true,
+            "--replace-tm" => parsed.replace_tm = true,
+            "--start-menu" => parsed.start_menu = true,
+            "--uninstall-elevated" => parsed.uninstall_elevated = true,
+            "--uninstall" => parsed.uninstall = true,
             "--select" => {
                 if let Some(value) = iter.peek()
                     && let Some(key) = parse_key(&value.to_string_lossy())
@@ -178,6 +194,11 @@ where
         parsed.force = false;
         parsed.dry_run = false;
         parsed.restart_from = None;
+        parsed.install_elevated = false;
+        parsed.replace_tm = false;
+        parsed.start_menu = false;
+        parsed.uninstall_elevated = false;
+        parsed.uninstall = false;
     }
     parsed
 }
@@ -355,5 +376,45 @@ mod tests {
             assert_eq!(RequestedTab::from_wire(tab.to_wire()), Some(tab));
         }
         assert_eq!(RequestedTab::from_wire(99), None);
+    }
+
+    #[test]
+    fn parses_install_helper_flags() {
+        let args = parse_args(os(&[
+            "--install-elevated",
+            "--replace-tm",
+            "--start-menu",
+            "--dry-run",
+        ]));
+        assert!(args.install_elevated && args.replace_tm && args.start_menu && args.dry_run);
+        assert!(!args.uninstall_elevated && !args.uninstall && !args.force);
+        // `--force`: the user agreed to replace another program's Task Manager replacement.
+        let args = parse_args(os(&["--install-elevated", "--replace-tm", "--force"]));
+        assert!(args.install_elevated && args.replace_tm && args.force);
+        let args = parse_args(os(&["--uninstall-elevated"]));
+        assert!(args.uninstall_elevated && !args.install_elevated);
+        assert!(parse_args(os(&["--uninstall"])).uninstall);
+    }
+
+    #[test]
+    fn ifeo_launch_clears_install_flags() {
+        let args = parse_args(os(&[
+            r"C:\Windows\system32\taskmgr.exe",
+            "--install-elevated",
+            "--replace-tm",
+            "--start-menu",
+            "--force",
+            "--uninstall-elevated",
+            "--uninstall",
+        ]));
+        assert!(args.via_ifeo);
+        assert!(
+            !args.install_elevated
+                && !args.replace_tm
+                && !args.force
+                && !args.start_menu
+                && !args.uninstall_elevated
+                && !args.uninstall
+        );
     }
 }

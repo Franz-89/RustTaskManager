@@ -6,7 +6,7 @@ use crate::{
     integration::{
         self, about, args,
         compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
-        ifeo, run_task,
+        ifeo, install, run_task,
         single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
         tray::{self, TrayAction},
     },
@@ -14,7 +14,7 @@ use crate::{
     settings::{Placement, Settings},
     strings::{Key, Language, wide},
     table::{Modifiers, MouseEvent},
-    theme::Theme,
+    theme::{self, Theme},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -59,6 +59,8 @@ const SHOW_TRAY_MENU: u32 = WM_APP + 12;
 const RUN_DIALOG: u32 = WM_APP + 13;
 const WHO_RESULT: u32 = WM_APP + 14;
 const HANDLE_CLOSED: u32 = WM_APP + 15;
+/// Retries a tooltip hide that arrived while the app was borrowed.
+const HIDE_TOOLTIP: u32 = WM_APP + 16;
 /// Sent with `WM_DROPFILES` by Explorer; both must pass UIPI for an elevated window.
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
@@ -137,7 +139,35 @@ pub fn run() -> Result<()> {
         std::process::exit(code);
     }
 
+    // The elevated install/uninstall helpers run before any window or instance lock.
+    if launch_args.install_elevated {
+        let choice = install::InstallChoice {
+            replace_tm: launch_args.replace_tm,
+            autostart: false,
+            start_menu: launch_args.start_menu,
+        };
+        std::process::exit(install::run_install_elevated(
+            choice,
+            launch_args.force,
+            launch_args.dry_run,
+        ));
+    }
+    // `--uninstall --dry-run` only prints the steps, as `--uninstall-elevated --dry-run` does.
+    if launch_args.uninstall_elevated || (launch_args.uninstall && launch_args.dry_run) {
+        std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
+    }
+    // "Uninstall" in Installed apps: the dialogs and the helper, never the main window.
+    if launch_args.uninstall {
+        let _com = ComApartment::init();
+        install::uninstall_from_ui(null_mut(), Language::current());
+        return Ok(());
+    }
+
     actions_ui::wait_for_elevation_handoff(launch_args.restart_from);
+    // An older installed copy already running is offered an update instead of the window.
+    if install::offer_update_of_peer(&launch_args, Language::current()) {
+        return Ok(());
+    }
 
     match single_instance::acquire(single_instance::window_class(), &launch_args) {
         AcquireResult::Primary(guard) => {
@@ -152,14 +182,16 @@ pub fn run() -> Result<()> {
 
     // SAFETY: The pseudo-handle refers to the current thread and is valid for SetThreadPriority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    let settings = Settings::load();
+    theme::set_preference(settings.theme);
     let theme = Theme::current();
     set_theme(theme);
     let language = Language::current();
     let tray_start = launch_args.tray;
     let window = show_window(language, tray_start)?;
+    theme.apply_menu_mode();
     theme.apply_title_bar(window.hwnd);
 
-    let settings = Settings::load();
     if !settings.compact_mode
         && let Some(placement) = settings.placement
     {
@@ -310,6 +342,7 @@ fn message_loop(hwnd: HWND, app: &RefCell<App>) -> Result<()> {
 fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     let mut app = cell.borrow_mut();
     app.keyboard_focus = true;
+    app.hide_tooltip();
     let searching = app.search_has_focus();
     let Modifiers { ctrl, shift } = modifiers();
     let key = message.wParam as u16;
@@ -367,6 +400,10 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         }
         return true;
     }
+    if message.message == WM_KEYDOWN && key == VK_OEM_COMMA && ctrl && !shift {
+        app.execute(Command::OpenSettings);
+        return true;
+    }
     if app.is_compact() {
         if key == VK_ESCAPE && !ctrl && !shift {
             app.execute(Command::ToggleCompactMode);
@@ -381,16 +418,55 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     if message.message == WM_SYSKEYDOWN && key != VK_F10 {
         return false;
     }
+    if app.banner_has_focus()
+        && !ctrl
+        && (matches!(
+            key,
+            VK_RETURN
+                | VK_SPACE
+                | VK_ESCAPE
+                | VK_UP
+                | VK_DOWN
+                | VK_LEFT
+                | VK_RIGHT
+                | VK_DELETE
+                | VK_HOME
+                | VK_END
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_APPS
+        ) || (key == VK_F10 && shift))
+    {
+        // The install card has the keyboard focus: Space and Enter use the control and Esc
+        // leaves it. The keys that would act on the view behind the card (arrows, Delete,
+        // Home/End, Page Up/Down, the context-menu key and Shift+F10) do nothing. Ctrl
+        // shortcuts, Tab, F5 and F10 alone (the menu bar) are global and pass through.
+        match key {
+            VK_RETURN | VK_SPACE => app.banner_activate(),
+            VK_ESCAPE => app.banner_leave(),
+            _ => {}
+        }
+        return true;
+    }
+    if key == VK_TAB && !ctrl && app.banner_tab_step(shift) {
+        return true;
+    }
     let command = match key {
         VK_F if ctrl => Command::FocusSearch,
         VK_OEM_2 if !searching && !ctrl && !shift && !alt_down() && slash_key() => {
             Command::FocusSearch
         }
         VK_S if ctrl && !shift => Command::ExportSnapshot,
+        VK_RETURN if !searching && app.on_settings_tab() => Command::Navigate(Navigation::Toggle),
         VK_RETURN if !searching && app.on_processes_tab() => Command::ShowDetails,
+        VK_ESCAPE if !ctrl && !shift && app.on_settings_tab() => Command::CloseSettings,
         VK_ESCAPE if !ctrl && !shift => Command::ClearSearch,
         VK_TAB if ctrl => {
             app.switch_tab();
+            return true;
+        }
+        VK_TAB if app.on_settings_tab() => {
+            app.settings_focus_step(shift);
             return true;
         }
         VK_1..=VK_5 if ctrl && !shift => {
@@ -482,6 +558,9 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_SIZE => {
+            if wparam == SIZE_MINIMIZED as usize {
+                hide_tooltip(hwnd);
+            }
             if wparam == SIZE_MINIMIZED as usize && WINDOW_MINIMIZE_TO_TRAY.get() {
                 post(hwnd, HIDE_TO_TRAY);
             }
@@ -543,7 +622,7 @@ extern "system" fn window_proc(
             return 0;
         }
         SEARCH_FOCUS => {
-            with_app(hwnd, App::request_paint);
+            with_app(hwnd, App::on_search_focus_change);
             return 0;
         }
         WM_COMMAND if wparam & 0xffff == SEARCH_ID && (wparam >> 16) as u32 == EN_CHANGE => {
@@ -576,6 +655,9 @@ extern "system" fn window_proc(
         }
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd);
+            // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+            let held = wparam & 0x13 != 0;
+            with_app(hwnd, |app| app.set_buttons_held(held));
             mouse(hwnd, MouseEvent::Move(client_point(hwnd, lparam)));
             return 0;
         }
@@ -637,6 +719,10 @@ extern "system" fn window_proc(
             with_app(hwnd, App::animate);
             return 0;
         }
+        WM_TIMER if wparam == crate::tooltip::TOOLTIP_TIMER => {
+            with_app(hwnd, App::fire_tooltip);
+            return 0;
+        }
         WM_TIMER if wparam == SAVE_TIMER => {
             // SAFETY: Killing a timer with this ID on its owning window is valid.
             unsafe { KillTimer(hwnd, SAVE_TIMER) };
@@ -675,6 +761,10 @@ extern "system" fn window_proc(
             with_app(hwnd, App::hide_to_tray);
             return 0;
         }
+        HIDE_TOOLTIP => {
+            hide_tooltip(hwnd);
+            return 0;
+        }
         TRAY_CALLBACK => {
             let event = (lparam & 0xffff) as u32;
             match event {
@@ -690,17 +780,37 @@ extern "system" fn window_proc(
         }
         WM_COPYDATA => {
             // wParam names the sender's window; a sender that is not one of our own
-            // instances is ignored.
-            if single_instance::sender_is_genuine(wparam) {
+            // instances is ignored and, like a message that cannot be decoded, gets 0.
+            let event = if single_instance::sender_is_genuine(wparam) {
                 // SAFETY: lparam is the LPARAM of the WM_COPYDATA message being handled.
-                if let Some(event) = unsafe { single_instance::decode_copy_data(lparam) } {
-                    with_app(hwnd, |app| match event {
-                        CopyDataEvent::SelectProcess(key) => app.on_forwarded_select(key),
-                        CopyDataEvent::RequestedTab(tab) => app.on_forwarded_tab(tab),
+                unsafe { single_instance::decode_copy_data(lparam) }
+            } else {
+                None
+            };
+            let mut in_tray = false;
+            match event {
+                // An update replaces this exe: exit for good, as "Exit" in the
+                // notification area menu does, and tell where the window was.
+                Some(CopyDataEvent::QuitForUpdate) => {
+                    in_tray = with_app(hwnd, |app| {
+                        let in_tray = app.is_hidden_to_tray();
+                        app.execute(Command::CloseWindow);
+                        in_tray
+                    })
+                    .unwrap_or_else(|| {
+                        post_close(hwnd);
+                        false
                     });
                 }
+                Some(CopyDataEvent::SelectProcess(key)) => {
+                    with_app(hwnd, |app| app.on_forwarded_select(key));
+                }
+                Some(CopyDataEvent::RequestedTab(tab)) => {
+                    with_app(hwnd, |app| app.on_forwarded_tab(tab));
+                }
+                None => {}
             }
-            return 1;
+            return single_instance::copy_data_reply(event, in_tray);
         }
         WHO_RESULT => {
             with_app(hwnd, App::on_who_result);
@@ -719,12 +829,18 @@ extern "system" fn window_proc(
                 for prompt in prompts {
                     prompt.show();
                 }
+                // A prompt may have changed the autostart entry.
+                with_app(hwnd, App::refresh_settings);
             }
             return 0;
         }
         WM_DROPFILES => {
             let paths = take_dropped_files(wparam as HDROP);
             with_app(hwnd, |app| app.on_files_dropped(paths));
+            return 0;
+        }
+        integration::SETTINGS_REFRESH => {
+            with_app(hwnd, App::refresh_settings);
             return 0;
         }
         integration::ASYNC_RESULT => {
@@ -748,6 +864,11 @@ extern "system" fn window_proc(
         WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
             if let Some(lresult) = with_app(hwnd, |app| app.on_get_object(wparam, lparam)) {
                 return lresult;
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                hide_tooltip(hwnd);
             }
         }
         WM_SETFOCUS => {
@@ -788,6 +909,23 @@ extern "system" fn window_proc(
     }
     // SAFETY: All arguments are provided by Windows for this callback.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Arms or cancels the one-shot hover delay of the tooltip.
+pub fn tooltip_timer(hwnd: HWND, start: bool) {
+    // SAFETY: This UI thread owns hwnd and the timer uses WM_TIMER, no callback.
+    unsafe {
+        if start {
+            SetTimer(
+                hwnd,
+                crate::tooltip::TOOLTIP_TIMER,
+                crate::tooltip::TOOLTIP_DELAY_MS,
+                None,
+            );
+        } else {
+            KillTimer(hwnd, crate::tooltip::TOOLTIP_TIMER);
+        }
+    }
 }
 
 pub fn animation_timer(hwnd: HWND, active: bool) {
@@ -943,6 +1081,9 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
     match dialog {
         PendingDialog::NewTask => run_task::show_run_task_dialog(hwnd, language, theme),
         PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
+        PendingDialog::Install(choice) => install::install_from_ui(hwnd, language, choice),
+        PendingDialog::Uninstall => install::uninstall_from_ui(hwnd, language),
+        PendingDialog::RepairIntegration => ifeo::repair_from_ui(hwnd, language),
         PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
         PendingDialog::CloseHandle(key, handle) => {
             let ui = actions_ui::Ui { hwnd, language };
@@ -966,6 +1107,9 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
             }
         }
     }
+    // A dialog may have changed what the Settings page shows (a cancelled UAC changes nothing,
+    // so the switch goes back to what the registry says).
+    app.borrow_mut().refresh_settings();
 }
 
 fn background_color() -> u32 {
@@ -1076,6 +1220,15 @@ pub fn screen_to_client(hwnd: HWND, mut point: POINT, dpi: Dpi) -> Point {
     }
 }
 
+/// Drops the tooltip. The delay timer is cancelled at once; when the app is borrowed (a
+/// reentrant message) the rest is retried from the queue instead of being lost.
+fn hide_tooltip(hwnd: HWND) {
+    tooltip_timer(hwnd, false);
+    if with_app(hwnd, App::hide_tooltip).is_none() {
+        post(hwnd, HIDE_TOOLTIP);
+    }
+}
+
 fn post(hwnd: HWND, message: u32) {
     // SAFETY: PostMessageW only queues integer parameters and fails harmlessly
     // if the HWND is being destroyed.
@@ -1152,6 +1305,18 @@ pub fn focus(hwnd: HWND) {
 pub fn capture(hwnd: HWND) {
     // SAFETY: The caller is handling mouse input on the owning window thread.
     unsafe { SetCapture(hwnd) };
+}
+
+/// Whether `hwnd` holds the mouse capture (a drag in progress).
+pub fn has_capture(hwnd: HWND) -> bool {
+    // SAFETY: GetCapture reads the capture of this UI thread.
+    unsafe { GetCapture() == hwnd }
+}
+
+/// Whether `hwnd` itself (not one of its child edits) holds the keyboard focus.
+pub fn has_focus(hwnd: HWND) -> bool {
+    // SAFETY: GetFocus reads the focus of this UI thread.
+    unsafe { GetFocus() == hwnd }
 }
 
 pub fn release_capture(hwnd: HWND) {
@@ -1259,6 +1424,7 @@ pub struct SearchEdit {
     font: HFONT,
     font_dpi: Option<Dpi>,
     variable_font: bool,
+    cue: String,
 }
 
 impl SearchEdit {
@@ -1302,7 +1468,19 @@ impl SearchEdit {
         Ok(edit)
     }
 
+    /// Changes the grey hint shown while the field is empty.
+    pub fn set_cue(&mut self, cue: &str) {
+        if self.cue == cue {
+            return;
+        }
+        cue.clone_into(&mut self.cue);
+        let cue = wide(cue);
+        // SAFETY: The edit is live and terminated text is copied during the synchronous call.
+        unsafe { SendMessageW(self.hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM) };
+    }
+
     fn with_cue(parent: HWND, id: usize, cue: &str) -> Result<Self> {
+        let text = cue.to_owned();
         let cue = wide(cue);
         // SAFETY: The parent is live, both strings are terminated, and the edit control
         // copies the cue during the synchronous SendMessageW call.
@@ -1332,6 +1510,7 @@ impl SearchEdit {
                 font: null_mut(),
                 font_dpi: None,
                 variable_font: false,
+                cue: text,
             })
         }
     }

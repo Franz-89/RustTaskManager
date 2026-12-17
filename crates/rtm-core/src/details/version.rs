@@ -1,7 +1,7 @@
 //! File version metadata extraction (`FileDescription`, `CompanyName`, `FileVersion`)
 //! via the Win32 Version Information API.
 
-use std::{ffi::c_void, mem::size_of, ptr::null_mut, sync::Arc};
+use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut, sync::Arc};
 
 use windows_sys::Win32::{
     Foundation::FALSE,
@@ -71,6 +71,19 @@ pub(crate) fn query_version_info(path: &str, buf: &mut Vec<u8>) -> VersionString
         company,
         version,
     }
+}
+
+/// Reads the fixed file version (`VS_FIXEDFILEINFO`) of the executable at `path` as `a.b.c.d`.
+///
+/// Returns `None` when the file has no version resource or its fixed version is all zeros.
+pub fn file_version(path: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    // Fills `buf` with the raw version resource; the string fields are not needed here.
+    query_version_info(&path.to_string_lossy(), &mut buf);
+    if buf.is_empty() {
+        return None;
+    }
+    query_fixed_file_version(&buf).map(|version| version.to_string())
 }
 
 /// Parses raw bytes from `\VarFileInfo\Translation` into `(lang_id, codepage)` pairs.

@@ -20,6 +20,7 @@ use crate::strings::wide;
 use rtm_core::model::ProcessKey;
 use std::{
     mem::size_of,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::OnceLock,
     thread,
@@ -29,7 +30,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
-            LPARAM, LocalFree, WPARAM,
+            LPARAM, LRESULT, LocalFree, WPARAM,
         },
         Security::{
             Authorization::{
@@ -45,7 +46,7 @@ use windows_sys::{
             Threading::{
                 CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
                 OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::{
@@ -65,8 +66,17 @@ const SCOPE_VARIABLE: &str = "RTM_INSTANCE_SCOPE";
 const ACTIVATE_MESSAGE_NAME: PCWSTR = w!("RustTaskManager.Activate");
 const COPYDATA_SELECT_PROCESS: usize = 0x5254_4D03;
 const COPYDATA_REQUESTED_TAB: usize = 0x5254_4D02;
+/// Asks the running instance to exit for good, because an update replaces its exe.
+const COPYDATA_QUIT_FOR_UPDATE: usize = 0x5254_4D04;
 const SELECT_PAYLOAD_LEN: usize = 12;
 const TAB_PAYLOAD_LEN: usize = 1;
+const QUIT_PAYLOAD_LEN: usize = 0;
+/// The reply to [`COPYDATA_QUIT_FOR_UPDATE`] of an instance hidden in the notification area.
+const REPLY_WAS_IN_TRAY: LRESULT = 1;
+/// The reply of an instance whose window was showing.
+const REPLY_WAS_VISIBLE: LRESULT = 2;
+/// How long a launch waits for an instance it asked to quit to exit.
+const PEER_EXIT_TIMEOUT_MS: u32 = 5_000;
 const FORWARD_TIMEOUT_MS: u32 = 2_000;
 const POLL_DELAY: Duration = Duration::from_millis(40);
 /// How long a launch waits for the mutex owner to show its window. A cold start under
@@ -111,6 +121,45 @@ pub enum AcquireResult {
 pub enum CopyDataEvent {
     SelectProcess(ProcessKey),
     RequestedTab(RequestedTab),
+    /// Exit for good (the path of "Exit" in the notification area menu): an update is about
+    /// to start the new exe.
+    QuitForUpdate,
+}
+
+/// Where the instance asked to quit for an update was, so that the new one starts the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerQuit {
+    WasInTray,
+    WasVisible,
+}
+
+/// What the instance answers to [`CopyDataEvent::QuitForUpdate`] before it exits.
+pub fn quit_reply(hidden_in_tray: bool) -> LRESULT {
+    if hidden_in_tray {
+        REPLY_WAS_IN_TRAY
+    } else {
+        REPLY_WAS_VISIBLE
+    }
+}
+
+/// Maps the reply to [`CopyDataEvent::QuitForUpdate`]; 0 (a rejected or undecodable
+/// message, or an old version that does not know the tag) means the peer did not agree.
+fn peer_quit_from_reply(reply: LRESULT) -> Option<PeerQuit> {
+    match reply {
+        REPLY_WAS_IN_TRAY => Some(PeerQuit::WasInTray),
+        REPLY_WAS_VISIBLE => Some(PeerQuit::WasVisible),
+        _ => None,
+    }
+}
+
+/// What `WM_COPYDATA` answers: 0 for a message that was rejected or could not be decoded
+/// (`event` is `None`), the quit reply for [`CopyDataEvent::QuitForUpdate`], 1 otherwise.
+pub fn copy_data_reply(event: Option<CopyDataEvent>, hidden_in_tray: bool) -> LRESULT {
+    match event {
+        None => 0,
+        Some(CopyDataEvent::QuitForUpdate) => quit_reply(hidden_in_tray),
+        Some(_) => 1,
+    }
 }
 
 /// Returns the system-wide registered message ID used to activate the existing instance.
@@ -374,6 +423,13 @@ struct WindowSearch {
     unverified: bool,
 }
 
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: The window handle is validated by the call and `pid` is writable.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
 unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
     // SAFETY: EnumWindows passes the writable context supplied by find_peer_window.
     let search = unsafe { &mut *(context as *mut WindowSearch) };
@@ -381,7 +437,8 @@ unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
     // SAFETY: The buffer is writable for its stated length.
     let len =
         unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
-    if class[..len] == search.class[..] {
+    // SAFETY: GetCurrentProcessId has no preconditions.
+    if class[..len] == search.class[..] && window_pid(hwnd) != unsafe { GetCurrentProcessId() } {
         if is_genuine_instance(hwnd) {
             search.found = hwnd;
             return 0;
@@ -392,8 +449,8 @@ unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
 }
 
 /// Looks for a top-level window (visible or hidden) of our class that belongs to a
-/// genuine RustTaskManager process, and reports whether any other window of the class
-/// exists.
+/// genuine RustTaskManager process other than this one, and reports whether any other
+/// window of the class exists.
 fn find_peer_window(class_name: PCWSTR) -> (Probe, HWND) {
     // SAFETY: `class_name` is a static NUL-terminated class name.
     let class = unsafe {
@@ -441,11 +498,16 @@ fn is_genuine_instance(hwnd: HWND) -> bool {
     if process.is_null() {
         return false;
     }
-    let genuine = process_image(process)
-        .zip(std::env::current_exe().ok())
-        .is_some_and(|(image, ours)| is_genuine_image(&image, &ours.to_string_lossy()))
-        && same_user(process)
-        && same_session(pid);
+    let install_dir = super::install::install_dir();
+    // The cheap checks first: the version resource needs a file read.
+    let genuine = same_user(process)
+        && same_session(pid)
+        && process_image(process)
+            .zip(std::env::current_exe().ok())
+            .is_some_and(|(image, ours)| {
+                is_genuine_image(&image, &ours.to_string_lossy(), install_dir.as_deref())
+                    || has_rtm_identity(&image)
+            });
     // SAFETY: The handle was opened above and is owned here.
     unsafe { CloseHandle(process) };
     genuine
@@ -493,16 +555,97 @@ pub fn same_image(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
-/// Whether `peer` is an image of this program: the very same file, or any copy of the
-/// executable (the file name is `rtm.exe`, whatever the folder).
-pub fn is_genuine_image(peer: &str, ours: &str) -> bool {
-    let file_name = peer
-        .trim()
+/// Whether the exe at `path` carries the version resource of RustTaskManager
+/// (`OriginalFilename` `rtm.exe` and `ProductName` `RustTaskManager`), which identifies a
+/// portable copy saved under another name, such as `rtm (1).exe`. Like the file name check
+/// it is a sanity check, not authentication.
+fn has_rtm_identity(path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    fn field(buf: &[u8], name: &str) -> Option<String> {
+        let sub = wide(&format!(r"\StringFileInfo\040904B0\{name}"));
+        let mut ptr: *mut std::ffi::c_void = null_mut();
+        let mut len = 0u32;
+        // SAFETY: `buf` holds a version resource and `sub` is NUL-terminated; on success
+        // `ptr` points inside `buf` for `len` UTF-16 units.
+        let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
+        if ok == 0 || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let start = (ptr as usize).checked_sub(buf.as_ptr() as usize)?;
+        let bytes = buf.get(start..start.checked_add(len as usize * 2)?)?;
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+    let wpath = wide(path);
+    let mut dummy = 0u32;
+    // SAFETY: `wpath` is NUL-terminated and `dummy` is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(wpath.as_ptr(), &mut dummy) };
+    if size == 0 || size > 1 << 20 {
+        return false;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is writable for `size` bytes.
+    if unsafe { GetFileVersionInfoW(wpath.as_ptr(), 0, size, buf.as_mut_ptr().cast()) } == 0 {
+        return false;
+    }
+    identity_matches(
+        field(&buf, "OriginalFilename").as_deref(),
+        field(&buf, "ProductName").as_deref(),
+    )
+}
+
+/// The version resource strings of an RustTaskManager executable.
+fn identity_matches(original_filename: Option<&str>, product_name: Option<&str>) -> bool {
+    original_filename.is_some_and(|name| name.eq_ignore_ascii_case(IMAGE_FILE_NAME))
+        && product_name == Some("RustTaskManager")
+}
+
+/// Whether `peer` is an image of this program: the very same file, any copy of the
+/// executable (the file name is `rtm.exe`, whatever the folder), or the installed copy after
+/// an update or an uninstall renamed it aside (see [`is_install_dir_image`]).
+pub fn is_genuine_image(peer: &str, ours: &str, install_dir: Option<&Path>) -> bool {
+    same_image(peer, ours)
+        || file_name(peer).eq_ignore_ascii_case(IMAGE_FILE_NAME)
+        || install_dir.is_some_and(|dir| is_install_dir_image(peer, dir))
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim()
         .trim_matches('"')
         .rsplit(['\\', '/'])
         .next()
-        .unwrap_or_default();
-    same_image(peer, ours) || file_name.eq_ignore_ascii_case(IMAGE_FILE_NAME)
+        .unwrap_or_default()
+}
+
+/// Whether `peer` is the installed exe, under its own name or under one of the names the
+/// install and uninstall give it while it runs: `rtm.old.exe`, `rtm.old.<pid>.exe` and
+/// `rtm.uninstall.<pid>.exe`. The renamed names count only inside `install_dir`.
+pub fn is_install_dir_image(peer: &str, install_dir: &Path) -> bool {
+    let peer = normalize_exe_path(peer);
+    let dir = normalize_exe_path(&install_dir.display().to_string());
+    let dir = dir.trim_end_matches('\\');
+    let Some((parent, name)) = peer.rsplit_once('\\') else {
+        return false;
+    };
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    };
+    !dir.is_empty()
+        && parent == dir
+        && (name == IMAGE_FILE_NAME
+            || name == "rtm.old.exe"
+            || numbered("rtm.old.")
+            || numbered("rtm.uninstall."))
 }
 
 /// Whether the `WM_COPYDATA` sender window named in `wparam` belongs to a genuine
@@ -524,7 +667,8 @@ pub fn allow_forwarded_messages(hwnd: HWND) {
     }
 }
 
-fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) {
+/// Sends one tagged payload; returns the receiver's reply, or `None` if it was not delivered.
+fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) -> Option<LRESULT> {
     let cds = COPYDATASTRUCT {
         dwData: tag,
         cbData: bytes.len() as u32,
@@ -545,14 +689,98 @@ fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) {
                 &mut result,
             )
         };
+        if sent != 0 {
+            return Some(result as LRESULT);
+        }
         // Only a UIPI refusal (an elevated primary that has not opened its message filter
         // yet) is worth another try.
         // SAFETY: GetLastError reads the error of the call above.
-        if sent != 0 || unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
             break;
         }
         thread::sleep(POLL_DELAY);
     }
+    None
+}
+
+/// A running instance (another process of this user and session), identified once so that
+/// it can still be reached after its exe was renamed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    hwnd: isize,
+    pid: u32,
+    pub exe: PathBuf,
+}
+
+#[cfg(test)]
+impl Peer {
+    /// A peer with no window, for decisions that only look at the exe.
+    pub fn with_exe(exe: &str) -> Self {
+        Self {
+            hwnd: 0,
+            pid: 0,
+            exe: PathBuf::from(exe),
+        }
+    }
+}
+
+/// The running instance, if any.
+pub fn find_peer() -> Option<Peer> {
+    let (probe, target) = find_peer_window(window_class());
+    if probe != Probe::Genuine {
+        return None;
+    }
+    let pid = window_pid(target);
+    // SAFETY: OpenProcess accepts any PID; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let image = process_image(process);
+    // SAFETY: The handle was opened above and is owned here.
+    unsafe { CloseHandle(process) };
+    let exe = image.filter(|image| !image.is_empty()).map(PathBuf::from)?;
+    Some(Peer {
+        hwnd: target as isize,
+        pid,
+        exe,
+    })
+}
+
+/// The exe of the running instance, if any.
+pub fn peer_exe() -> Option<PathBuf> {
+    find_peer().map(|peer| peer.exe)
+}
+
+/// Asks `peer` to exit for good, as "Exit" in its notification area menu does, and waits up
+/// to 5 s for it to end. The window must still belong to the captured process: a closed
+/// instance whose handle went to another window is never asked. `None` when it is gone or
+/// did not agree.
+pub fn request_quit(peer: &Peer) -> Option<PeerQuit> {
+    let target = peer.hwnd as HWND;
+    // The process handle is taken first, so that the PID cannot be reused under the check.
+    // SAFETY: OpenProcess accepts any PID; a null handle only skips the wait below.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, peer.pid) };
+    // SAFETY: IsWindow accepts any handle value.
+    let same_window = unsafe { IsWindow(target) } != 0 && window_pid(target) == peer.pid;
+    let quit = if same_window {
+        let sender = SenderWindow::create();
+        let sender_hwnd = sender.as_ref().map_or(null_mut(), |sender| sender.0);
+        send_copy_data(target, sender_hwnd, COPYDATA_QUIT_FOR_UPDATE, &[])
+            .and_then(peer_quit_from_reply)
+    } else {
+        None
+    };
+    if !process.is_null() {
+        // SAFETY: The handle was opened above with SYNCHRONIZE and is closed right after.
+        unsafe {
+            if quit.is_some() {
+                WaitForSingleObject(process, PEER_EXIT_TIMEOUT_MS);
+            }
+            CloseHandle(process);
+        }
+    }
+    quit
 }
 
 /// The payload size a tag carries, or `None` for an unknown tag.
@@ -560,6 +788,7 @@ fn payload_len(tag: usize) -> Option<usize> {
     match tag {
         COPYDATA_SELECT_PROCESS => Some(SELECT_PAYLOAD_LEN),
         COPYDATA_REQUESTED_TAB => Some(TAB_PAYLOAD_LEN),
+        COPYDATA_QUIT_FOR_UPDATE => Some(QUIT_PAYLOAD_LEN),
         _ => None,
     }
 }
@@ -572,7 +801,8 @@ fn payload_len(tag: usize) -> Option<usize> {
 /// or zero. Windows then guarantees it points to a `COPYDATASTRUCT` whose `lpData`
 /// is readable for `cbData` bytes for the duration of the call. The tag and size are
 /// validated before the payload is read, so a malformed structure from another
-/// process is rejected rather than trusted.
+/// process is rejected rather than trusted. An empty payload is never read, so its
+/// pointer may be null.
 pub unsafe fn decode_copy_data(lparam: LPARAM) -> Option<CopyDataEvent> {
     if lparam == 0 {
         return None;
@@ -580,7 +810,13 @@ pub unsafe fn decode_copy_data(lparam: LPARAM) -> Option<CopyDataEvent> {
     // SAFETY: Guaranteed by the caller's contract.
     let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
     let expected = payload_len(cds.dwData)?;
-    if cds.cbData as usize != expected || cds.lpData.is_null() {
+    if cds.cbData as usize != expected {
+        return None;
+    }
+    if expected == 0 {
+        return decode_payload(cds.dwData, &[]);
+    }
+    if cds.lpData.is_null() {
         return None;
     }
     // SAFETY: The payload is non-null and `cbData` equals the small fixed size above.
@@ -614,6 +850,7 @@ fn decode_payload(tag: usize, payload: &[u8]) -> Option<CopyDataEvent> {
             };
             RequestedTab::from_wire(code).map(CopyDataEvent::RequestedTab)
         }
+        COPYDATA_QUIT_FOR_UPDATE => payload.is_empty().then_some(CopyDataEvent::QuitForUpdate),
         _ => None,
     }
 }
@@ -731,6 +968,55 @@ mod tests {
             Some(CopyDataEvent::RequestedTab(RequestedTab::Startup))
         );
         assert_eq!(decode_payload(0xdeadbeef, &bytes), None);
+    }
+
+    #[test]
+    fn quit_for_update_payload_round_trips() {
+        assert_eq!(payload_len(COPYDATA_QUIT_FOR_UPDATE), Some(0));
+        assert_eq!(
+            decode_payload(COPYDATA_QUIT_FOR_UPDATE, &[]),
+            Some(CopyDataEvent::QuitForUpdate)
+        );
+        assert_eq!(decode_payload(COPYDATA_QUIT_FOR_UPDATE, &[0]), None);
+        // An empty payload may arrive with a null pointer: that is the whole message.
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_QUIT_FOR_UPDATE,
+            cbData: 0,
+            lpData: null_mut(),
+        };
+        // SAFETY: The structure is live for the call.
+        let decoded = unsafe { decode_copy_data(&cds as *const COPYDATASTRUCT as LPARAM) };
+        assert_eq!(decoded, Some(CopyDataEvent::QuitForUpdate));
+        let wrong_size = COPYDATASTRUCT { cbData: 1, ..cds };
+        // SAFETY: The structure is live; a wrong size is rejected before any read.
+        let decoded = unsafe { decode_copy_data(&wrong_size as *const COPYDATASTRUCT as LPARAM) };
+        assert_eq!(decoded, None);
+        // The reply says where the peer was.
+        assert_eq!(quit_reply(true), 1);
+        assert_eq!(quit_reply(false), 2);
+        assert_eq!(peer_quit_from_reply(1), Some(PeerQuit::WasInTray));
+        assert_eq!(peer_quit_from_reply(2), Some(PeerQuit::WasVisible));
+        assert_eq!(peer_quit_from_reply(0), None);
+        assert_eq!(peer_quit_from_reply(3), None);
+    }
+
+    #[test]
+    fn copy_data_reply_is_zero_for_rejected_messages() {
+        // A rejected sender or an undecodable message: 0, which the sender reads as no reply.
+        assert_eq!(copy_data_reply(None, true), 0);
+        assert_eq!(copy_data_reply(None, false), 0);
+        assert_eq!(peer_quit_from_reply(copy_data_reply(None, true)), None);
+        let quit = Some(CopyDataEvent::QuitForUpdate);
+        assert_eq!(
+            peer_quit_from_reply(copy_data_reply(quit, true)),
+            Some(PeerQuit::WasInTray)
+        );
+        assert_eq!(
+            peer_quit_from_reply(copy_data_reply(quit, false)),
+            Some(PeerQuit::WasVisible)
+        );
+        let tab = Some(CopyDataEvent::RequestedTab(RequestedTab::Processes));
+        assert_eq!(copy_data_reply(tab, true), 1);
     }
 
     #[test]
@@ -883,18 +1169,70 @@ mod tests {
     #[test]
     fn any_copy_of_the_executable_is_a_genuine_peer() {
         let ours = r"C:\Tools\rtm.exe";
-        assert!(is_genuine_image(ours, ours));
-        assert!(is_genuine_image(r"D:\Other folder\RTM.EXE", ours));
-        assert!(is_genuine_image(r"\\?\D:\x\rtm.exe", ours));
+        assert!(is_genuine_image(ours, ours, None));
+        assert!(is_genuine_image(r"D:\Other folder\RTM.EXE", ours, None));
+        assert!(is_genuine_image(r"\\?\D:\x\rtm.exe", ours, None));
         // A renamed copy is still the same file when it is ours.
         assert!(is_genuine_image(
             r"C:\Tools\taskman.exe",
-            r"C:\Tools\taskman.exe"
+            r"C:\Tools\taskman.exe",
+            None
         ));
-        assert!(!is_genuine_image(r"C:\Windows\notepad.exe", ours));
-        assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours));
-        assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours));
-        assert!(!is_genuine_image("", ""));
+        assert!(!is_genuine_image(r"C:\Windows\notepad.exe", ours, None));
+        assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours, None));
+        assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours, None));
+        assert!(!is_genuine_image("", "", None));
+    }
+
+    #[test]
+    fn version_resource_identifies_a_renamed_copy() {
+        assert!(identity_matches(Some("rtm.exe"), Some("RustTaskManager")));
+        assert!(identity_matches(Some("RTM.EXE"), Some("RustTaskManager")));
+        assert!(!identity_matches(Some("rtm.exe"), Some("Other")));
+        assert!(!identity_matches(
+            Some("notepad.exe"),
+            Some("RustTaskManager")
+        ));
+        assert!(!identity_matches(None, Some("RustTaskManager")));
+        assert!(!identity_matches(Some("rtm.exe"), None));
+        assert!(!has_rtm_identity(r"C:\Windows\notepad.exe"));
+        assert!(!has_rtm_identity(r"C:\does\not\exist.exe"));
+    }
+
+    #[test]
+    fn renamed_installed_copies_are_genuine_only_in_the_install_dir() {
+        let dir = Path::new(r"C:\Program Files\RustTaskManager");
+        let ours = r"C:\Users\me\Downloads\rtm.exe";
+        for name in [
+            "rtm.exe",
+            "RTM.OLD.EXE",
+            "rtm.old.exe",
+            "rtm.old.4242.exe",
+            "rtm.uninstall.17.exe",
+        ] {
+            let peer = format!(r"C:\Program Files\RustTaskManager\{name}");
+            assert!(is_install_dir_image(&peer, dir), "{name}");
+            assert!(is_genuine_image(&peer, ours, Some(dir)), "{name}");
+            let verbatim = format!(r"\\?\C:\Program Files\RustTaskManager\{name}");
+            assert!(is_genuine_image(&verbatim, ours, Some(dir)), "{name}");
+        }
+        // The same names elsewhere, or other names in the folder, are not ours.
+        for peer in [
+            r"C:\Tools\rtm.old.exe",
+            r"C:\Tools\rtm.uninstall.17.exe",
+            r"C:\Program Files\RustTaskManager\Sub\rtm.old.exe",
+            r"C:\Program Files\RustTaskManager\rtm.old..exe",
+            r"C:\Program Files\RustTaskManager\rtm.old.x.exe",
+            r"C:\Program Files\RustTaskManager\rtm.uninstall.exe",
+            r"C:\Program Files\RustTaskManager\other.exe",
+        ] {
+            assert!(!is_genuine_image(peer, ours, Some(dir)), "{peer}");
+        }
+        assert!(!is_genuine_image(
+            r"C:\Program Files\RustTaskManager\rtm.old.exe",
+            ours,
+            None
+        ));
     }
 
     #[test]

@@ -78,6 +78,27 @@ columns! {
 }
 
 impl Column {
+    /// The plain-language explanation of the column, for the header tooltip. Obvious
+    /// columns (name, CPU, status...) have none.
+    pub fn help(self) -> Option<Key> {
+        Some(match self {
+            Self::Pid => Key::HelpPid,
+            Self::ParentPid => Key::HelpParentPid,
+            Self::Session => Key::HelpSession,
+            Self::Signature => Key::HelpSignature,
+            Self::CommandLine => Key::HelpCommandLine,
+            Self::Threads => Key::HelpThreads,
+            Self::Handles => Key::HelpHandles,
+            Self::WorkingSet => Key::HelpWorkingSet,
+            Self::PeakWorkingSet => Key::HelpPeakWorkingSet,
+            Self::IoRead => Key::HelpIoRead,
+            Self::IoWrite => Key::HelpIoWrite,
+            Self::Io => Key::HelpIo,
+            Self::CpuTime => Key::HelpCpuTime,
+            _ => return None,
+        })
+    }
+
     pub fn text_value(self, process: &ProcessStats) -> &str {
         let details = process.details.as_deref();
         let file = details.and_then(|details| details.file_info.as_deref());
@@ -917,6 +938,7 @@ pub fn retain_live_keys(keys: &mut HashSet<ProcessKey>, snapshot: &Snapshot) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
     use rtm_core::model::{
         FileInfo, GpuProcessStats, IoCounters, IoRates, ProcessDetails, SystemStats, WindowInfo,
     };
@@ -924,6 +946,20 @@ pub(crate) mod tests {
         sync::Arc,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn obvious_columns_have_no_help() {
+        assert_eq!(Column::Name.help(), None);
+        assert_eq!(Column::Cpu.help(), None);
+        assert_eq!(Column::Status.help(), None);
+    }
+
+    #[test]
+    fn pid_column_has_help() {
+        assert_eq!(Column::Pid.help(), Some(Key::HelpPid));
+        assert_eq!(Column::ParentPid.help(), Some(Key::HelpParentPid));
+        assert_eq!(Column::Signature.help(), Some(Key::HelpSignature));
+    }
 
     pub(crate) fn process(pid: u32, name: &str) -> ProcessStats {
         let key = ProcessKey {

@@ -510,31 +510,41 @@ impl App {
                 Key::StartWithWindowsFailed,
             )
         };
-        let outcome = match std::env::current_exe() {
-            Err(error) => Err(fail(error.to_string(), Key::StartWithWindowsFailed)),
-            Ok(exe) => match autostart::ownership(&exe) {
-                Err(code) => Err(win32(code)),
-                // Ours: remove it (never a value someone else wrote).
-                Ok(autostart::Ownership::Ours) => autostart::disable(&exe).map_err(win32),
-                Ok(state) => match autostart::check_exe(&exe) {
-                    Err(reason) => Err(fail(
-                        language.get(unsafe_body(reason)).to_owned(),
-                        Key::StartWithWindowsUnsafeTitle,
+        let checked = |exe: &std::path::Path| {
+            autostart::check_exe(exe).map_err(|reason| {
+                fail(
+                    language.get(unsafe_body(reason)).to_owned(),
+                    Key::StartWithWindowsUnsafeTitle,
+                )
+            })
+        };
+        let ours = autostart::our_exes();
+        let ours: Vec<&std::path::Path> = ours.iter().map(|path| path.as_path()).collect();
+        // Ownership first: a value of ours (the running or the installed exe) can always be
+        // removed, even with nothing installed; only switching on needs an installed copy.
+        let outcome = match autostart::ownership(&ours) {
+            Err(code) => Err(win32(code)),
+            Ok(state) => {
+                match autostart::toggle_plan(state, integration::install::integration_exe()) {
+                    autostart::TogglePlan::Disable => autostart::disable(&ours).map_err(win32),
+                    autostart::TogglePlan::NeedsInstall => Err(fail(
+                        language.get(Key::InstallRequiredBody).to_owned(),
+                        Key::StartWithWindowsFailed,
                     )),
-                    Ok(()) => match state {
-                        // Another program's value uses the name: ask before replacing it.
-                        autostart::Ownership::Foreign(existing) => {
-                            Err(StartupPrompt::ConfirmReplaceAutostart {
-                                hwnd,
-                                language,
-                                existing,
-                                exe,
-                            })
-                        }
-                        _ => autostart::enable(&exe).map_err(win32),
-                    },
-                },
-            },
+                    autostart::TogglePlan::Enable(exe) => {
+                        checked(&exe).and_then(|()| autostart::enable(&exe).map_err(win32))
+                    }
+                    // Another program's value uses the name: ask before replacing it.
+                    autostart::TogglePlan::AskReplace { existing, exe } => {
+                        checked(&exe).and(Err(StartupPrompt::ConfirmReplaceAutostart {
+                            hwnd,
+                            language,
+                            existing,
+                            exe,
+                        }))
+                    }
+                }
+            }
         };
         if let Err(prompt) = outcome {
             self.startup.prompts.push(prompt);

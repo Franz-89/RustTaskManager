@@ -466,6 +466,17 @@ impl NetColumn {
         }
     }
 
+    /// The plain-language explanation of the column, for the header tooltip.
+    pub fn help(self) -> Option<Key> {
+        match self {
+            Self::Protocol => Some(Key::HelpNetProtocol),
+            Self::LocalPort => Some(Key::HelpNetLocalPort),
+            Self::RemotePort => Some(Key::HelpNetRemotePort),
+            Self::State => Some(Key::HelpNetState),
+            _ => None,
+        }
+    }
+
     pub fn width(self) -> u16 {
         match self {
             Self::Protocol => 70,
@@ -528,6 +539,11 @@ impl ModColumn {
             Self::Base => Key::ModBase,
             Self::Size => Key::ModSize,
         }
+    }
+
+    /// The plain-language explanation of the column, for the header tooltip.
+    pub fn help(self) -> Option<Key> {
+        matches!(self, Self::Base).then_some(Key::HelpModBase)
     }
 
     pub fn width(self) -> u16 {
@@ -605,6 +621,12 @@ mod tests {
     use super::*;
     use rtm_core::security::VtStats;
     use std::{net::IpAddr, path::PathBuf, time::Duration};
+
+    #[test]
+    fn each_port_column_has_its_own_help() {
+        assert_eq!(NetColumn::LocalPort.help(), Some(Key::HelpNetLocalPort));
+        assert_eq!(NetColumn::RemotePort.help(), Some(Key::HelpNetRemotePort));
+    }
 
     fn addr(ip: &str, port: u16) -> SocketAddr {
         SocketAddr::new(ip.parse::<IpAddr>().expect("valid test address"), port)

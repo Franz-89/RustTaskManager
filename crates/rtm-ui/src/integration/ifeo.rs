@@ -10,8 +10,8 @@
 //! checked on the final path (no UNC, no junction or short-name escape).
 
 use super::{
-    ComGuard, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated, post_error,
-    show_error_dialog,
+    ComGuard, ElevatedWork, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated,
+    post_error, raise_if_ownerless, show_error_dialog, system_dir,
 };
 use crate::strings::{Key, Language, wide};
 use std::{
@@ -21,7 +21,6 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 use windows_sys::{
@@ -40,19 +39,25 @@ use windows_sys::{
             Com::CoTaskMemFree,
             Environment::ExpandEnvironmentStringsW,
             Registry::{
-                HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ,
-                REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-                RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
+                REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+                RegDeleteKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+                RegQueryValueExW, RegSetValueExW,
             },
             Threading::{GetExitCodeProcess, WaitForSingleObject},
         },
         UI::{
+            Controls::{
+                TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOGCONFIG,
+                TASKDIALOGCONFIG_0, TD_WARNING_ICON, TDCBF_CANCEL_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
+            },
             Shell::{
                 FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
                 KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
                 SHGetKnownFolderPath, ShellExecuteExW,
             },
-            WindowsAndMessaging::SW_HIDE,
+            WindowsAndMessaging::{IDCANCEL, SW_HIDE},
         },
     },
     core::{GUID, PCWSTR},
@@ -68,8 +73,6 @@ const DRIVE_FIXED: u32 = 3;
 /// How long the unelevated instance waits for the elevated helper after UAC consent.
 const HELPER_TIMEOUT_MS: u32 = 60_000;
 
-static TOGGLE_RUNNING: AtomicBool = AtomicBool::new(false);
-
 /// Current state of the Task Manager IFEO `Debugger` registry value relative to this executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IfeoStatus {
@@ -79,6 +82,8 @@ pub enum IfeoStatus {
     EnabledByUs,
     /// `Debugger` points to a different executable path.
     EnabledByOther(String),
+    /// `Debugger` names an `rtm.exe` that no longer exists (a deleted or moved install).
+    Broken(String),
 }
 
 /// Reason why the current executable path is unsafe to register as the Task Manager replacement.
@@ -145,6 +150,27 @@ pub fn normalize_exe_path(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The executable path named by a `Debugger` command line: the quoted path, or else the text
+/// up to the first `.exe` that ends the text or is followed by whitespace (so arguments after
+/// an unquoted path are dropped, as CreateProcess would read it). Text without `.exe` is
+/// returned whole.
+pub fn debugger_exe_text(command: &str) -> &str {
+    let text = command.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("");
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(".exe") {
+        let end = from + found + 4;
+        if lower[end..].chars().next().is_none_or(char::is_whitespace) {
+            return &text[..end];
+        }
+        from = end;
+    }
+    text
+}
+
 /// The quoted `Debugger` value for `exe` as NUL-terminated UTF-16, built from the
 /// wide path itself so no character is lost to a lossy conversion.
 pub fn debugger_value_wide(exe: &Path) -> Vec<u16> {
@@ -169,11 +195,69 @@ pub fn compare_debugger_value(value: Option<&DebuggerValue>, current_exe: &Path)
         return IfeoStatus::Disabled;
     };
     let current_norm = normalize_exe_path(&current_exe.display().to_string());
-    if !current_norm.is_empty() && normalize_exe_path(&value.expanded) == current_norm {
+    if !current_norm.is_empty()
+        && normalize_exe_path(debugger_exe_text(&value.expanded)) == current_norm
+    {
         IfeoStatus::EnabledByUs
     } else {
         IfeoStatus::EnabledByOther(value.raw.trim().to_owned())
     }
+}
+
+/// The status of a `Debugger` value for the executables that count as ours (the installed
+/// copy and the running one). A value naming an `rtm.exe` that does not exist is `Broken`
+/// whoever wrote it: it is the leftover of an install, not another program.
+pub fn status_for(
+    value: Option<&DebuggerValue>,
+    ours: &[&Path],
+    exists: impl Fn(&Path) -> bool,
+) -> IfeoStatus {
+    let Some(value) = value.filter(|value| !value.raw.trim().is_empty()) else {
+        return IfeoStatus::Disabled;
+    };
+    if debugger_points_to_missing_rtm(value, exists) {
+        return IfeoStatus::Broken(value.raw.trim().to_owned());
+    }
+    let stored = normalize_exe_path(debugger_exe_text(&value.expanded));
+    let is_ours = ours.iter().any(|exe| {
+        let exe = normalize_exe_path(&exe.display().to_string());
+        !exe.is_empty() && exe == stored
+    });
+    if is_ours {
+        IfeoStatus::EnabledByUs
+    } else {
+        IfeoStatus::EnabledByOther(value.raw.trim().to_owned())
+    }
+}
+
+/// The executable the integration writes: the installed copy, else the running one when it is
+/// safe. `None` means nothing can be registered.
+fn target_from(exe: Option<PathBuf>) -> Result<PathBuf, u32> {
+    exe.ok_or(ERROR_BAD_PATHNAME)
+}
+
+/// Whether `exe` may be registered as the Task Manager replacement.
+fn is_registrable(exe: &Path) -> bool {
+    drive_is_fixed(exe) && validate_exe_path(exe, &known_temp_dirs(), &protected_dirs()).is_ok()
+}
+
+/// The checked path the IFEO value must name.
+fn target_exe() -> Result<PathBuf, u32> {
+    let exe = target_from(super::install::integration_exe())?;
+    if is_registrable(&exe) {
+        Ok(exe)
+    } else {
+        Err(ERROR_BAD_PATHNAME)
+    }
+}
+
+/// The live status relative to the installed and the running copy.
+fn live_status(value: Option<&DebuggerValue>) -> Result<IfeoStatus, u32> {
+    let identity = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
+    let installed = super::install::integration_exe();
+    let mut ours = vec![identity.as_path()];
+    ours.extend(installed.as_deref());
+    Ok(status_for(value, &ours, Path::exists))
 }
 
 /// What a registry change has to do once the current value is known.
@@ -190,7 +274,10 @@ fn plan_change(mode: IfeoMode, status: &IfeoStatus, force: bool) -> Result<Chang
     match (mode, status) {
         (IfeoMode::Enable, IfeoStatus::Disabled | IfeoStatus::EnabledByUs) => Ok(Change::Write),
         (IfeoMode::Enable, IfeoStatus::EnabledByOther(_)) if force => Ok(Change::Write),
-        (IfeoMode::Disable, IfeoStatus::EnabledByUs) => Ok(Change::Delete),
+        // A file that no longer exists is replaced without a confirmation, and turning the
+        // replacement off removes it: it only breaks Ctrl+Shift+Esc.
+        (IfeoMode::Enable, IfeoStatus::Broken(_)) => Ok(Change::Write),
+        (IfeoMode::Disable, IfeoStatus::Broken(_) | IfeoStatus::EnabledByUs) => Ok(Change::Delete),
         (IfeoMode::Disable, IfeoStatus::Disabled) => Ok(Change::Nothing),
         (_, IfeoStatus::EnabledByOther(_)) => Err(ERROR_ALREADY_EXISTS),
     }
@@ -296,6 +383,7 @@ pub fn format_dry_run_report(
         Some(IfeoStatus::Disabled) => "none".to_owned(),
         Some(IfeoStatus::EnabledByUs) => "this executable".to_owned(),
         Some(IfeoStatus::EnabledByOther(other)) => format!("another program: {other}"),
+        Some(IfeoStatus::Broken(missing)) => format!("a file that does not exist: {missing}"),
         None => "unreadable".to_owned(),
     };
     match mode {
@@ -306,7 +394,7 @@ pub fn format_dry_run_report(
             if force { "yes (--force)" } else { "no" },
         ),
         IfeoMode::Disable => format!(
-            "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\" (only when it is ours)\n  Current value: {current}"
+            "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\" (only when it is ours or names a missing rtm.exe)\n  Current value: {current}"
         ),
     }
 }
@@ -323,7 +411,7 @@ fn known_temp_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(super) fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut path = null_mut();
     // SAFETY: The folder ID is a static GUID and the output receives a CoTaskMem string.
     let result = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut path) };
@@ -424,11 +512,7 @@ fn identity_path() -> Option<PathBuf> {
 /// Reads the live IFEO status for `taskmgr.exe` without requiring administrator rights.
 /// A registry read error is reported as an error, never as "disabled".
 pub fn query_status_checked() -> Result<IfeoStatus, u32> {
-    let exe = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
-    Ok(compare_debugger_value(
-        read_debugger_value()?.as_ref(),
-        &exe,
-    ))
+    live_status(read_debugger_value()?.as_ref())
 }
 
 /// Status for the menu, where an unreadable value is shown as a foreign one so the
@@ -559,9 +643,14 @@ fn read_value(
 /// When `dry_run` is `true`, nothing is written to the registry; the planned operation is printed.
 pub fn run_cli_mode(mode: IfeoMode, dry_run: bool, force: bool) -> i32 {
     if dry_run {
-        let (exe, validation) = match checked_exe_path() {
+        let (exe, validation) = match target_exe() {
             Ok(path) => (path, Ok(())),
-            Err(reason) => (env::current_exe().unwrap_or_default(), Err(reason)),
+            Err(_) => (
+                env::current_exe().unwrap_or_default(),
+                Err(checked_exe_path()
+                    .err()
+                    .unwrap_or(UnsafePathReason::NotProtectedFolder)),
+            ),
         };
         let status = query_status_checked().ok();
         println!(
@@ -580,15 +669,46 @@ pub fn run_cli_mode(mode: IfeoMode, dry_run: bool, force: bool) -> i32 {
 }
 
 fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
-    let identity = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
-    let status = compare_debugger_value(read_debugger_value()?.as_ref(), &identity);
+    let status = live_status(read_debugger_value()?.as_ref())?;
     match plan_change(mode, &status, force)? {
         Change::Nothing => Ok(()),
-        Change::Write => {
-            let exe = checked_exe_path().map_err(|_| ERROR_BAD_PATHNAME)?;
-            write_debugger(&exe)
-        }
+        Change::Write => write_debugger(&target_exe()?),
         Change::Delete => delete_debugger(),
+    }
+}
+
+/// Whether an existing `Debugger` value names an `rtm.exe` that no longer exists (a
+/// leftover of a deleted or moved install), which an install may safely replace.
+fn debugger_points_to_missing_rtm(value: &DebuggerValue, exists: impl Fn(&Path) -> bool) -> bool {
+    let path = Path::new(debugger_exe_text(&value.expanded));
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("rtm.exe"))
+        && !exists(path)
+}
+
+/// Enables the IFEO replacement for `exe` (the installed copy), used by the elevated
+/// install helper. The path must pass the same safety checks as `--ifeo on`.
+pub(crate) fn enable_for(exe: &Path, force: bool) -> Result<(), u32> {
+    if !is_registrable(exe) {
+        return Err(ERROR_BAD_PATHNAME);
+    }
+    let current = read_debugger_value()?;
+    let status = compare_debugger_value(current.as_ref(), exe);
+    let stale = current
+        .as_ref()
+        .is_some_and(|value| debugger_points_to_missing_rtm(value, Path::exists));
+    match plan_change(IfeoMode::Enable, &status, force || stale)? {
+        Change::Write => write_debugger(exe),
+        Change::Delete | Change::Nothing => Ok(()),
+    }
+}
+
+/// Removes the IFEO replacement when it points at `exe`; any other value is left alone.
+pub(crate) fn disable_if_ours(exe: &Path) -> Result<(), u32> {
+    let status = compare_debugger_value(read_debugger_value()?.as_ref(), exe);
+    match status {
+        IfeoStatus::EnabledByUs => delete_debugger(),
+        IfeoStatus::Disabled | IfeoStatus::EnabledByOther(_) | IfeoStatus::Broken(_) => Ok(()),
     }
 }
 
@@ -640,7 +760,7 @@ fn delete_debugger() -> Result<(), u32> {
             HKEY_LOCAL_MACHINE,
             IFEO_SUBKEY,
             0,
-            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
             &mut hkey,
         )
     };
@@ -652,13 +772,43 @@ fn delete_debugger() -> Result<(), u32> {
     }
     // SAFETY: `hkey` is live and DEBUGGER_VALUE is a static NUL-terminated string.
     let del_status = unsafe { RegDeleteValueW(hkey, DEBUGGER_VALUE) };
+    let mut subkeys = 0u32;
+    let mut values = 0u32;
+    // SAFETY: `hkey` is live; only the two count out-parameters are requested.
+    let info_status = unsafe {
+        RegQueryInfoKeyW(
+            hkey,
+            null_mut(),
+            null_mut(),
+            null(),
+            &mut subkeys,
+            null_mut(),
+            null_mut(),
+            &mut values,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
     // SAFETY: `hkey` was opened above.
     unsafe { RegCloseKey(hkey) };
-    if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
-        Ok(())
-    } else {
-        Err(del_status)
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(del_status);
     }
+    if info_status == ERROR_SUCCESS && should_delete_empty_key(values, subkeys) {
+        // SAFETY: Static NUL-terminated taskmgr.exe subkey (never a parent). The call
+        // would also remove any values, but they were just counted as none; it fails (leaving the
+        // key) if a subkey appeared meanwhile.
+        unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, IFEO_SUBKEY, KEY_WOW64_64KEY, 0) };
+    }
+    Ok(())
+}
+
+/// Whether the `taskmgr.exe` IFEO key is left empty (no values, no subkeys) after removing
+/// our `Debugger` value, so it can be removed too and the registry returns to how it was.
+fn should_delete_empty_key(values: u32, subkeys: u32) -> bool {
+    values == 0 && subkeys == 0
 }
 
 /// Handles `Command::ToggleReplaceTaskManager` from the UI. Dialogs and the cheap
@@ -693,14 +843,102 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
             }
             (IfeoMode::Enable, true)
         }
+        // The file is gone: repair it (with an installed copy) or turn the replacement off.
+        IfeoStatus::Broken(_) => match ask_broken(owner, language, target_exe().is_ok()) {
+            Some(mode) => (mode, false),
+            None => return,
+        },
     };
+    run_toggle(owner, language, mode, force);
+}
 
-    if TOGGLE_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+/// Handles `Command::RepairIntegration`: points the replacement at the installed copy again.
+pub fn repair_from_ui(owner: HWND, language: Language) {
+    // The page may be stale: only a value that is still broken is repaired, and never forced.
+    if !repair_allowed(&query_status()) {
+        super::post_settings_refresh(owner as isize);
         return;
     }
+    if ensure_target(owner, language) {
+        run_toggle(owner, language, IfeoMode::Enable, false);
+    }
+}
+
+/// Whether Repair may start the helper for `status`.
+fn repair_allowed(status: &IfeoStatus) -> bool {
+    matches!(status, IfeoStatus::Broken(_))
+}
+
+/// What a broken replacement can become: repaired, which needs a copy to point at, or
+/// turned off, which never does.
+fn broken_choices(can_repair: bool) -> Vec<IfeoMode> {
+    if can_repair {
+        vec![IfeoMode::Enable, IfeoMode::Disable]
+    } else {
+        vec![IfeoMode::Disable]
+    }
+}
+
+/// Asks what to do with a replacement that points at a missing file: Repair (when there is
+/// a copy to point at) or Restore Task Manager. `None` when the dialog was closed.
+fn ask_broken(owner: HWND, language: Language, can_repair: bool) -> Option<IfeoMode> {
+    let title = wide(language.get(Key::ReplaceTaskManager));
+    let instruction = wide(language.get(Key::SettingReplaceBroken));
+    let content = wide(language.get(Key::IfeoBrokenBody));
+    let labels: Vec<(IfeoMode, Vec<u16>)> = broken_choices(can_repair)
+        .into_iter()
+        .map(|mode| {
+            let key = match mode {
+                IfeoMode::Enable => Key::RepairButton,
+                IfeoMode::Disable => Key::RestoreTaskManagerButton,
+            };
+            (mode, wide(language.get(key)))
+        })
+        .collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| TASKDIALOG_BUTTON {
+            nButtonID: 1001 + index as i32,
+            pszButtonText: label.as_ptr(),
+        })
+        .collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 1001,
+        pfCallback: raise_if_ownerless(owner),
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    if hr < 0 {
+        return None;
+    }
+    usize::try_from(pressed - 1001)
+        .ok()
+        .and_then(|index| labels.get(index))
+        .map(|(mode, _)| *mode)
+}
+
+/// Runs the change on a worker thread (the registry write or the elevated helper). Nothing
+/// happens while another elevated change (an install, for one) is running.
+fn run_toggle(owner: HWND, language: Language, mode: IfeoMode, force: bool) {
+    let title = language.get(Key::ReplaceTaskManager);
+    let Some(work) = ElevatedWork::try_begin() else {
+        return;
+    };
     let owner_id = owner as isize;
     let failed_title = language.get(Key::IfeoErrorTitle);
     let changed = language.get(Key::IfeoChangedBody);
@@ -713,7 +951,7 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
             } else {
                 launch_elevated_helper(owner_id as HWND, mode, force)
             };
-            TOGGLE_RUNNING.store(false, Ordering::Release);
+            drop(work);
             if let Err(code) = result
                 && code != ERROR_CANCELLED
             {
@@ -724,18 +962,35 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
                 };
                 post_error(owner_id, title, failed_title, &message);
             }
+            super::post_settings_refresh(owner_id);
         });
-    if spawned.is_err() {
-        TOGGLE_RUNNING.store(false, Ordering::Release);
+    // A failed spawn drops the closure, and the lock with it.
+    let _ = spawned;
+}
+
+/// Checks that there is an installed (or otherwise safe) copy to register, and says why not.
+fn ensure_target(owner: HWND, language: Language) -> bool {
+    if target_exe().is_ok() {
+        return true;
     }
+    if super::install::integration_exe().is_none() {
+        show_error_dialog(
+            owner,
+            language.get(Key::ReplaceTaskManager),
+            language.get(Key::InstallRequiredTitle),
+            language.get(Key::InstallRequiredBody),
+        );
+    } else {
+        show_unsafe_path_dialog(owner, language, UnsafePathReason::NotProtectedFolder);
+    }
+    false
 }
 
 /// Validate the location and ask the user. `other` is a foreign `Debugger` value
 /// that will be replaced.
 fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool {
     let title = language.get(Key::ReplaceTaskManager);
-    if let Err(reason) = checked_exe_path() {
-        show_unsafe_path_dialog(owner, language, reason);
+    if !ensure_target(owner, language) {
         return false;
     }
     match other {
@@ -747,23 +1002,100 @@ fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool 
             language.get(Key::IfeoEnableButton),
             false,
         ),
-        Some(other) => {
-            let body = format!(
-                "{}\n{}\n\n{}",
-                language.get(Key::IfeoOtherCurrent),
-                other,
-                language.get(Key::IfeoEnableBody),
-            );
-            confirm_task_dialog(
-                owner,
-                title,
-                language.get(Key::IfeoOtherTitle),
-                &body,
-                language.get(Key::IfeoOverwriteButton),
-                true,
-            )
-        }
+        Some(other) => confirm_replace_other(owner, language, other),
     }
+}
+
+/// The answer to the question about another program's Task Manager replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceAnswer {
+    /// Replace it.
+    Replace,
+    /// Go on without replacing it (only offered when `allow_skip` is set).
+    Skip,
+    /// Esc, the close button or Cancel: stop altogether.
+    Cancel,
+}
+
+/// Asks before replacing `other`, the Task Manager replacement another program set up. With
+/// `allow_skip` a second button goes on without the replacement; closing the dialog or Esc
+/// is always [`ReplaceAnswer::Cancel`].
+pub(super) fn ask_replace_other(
+    owner: HWND,
+    language: Language,
+    other: &str,
+    allow_skip: bool,
+) -> ReplaceAnswer {
+    const REPLACE_ID: i32 = 1001;
+    const SKIP_ID: i32 = 1002;
+    let body = format!(
+        "{}\n{}\n\n{}",
+        language.get(Key::IfeoOtherCurrent),
+        other,
+        language.get(Key::IfeoEnableBody),
+    );
+    let title = wide(language.get(Key::ReplaceTaskManager));
+    let instruction = wide(language.get(Key::IfeoOtherTitle));
+    let content = wide(&body);
+    let replace = wide(language.get(Key::IfeoOverwriteButton));
+    let skip = wide(language.get(Key::InstallWithoutReplacingButton));
+    let mut buttons = vec![TASKDIALOG_BUTTON {
+        nButtonID: REPLACE_ID,
+        pszButtonText: replace.as_ptr(),
+    }];
+    if allow_skip {
+        buttons.push(TASKDIALOG_BUTTON {
+            nButtonID: SKIP_ID,
+            pszButtonText: skip.as_ptr(),
+        });
+    }
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL,
+        pfCallback: raise_if_ownerless(owner),
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    if hr < 0 {
+        // The dialog could not be shown: the previous behaviour, no replacement.
+        return if allow_skip {
+            ReplaceAnswer::Skip
+        } else {
+            ReplaceAnswer::Cancel
+        };
+    }
+    match pressed {
+        REPLACE_ID if hr >= 0 => ReplaceAnswer::Replace,
+        SKIP_ID if hr >= 0 && allow_skip => ReplaceAnswer::Skip,
+        _ => ReplaceAnswer::Cancel,
+    }
+}
+
+/// Asks before replacing `other` (the switch's question: Replace or Cancel).
+pub(super) fn confirm_replace_other(owner: HWND, language: Language, other: &str) -> bool {
+    ask_replace_other(owner, language, other, false) == ReplaceAnswer::Replace
+}
+
+/// The install's question: replace, install without the replacement, or cancel the install.
+pub(super) fn ask_replace_for_install(
+    owner: HWND,
+    language: Language,
+    other: &str,
+) -> ReplaceAnswer {
+    ask_replace_other(owner, language, other, true)
 }
 
 fn show_unsafe_path_dialog(owner: HWND, language: Language, reason: UnsafePathReason) {
@@ -798,10 +1130,23 @@ fn helper_arguments(mode: IfeoMode, force: bool) -> String {
 /// Runs the helper elevated and waits for it, at most [`HELPER_TIMEOUT_MS`] after
 /// the user consented. Runs on a worker thread.
 fn launch_elevated_helper(owner: HWND, mode: IfeoMode, force: bool) -> Result<(), u32> {
+    run_elevated_helper(owner, &helper_arguments(mode, force))
+}
+
+/// Runs this exe elevated (`runas`) with `arguments` and waits for it, at most
+/// [`HELPER_TIMEOUT_MS`] after the user consented. `Ok` only for exit code 0; a cancelled UAC
+/// prompt is `ERROR_CANCELLED`. Runs on a worker thread.
+pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u32> {
     let exe = env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
     let mut file = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
     file.push(0);
-    let params = wide(&helper_arguments(mode, force));
+    let params = wide(arguments);
+    // The helper starts in the system folder, never in one it may delete.
+    let directory: Option<Vec<u16>> = system_dir().map(|dir| {
+        let mut units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        units.push(0);
+        units
+    });
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -809,6 +1154,7 @@ fn launch_elevated_helper(owner: HWND, mode: IfeoMode, force: bool) -> Result<()
         lpVerb: w!("runas"),
         lpFile: file.as_ptr(),
         lpParameters: params.as_ptr(),
+        lpDirectory: directory.as_ref().map_or(null(), |dir| dir.as_ptr()),
         nShow: SW_HIDE,
         ..Default::default()
     };
@@ -843,6 +1189,17 @@ mod tests {
     use super::*;
 
     const PROGRAM_FILES: &str = r"C:\Program Files";
+
+    #[test]
+    fn an_emptied_ifeo_key_is_deleted_only_when_nothing_else_is_in_it() {
+        assert!(should_delete_empty_key(0, 0));
+        assert!(
+            !should_delete_empty_key(1, 0),
+            "GlobalFlag or another value"
+        );
+        assert!(!should_delete_empty_key(0, 1), "a subkey");
+        assert!(!should_delete_empty_key(2, 3));
+    }
 
     fn protected() -> Vec<PathBuf> {
         vec![
@@ -1044,6 +1401,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_rtm_debugger_may_be_replaced_but_foreign_ones_not() {
+        let missing = |_: &Path| false;
+        let present = |_: &Path| true;
+        let ours = DebuggerValue::plain(r#""C:\Program Files\RustTaskManager\rtm.exe""#);
+        assert!(debugger_points_to_missing_rtm(&ours, missing));
+        assert!(!debugger_points_to_missing_rtm(&ours, present));
+        let foreign = DebuggerValue::plain(r#""C:\Tools\procexp.exe""#);
+        assert!(!debugger_points_to_missing_rtm(&foreign, missing));
+        // An existing exe of ours is "ours" to the normal comparison: a plain no-op/ok.
+        let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        assert_eq!(
+            compare_debugger_value(Some(&ours), exe),
+            IfeoStatus::EnabledByUs
+        );
+        assert!(
+            plan_change(
+                IfeoMode::Enable,
+                &IfeoStatus::EnabledByOther("x".into()),
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn helper_arguments_carry_force_only_when_requested() {
         assert_eq!(helper_arguments(IfeoMode::Enable, false), "--ifeo on");
         assert_eq!(
@@ -1086,5 +1468,109 @@ mod tests {
         );
         assert!(off.contains("DELETE"));
         assert!(off.contains("Debugger"));
+    }
+
+    #[test]
+    fn debugger_exe_text_drops_arguments_of_quoted_and_unquoted_forms() {
+        assert_eq!(debugger_exe_text(r#""C:\A B\rtm.exe""#), r"C:\A B\rtm.exe");
+        assert_eq!(
+            debugger_exe_text(r#""C:\A B\rtm.exe" --x"#),
+            r"C:\A B\rtm.exe"
+        );
+        assert_eq!(debugger_exe_text(r"C:\A B\rtm.exe"), r"C:\A B\rtm.exe");
+        assert_eq!(
+            debugger_exe_text(r"C:\A B\rtm.exe --x y"),
+            r"C:\A B\rtm.exe"
+        );
+        assert_eq!(debugger_exe_text(r"C:\A B\RTM.EXE  /y"), r"C:\A B\RTM.EXE");
+        assert_eq!(
+            debugger_exe_text(r"C:\a.exe.bak\b.exe -z"),
+            r"C:\a.exe.bak\b.exe"
+        );
+        assert_eq!(debugger_exe_text("  notepad  "), "notepad");
+    }
+
+    #[test]
+    fn unquoted_debugger_with_arguments_is_ours() {
+        let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let value = DebuggerValue {
+            raw: r"C:\Program Files\RustTaskManager\rtm.exe --ifeo".into(),
+            expanded: r"C:\Program Files\RustTaskManager\rtm.exe --ifeo".into(),
+        };
+        assert_eq!(
+            compare_debugger_value(Some(&value), exe),
+            IfeoStatus::EnabledByUs
+        );
+        assert_eq!(
+            status_for(Some(&value), &[exe], |_| true),
+            IfeoStatus::EnabledByUs
+        );
+        // Stale: our exe name with arguments, but the file is gone.
+        assert!(matches!(
+            status_for(Some(&value), &[exe], |_| false),
+            IfeoStatus::Broken(_)
+        ));
+    }
+
+    #[test]
+    fn stale_debugger_is_broken_not_foreign() {
+        let value = DebuggerValue::plain(r#""C:\Program Files\RustTaskManager\rtm.exe""#);
+        let other = Path::new(r"C:\Elsewhere\rtm.exe");
+        assert_eq!(
+            status_for(Some(&value), &[other], |_| false),
+            IfeoStatus::Broken(value.raw.clone())
+        );
+        // A foreign program that still exists stays foreign.
+        let tool = DebuggerValue::plain(r#""C:\Tools\procexp64.exe""#);
+        assert_eq!(
+            status_for(Some(&tool), &[other], |_| false),
+            IfeoStatus::EnabledByOther(tool.raw.clone())
+        );
+        assert_eq!(status_for(None, &[other], |_| false), IfeoStatus::Disabled);
+    }
+
+    #[test]
+    fn debugger_matching_installed_exe_is_ours_even_from_portable_copy() {
+        let installed = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let portable = Path::new(r"D:\Zip\rtm.exe");
+        let value = DebuggerValue::plain(r#""c:\program files\rusttaskmanager\RTM.EXE""#);
+        assert_eq!(
+            status_for(Some(&value), &[installed, portable], |_| true),
+            IfeoStatus::EnabledByUs
+        );
+        assert_eq!(
+            status_for(Some(&value), &[portable], |_| true),
+            IfeoStatus::EnabledByOther(value.raw.clone())
+        );
+    }
+
+    #[test]
+    fn enable_without_integration_exe_is_refused() {
+        assert_eq!(target_from(None), Err(ERROR_BAD_PATHNAME));
+        let exe = PathBuf::from(r"C:\Program Files\RustTaskManager\rtm.exe");
+        assert_eq!(target_from(Some(exe.clone())), Ok(exe));
+    }
+
+    #[test]
+    fn repair_only_runs_for_a_broken_value() {
+        assert!(repair_allowed(&IfeoStatus::Broken("x".into())));
+        assert!(!repair_allowed(&IfeoStatus::EnabledByOther("x".into())));
+        assert!(!repair_allowed(&IfeoStatus::EnabledByUs));
+        assert!(!repair_allowed(&IfeoStatus::Disabled));
+    }
+
+    #[test]
+    fn a_broken_replacement_can_always_be_turned_off() {
+        // Turning it off restores Windows Task Manager, with or without an installed copy.
+        assert_eq!(
+            plan_change(IfeoMode::Disable, &IfeoStatus::Broken("x".into()), false),
+            Ok(Change::Delete)
+        );
+        // Repair needs a copy to point at; turning off never does.
+        assert_eq!(
+            broken_choices(true),
+            vec![IfeoMode::Enable, IfeoMode::Disable]
+        );
+        assert_eq!(broken_choices(false), vec![IfeoMode::Disable]);
     }
 }

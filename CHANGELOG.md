@@ -2,6 +2,22 @@
 
 The section of each version becomes the notes of its release on GitHub.
 
+## [Unreleased]
+
+### Install and uninstall
+- The same `rtm.exe` can install itself to `%ProgramFiles%\RustTaskManager\rtm.exe` with one UAC prompt. On the first run outside Program Files an invitation card offers it, with options to replace Task Manager, start with Windows and add a Start menu shortcut. `Not now` hides the card for that version; running the portable exe from any folder still works.
+- The install registers an entry in Windows "Installed apps", so the app can be uninstalled from there. Uninstalling keeps your settings in `%APPDATA%`.
+- A newer `rtm.exe` offers `Update installation`. If the installed copy is running (for example in the tray), it is asked to close cleanly and the updated copy starts in its place, in the tray if the old one was there.
+- `Repair` resets the Task Manager replacement when it points to an `rtm.exe` that no longer exists. When a copy is installed, the integration options always use the installed path.
+
+### Settings page
+- New Settings page (gear button, `Ctrl+,`, `...` menu or command palette) with General, Appearance, Windows integration, Monitoring, Privacy and network, and About sections. Changes apply immediately.
+- Theme choice: System (default), Light or Dark, applied without restart. Windows high contrast still takes precedence.
+- Popup menus follow the dark theme (Windows 10 version 1903 and later).
+
+### Plain-language help
+- Tooltips on technical column headers and info badges next to technical labels explain terms such as working set, private bytes, handles, commit, ETW and IFEO. The same text is exposed to screen readers.
+
 ## [0.1.0] - 2026-12-16
 
 First public release.

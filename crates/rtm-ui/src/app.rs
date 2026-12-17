@@ -10,11 +10,13 @@ use crate::{
     format::NumberFormat,
     gfx::{self, Graphics},
     history::from_centi_percent,
+    install_banner::InstallBanner,
     integration::{
         args::{LaunchArgs, RequestedTab},
         autostart,
         compact::CompactView,
         explorer, ifeo,
+        install::{self, InstallChoice},
         tray::{TRAY_SAMPLES, TrayIcon},
     },
     menus::{Menu, OverflowState},
@@ -23,13 +25,20 @@ use crate::{
     settings::Settings,
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response, used_memory},
-    theme::Theme,
+    theme::{self, Theme},
+    tooltip::{self, HelpTarget, Tooltip, TooltipAction},
     uia::{
         self, RowId, UiaAction, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaResourceItem, UiaRow,
         UiaRowSummary, UiaTree,
     },
     view_model::{Column, Mode, RowKind, Section, ViewState},
-    views::{View, diagnosis::DiagnosisView, performance::PerformanceView, processes::ProcessView},
+    views::{
+        View,
+        diagnosis::DiagnosisView,
+        performance::PerformanceView,
+        processes::ProcessView,
+        settings::{SettingId, SettingsState, SettingsView, integration_state, replace_tm_state},
+    },
     who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
 };
@@ -61,6 +70,9 @@ pub(crate) enum PendingDialog {
     CloseHandle(rtm_core::model::ProcessKey, rtm_core::handles::HandleTarget),
     Export,
     VirusTotal,
+    Install(InstallChoice),
+    Uninstall,
+    RepairIntegration,
 }
 
 #[derive(Default)]
@@ -113,11 +125,22 @@ pub(crate) struct App {
     theme: Theme,
     geometry: window::Geometry,
     tab: Tab,
+    /// The tab the Settings page returns to.
+    settings_return: Tab,
+    settings_view: SettingsView,
     refresh: Refresh,
     snapshot: Option<Arc<Snapshot>>,
     dirty: bool,
     presented: bool,
     hover_overflow: bool,
+    hover_gear: bool,
+    tooltip: Tooltip,
+    /// A mouse button is held (a press or a drag): no tooltips meanwhile.
+    buttons_held: bool,
+    /// Where the pointer was last seen over the window, for re-tracking after a scroll.
+    hover_point: Option<Point>,
+    /// A wheel scroll moved the content: hover tracking runs again once it is painted.
+    retrack_hover: bool,
     pending_menu: Option<PendingMenu>,
     pending_dialog: Option<PendingDialog>,
     actions: actions_ui::State,
@@ -131,6 +154,10 @@ pub(crate) struct App {
     uia: uia::Controller,
     p4: phase4::State,
     p5: phase5a::State,
+    /// The install card above the view.
+    banner: InstallBanner,
+    /// The version for which "Not now" hid the install card.
+    install_dismissed: Option<String>,
 }
 
 pub(crate) use handles::{
@@ -222,6 +249,11 @@ impl App {
         ));
         let performance = PerformanceView::default();
         let diagnosis = DiagnosisView::new(performance.shared_history());
+        let mut banner = InstallBanner::default();
+        banner.set_offer(install_offer(
+            &args,
+            settings.install_prompt_dismissed.as_deref(),
+        ));
         let mut app = Self {
             motion: Motion::default(),
             keyboard_focus: false,
@@ -251,11 +283,18 @@ impl App {
             theme,
             geometry,
             tab: initial_tab,
+            settings_return: initial_tab,
+            settings_view: SettingsView::default(),
             refresh: settings.refresh,
             snapshot: None,
             dirty: true,
             presented: false,
             hover_overflow: false,
+            hover_gear: false,
+            tooltip: Tooltip::default(),
+            buttons_held: false,
+            hover_point: None,
+            retrack_hover: false,
             pending_menu: None,
             pending_dialog: None,
             actions,
@@ -269,6 +308,8 @@ impl App {
             uia: uia::Controller::default(),
             p4: phase4::State::new(hwnd, language, settings.services_non_microsoft),
             p5: phase5a::State::new(hwnd, SearchEdit::details_filter(hwnd, language)?),
+            banner,
+            install_dismissed: settings.install_prompt_dismissed,
         };
         app.processes
             .pane
@@ -289,6 +330,7 @@ impl App {
     fn measure_controls(&mut self) -> Result<()> {
         if let Some(graphics) = &mut self.graphics {
             self.chrome.measure(graphics, self.language)?;
+            self.settings_view.measure(graphics, self.language)?;
             self.processes.measure_controls(graphics, self.language)?;
             self.performance.measure_controls(graphics, self.language)?;
             self.diagnosis.measure_controls(graphics, self.language)?;
@@ -321,11 +363,18 @@ impl App {
         let width_dips = dpi.dips(width as i32);
         let height_dips = dpi.dips(height as i32);
         self.chrome.layout(width_dips, height_dips);
-        self.processes.layout(self.chrome.view, dpi);
-        self.performance.layout(self.chrome.view, dpi);
-        self.diagnosis.layout(self.chrome.view, dpi);
-        self.p4.services.layout(self.chrome.view, dpi);
-        self.startup.view.layout(self.chrome.view, dpi);
+        self.banner.layout(self.chrome.view, dpi);
+        if !self.banner_visible() {
+            // Hidden (compact mode, Settings): the focus must not come back with the card.
+            self.banner.clear_focus();
+        }
+        let view = self.view_bounds();
+        self.processes.layout(view, dpi);
+        self.performance.layout(view, dpi);
+        self.diagnosis.layout(view, dpi);
+        self.p4.services.layout(view, dpi);
+        self.startup.view.layout(view, dpi);
+        self.settings_view.layout(self.chrome.view, dpi);
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
         if !self.compact_mode {
@@ -336,12 +385,27 @@ impl App {
         self.port_edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         self.handles.edit.place(self.diagnosis.drop_rect(), dpi);
+        self.handles.edit.set_cue(
+            self.diagnosis
+                .drop_cue()
+                .map_or("", |key| self.language.get(key)),
+        );
         self.handles
             .edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         if let Some(palette) = &mut self.palette {
             palette.layout(width_dips, height_dips, dpi);
         }
+    }
+
+    /// The area of the views below the top bar: the install card takes its top on every tab
+    /// but the Settings page, which keeps `chrome.view`. Valid after `layout`.
+    fn view_bounds(&self) -> Rect {
+        let mut view = self.chrome.view;
+        if self.banner.is_shown() {
+            view.top = self.banner.rect().bottom.clamp(view.top, view.bottom);
+        }
+        view
     }
 
     fn view_mut(&mut self) -> &mut dyn View {
@@ -354,6 +418,7 @@ impl App {
             Tab::Diagnosis => &mut self.diagnosis,
             Tab::Services => &mut self.p4.services,
             Tab::Startup => &mut self.startup.view,
+            Tab::Settings => &mut self.settings_view,
         }
     }
 
@@ -374,6 +439,7 @@ impl App {
 
     pub fn animate(&mut self) {
         let enabled = self.theme.motion && !self.geometry.minimized && !self.hidden_to_tray;
+        let settings_running = self.tab == Tab::Settings && self.settings_view.animate(enabled);
         let m = &mut self.motion;
         if m.lens.is_some() {
             let t = ease(&mut m.lens, 180.0, enabled);
@@ -403,7 +469,7 @@ impl App {
         }
         window::animation_timer(
             self.hwnd,
-            m.lens.is_some() || m.sheet.is_some() || m.pane.is_some(),
+            m.lens.is_some() || m.sheet.is_some() || m.pane.is_some() || settings_running,
         );
         if pane {
             self.p5_place_filter();
@@ -430,6 +496,14 @@ impl App {
     }
     pub fn is_compact(&self) -> bool {
         self.compact_mode
+    }
+    /// Whether the window is hidden in the notification area.
+    pub fn is_hidden_to_tray(&self) -> bool {
+        self.hidden_to_tray
+    }
+    /// Whether the install card is on screen (never on the Settings page or in compact mode).
+    fn banner_visible(&self) -> bool {
+        self.banner.is_shown() && !self.compact_mode && self.tab != Tab::Settings
     }
     pub fn always_on_top(&self) -> bool {
         self.always_on_top
@@ -470,6 +544,7 @@ impl App {
             return;
         }
         self.dirty = false;
+        let retrack = std::mem::take(&mut self.retrack_hover);
         let frame_log = frame_log_path();
         let started = frame_log.map(|_| std::time::Instant::now());
         let result = self.draw();
@@ -486,6 +561,9 @@ impl App {
             } else {
                 eprintln!("{error}");
             }
+        } else if retrack && let Some(point) = self.hover_point {
+            // The scrolled content (and its info badges) is on screen now: track it again.
+            self.mouse(MouseEvent::Move(point));
         }
     }
 
@@ -515,6 +593,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            hover_gear: self.hover_gear,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
             note: self
@@ -528,6 +607,8 @@ impl App {
         self.chrome.palette_search =
             (self.palette.is_some() && !self.compact_mode).then(|| self.search.text());
         let compact_mode = self.compact_mode;
+        let banner_focus = self.banner_has_focus();
+        let banner = self.banner_visible().then_some(&self.banner);
         let view: &dyn View = if compact_mode {
             &self.compact
         } else {
@@ -537,6 +618,7 @@ impl App {
                 Tab::Diagnosis => &self.diagnosis,
                 Tab::Services => &self.p4.services,
                 Tab::Startup => &self.startup.view,
+                Tab::Settings => &self.settings_view,
             }
         };
         if let Some(graphics) = &mut self.graphics {
@@ -548,11 +630,24 @@ impl App {
                 && self.palette.is_none();
             graphics.frame(&self.theme, banded, |graphics| {
                 view.paint(graphics, &context)?;
+                if let Some(banner) = banner {
+                    banner.paint(graphics, &context, banner_focus)?;
+                }
                 if !compact_mode {
                     self.chrome.paint(graphics, &context, &status)?;
                 }
                 if let Some(palette) = &self.palette {
                     palette.paint(graphics, &context)?;
+                }
+                if let Some(target) = self.tooltip.visible() {
+                    let dpi = self.geometry.dpi;
+                    let bounds = Rect::new(
+                        0.0,
+                        0.0,
+                        dpi.dips(self.geometry.size.0 as i32),
+                        dpi.dips(self.geometry.size.1 as i32),
+                    );
+                    tooltip::paint_tooltip(graphics, &context, target, bounds)?;
                 }
                 Ok(())
             })?;
@@ -613,8 +708,12 @@ impl App {
         self.numbers = numbers;
         if self.theme != theme {
             self.theme = theme;
+            if self.tab == Tab::Settings {
+                self.refresh_settings();
+            }
             self.reset_motion();
             window::set_theme(theme);
+            theme.apply_menu_mode();
             theme.apply_title_bar(self.hwnd);
             if let Some(graphics) = &mut self.graphics {
                 graphics.clear_theme_cache();
@@ -658,7 +757,7 @@ impl App {
             self.compact.on_snapshot(Arc::clone(&snapshot));
         }
         if gpu != self.processes.gpu_available() {
-            self.processes.layout(self.chrome.view, self.geometry.dpi);
+            self.processes.layout(self.view_bounds(), self.geometry.dpi);
             self.update_sampling();
         }
         self.update_tray(&snapshot);
@@ -804,7 +903,12 @@ impl App {
         self.settings_dirty = false;
         let settings = Settings {
             placement: self.placement,
-            tab: self.tab,
+            tab: if self.tab == Tab::Settings {
+                self.settings_return
+            } else {
+                self.tab
+            },
+            theme: theme::preference(),
             mode: self.processes.state.mode,
             sort: self.processes.state.sort,
             columns: self.processes.state.columns.clone(),
@@ -819,6 +923,7 @@ impl App {
             details_height: self.processes.pane.height().round() as u16,
             check_updates: self.p5.check_updates(),
             last_update_check: self.p5.last_update_check(),
+            install_prompt_dismissed: self.install_dismissed.clone(),
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -846,6 +951,7 @@ impl App {
         if !self.minimize_to_tray || self.hidden_to_tray {
             return;
         }
+        self.hide_tooltip();
         self.hidden_to_tray = true;
         window::hide_window(self.hwnd);
         self.update_sampling();
@@ -913,6 +1019,7 @@ impl App {
         if self.actions.picking {
             return;
         }
+        self.drop_banner_focus();
         if self.palette.is_none() {
             let mut palette = match Palette::new(self.hwnd, self.language, self.search_has_focus())
             {
@@ -1095,10 +1202,92 @@ impl App {
         false
     }
 
+    /// What the current view (or the details pane under the pointer) explains at `point`.
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        if self.palette.is_some() || self.compact_mode {
+            return None;
+        }
+        if self.tab == Tab::Processes && self.processes.pane.contains(point) {
+            return self.processes.pane.help_at(point);
+        }
+        let view: &dyn View = match self.tab {
+            Tab::Processes => &self.processes,
+            Tab::Performance => &self.performance,
+            Tab::Diagnosis => &self.diagnosis,
+            Tab::Services => &self.p4.services,
+            Tab::Startup => &self.startup.view,
+            Tab::Settings => &self.settings_view,
+        };
+        view.help_at(point)
+    }
+
+    /// Drops a pending or visible tooltip.
+    pub(crate) fn hide_tooltip(&mut self) {
+        window::tooltip_timer(self.hwnd, false);
+        if self.tooltip.hide() {
+            self.request_paint();
+        }
+    }
+
+    /// The hover delay elapsed.
+    pub(crate) fn fire_tooltip(&mut self) {
+        window::tooltip_timer(self.hwnd, false);
+        if self.geometry.minimized || self.hidden_to_tray {
+            self.hide_tooltip();
+            return;
+        }
+        if self.tooltip.fire() {
+            self.request_paint();
+        }
+    }
+
+    /// Records whether a mouse button is down, from the `wParam` of a mouse move.
+    pub(crate) fn set_buttons_held(&mut self, held: bool) {
+        self.buttons_held = held;
+    }
+
+    fn track_tooltip(&mut self, event: MouseEvent) {
+        let MouseEvent::Move(point) = event else {
+            self.hover_point = match event {
+                MouseEvent::Leave => None,
+                _ => self.hover_point,
+            };
+            self.hide_tooltip();
+            return;
+        };
+        self.hover_point = Some(point);
+        let target = tooltip::hover_target(self.help_at(point), self.buttons_held);
+        let was_visible = self.tooltip.visible().is_some();
+        match self.tooltip.hover(target) {
+            TooltipAction::None => {}
+            TooltipAction::StartTimer => {
+                window::tooltip_timer(self.hwnd, true);
+                if was_visible {
+                    self.request_paint();
+                }
+            }
+            TooltipAction::Hide => self.hide_tooltip(),
+        }
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) {
+        // A click never leaves the keyboard focus on the card: it acts and lets go.
+        let had_card_focus = matches!(event, MouseEvent::Down(..)) && self.banner.has_focus();
+        if had_card_focus {
+            self.banner.clear_focus();
+        }
+        self.mouse_event(event);
+        if had_card_focus {
+            self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    fn mouse_event(&mut self, event: MouseEvent) {
         if self.actions.picking {
             return;
         }
+        self.track_tooltip(event);
         if matches!(event, MouseEvent::Down(..)) && self.keyboard_focus {
             self.keyboard_focus = false;
             self.request_paint();
@@ -1131,6 +1320,14 @@ impl App {
                 self.search.focus();
                 return;
             }
+            if self.chrome.gear.contains(point) {
+                self.execute(if self.tab == Tab::Settings {
+                    Command::CloseSettings
+                } else {
+                    Command::OpenSettings
+                });
+                return;
+            }
             if self.chrome.overflow.contains(point) {
                 self.open_overflow();
                 return;
@@ -1149,7 +1346,36 @@ impl App {
             self.hover_overflow = hovering;
             self.request_paint();
         }
+        let hovering_gear = match event {
+            MouseEvent::Move(point) => self.chrome.gear.contains(point),
+            MouseEvent::Leave => false,
+            _ => self.hover_gear,
+        };
+        if hovering_gear != self.hover_gear {
+            self.hover_gear = hovering_gear;
+            self.request_paint();
+        }
+        // A drag of the view (a column, a scroll bar) keeps its events while it crosses the card.
+        if self.banner_visible() && !window::has_capture(self.hwnd) {
+            let point = match event {
+                MouseEvent::Down(point, _) | MouseEvent::Move(point) => Some(point),
+                _ => None,
+            };
+            if point.is_some_and(|point| self.banner.rect().contains(point)) {
+                let response = self.banner.mouse(event);
+                self.apply_response(response);
+                return;
+            }
+            if self.banner.has_hover() {
+                let response = self.banner.mouse(MouseEvent::Leave);
+                self.apply_response(response);
+            }
+        }
         let response = self.view_mut().mouse(event);
+        // Only a wheel that moved the content leaves the hover target to be found again.
+        if matches!(event, MouseEvent::Wheel { .. }) && response.changed {
+            self.retrack_hover = true;
+        }
         self.apply_response(response);
         if self.tab == Tab::Startup {
             self.flush_startup_settings();
@@ -1438,12 +1664,192 @@ impl App {
         false
     }
 
+    pub fn on_settings_tab(&self) -> bool {
+        self.tab == Tab::Settings
+    }
+
     pub fn switch_tab(&mut self) {
         self.execute(Command::SwitchTab(self.tab.next()));
     }
 
     pub fn execute(&mut self, command: Command) {
+        self.run_command(command);
+        if self.tab == Tab::Settings {
+            self.refresh_settings();
+        }
+    }
+
+    /// What the Settings page shows, read from the app and, for the integrations, the registry.
+    fn settings_state(&self) -> SettingsState {
+        // Nothing installed (and no safe running copy): the switches can only be turned off.
+        let available = install::integration_exe().is_some();
+        let replace_tm = replace_tm_state(available, &ifeo::query_status());
+        let start_with_windows = integration_state(available, autostart::is_enabled());
+        SettingsState {
+            refresh: self.refresh,
+            confirm_end_task: !self.actions.skip_confirmation,
+            always_on_top: self.always_on_top,
+            compact_mode: self.compact_mode,
+            minimize_to_tray: self.minimize_to_tray,
+            cpu_per_core: self.processes.state.cpu_per_core,
+            theme: theme::preference(),
+            effective_dark: self.theme.dark,
+            replace_tm,
+            start_with_windows,
+            record_in_background: self.record_in_background,
+            check_updates: self.p5.check_updates(),
+            vt_key_saved: phase5a::vt_key_path().is_some_and(|path| path.exists()),
+            install: install::status(),
+        }
+    }
+
+    /// Reads the settings again into the Settings page and redraws it.
+    pub(crate) fn refresh_settings(&mut self) {
+        if self.tab != Tab::Settings {
+            return;
+        }
+        let state = self.settings_state();
+        self.settings_view.set_state(state);
+        if self.settings_view.animating() {
+            self.animate();
+        }
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// UI Automation `SetFocus` on a control of the Settings page or of the install card:
+    /// moves the keyboard focus (and its ring) there, as Tab would.
+    fn focus_setting(&mut self, id: SettingId) -> bool {
+        let moved = if id.is_offer() {
+            self.banner_visible() && self.banner.focus_id(id)
+        } else {
+            self.tab == Tab::Settings && self.settings_view.focus_control(id)
+        };
+        if moved {
+            if id.is_offer() {
+                self.settings_view.clear_focus();
+            } else {
+                self.banner.clear_focus();
+            }
+            self.keyboard_focus = true;
+            window::focus(self.hwnd);
+        }
+        moved
+    }
+
+    /// Whether the keyboard focus is on a control of the install card.
+    /// It must be the real focus target: the main window itself (not the search box or another
+    /// field) and no palette on top.
+    pub fn banner_has_focus(&self) -> bool {
+        self.banner_visible()
+            && self.banner.has_focus()
+            && self.palette.is_none()
+            && window::has_focus(self.hwnd)
+    }
+
+    /// The focus moved to something that is not the card (the search box, the table, another tab).
+    fn drop_banner_focus(&mut self) {
+        if self.banner.has_focus() {
+            self.banner.clear_focus();
+            self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    /// The search box got or lost the keyboard focus.
+    pub fn on_search_focus_change(&mut self) {
+        if self.search_has_focus() {
+            self.drop_banner_focus();
+        }
+        self.request_paint();
+    }
+
+    /// Tab / Shift+Tab with the install card on screen. The card's controls sit between the
+    /// search box and the view: search, then the card, then the view. `true` when the key moved
+    /// the focus in or out of the card; `false` leaves it to the usual Tab handling.
+    pub fn banner_tab_step(&mut self, backward: bool) -> bool {
+        if !self.banner_visible() {
+            self.banner.clear_focus();
+            return false;
+        }
+        if self.banner.has_focus() && !self.banner_has_focus() {
+            // Stale: the focus is elsewhere now.
+            self.banner.clear_focus();
+        }
+        let handled = if self.banner.has_focus() {
+            if self.banner.focus_step(backward) {
+                true
+            } else if backward {
+                self.search.focus();
+                true
+            } else {
+                window::focus(self.hwnd);
+                true
+            }
+        } else if self.search_has_focus() && !backward {
+            self.banner.focus_edge(false);
+            window::focus(self.hwnd);
+            true
+        } else if !self.search_has_focus() && backward {
+            self.banner.focus_edge(true);
+            window::focus(self.hwnd);
+            true
+        } else {
+            false
+        };
+        if handled {
+            self.keyboard_focus = true;
+            self.request_paint();
+            self.sync_uia(false);
+        }
+        handled
+    }
+
+    /// Space or Enter on the focused control of the install card.
+    pub fn banner_activate(&mut self) {
+        let response = self.banner.activate_focused();
+        self.apply_response(response);
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// Escape on the install card: the focus goes back to the view.
+    pub fn banner_leave(&mut self) {
+        self.banner.clear_focus();
+        window::focus(self.hwnd);
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// Tab / Shift+Tab on the Settings page.
+    pub fn settings_focus_step(&mut self, backward: bool) {
+        let response = self.settings_view.focus_step(backward);
+        self.apply_response(response);
+    }
+
+    fn run_command(&mut self, command: Command) {
+        let had_card_focus = self.banner.has_focus();
+        self.banner.on_command(&command);
+        if had_card_focus && !self.banner.has_focus() {
+            self.request_paint();
+            self.sync_uia(false);
+        }
         match command {
+            Command::OpenSettings => {
+                if self.compact_mode {
+                    self.toggle_compact_mode();
+                }
+                if self.tab != Tab::Settings {
+                    self.settings_view.reopen();
+                    self.settings_return = self.tab;
+                    self.execute(Command::SwitchTab(Tab::Settings));
+                }
+            }
+            Command::CloseSettings => {
+                if self.tab == Tab::Settings {
+                    self.execute(Command::SwitchTab(self.settings_return));
+                }
+            }
             Command::OpenCommandPalette => {
                 if self.palette_is_open() {
                     self.dismiss_palette(true);
@@ -1544,6 +1950,7 @@ impl App {
                 return;
             }
             Command::SwitchTab(tab) if self.tab != tab => {
+                self.hide_tooltip();
                 if self.tab == Tab::Processes
                     && self.processes.mouse(MouseEvent::CaptureLost).changed
                 {
@@ -1559,7 +1966,16 @@ impl App {
                 {
                     window::release_capture(self.hwnd);
                 }
-                let slide = self.theme.motion && self.tab != tab && !self.compact_mode;
+                // The Settings page has no tab in the capsule, so nothing slides to or from it.
+                let slide = self.theme.motion
+                    && self.tab != tab
+                    && !self.compact_mode
+                    && self.tab != Tab::Settings
+                    && tab != Tab::Settings;
+                if tab == Tab::Settings || self.tab == Tab::Settings {
+                    self.motion.lens = None;
+                    self.chrome.lens = None;
+                }
                 if slide {
                     self.motion.from = self
                         .chrome
@@ -1621,12 +2037,12 @@ impl App {
                 {
                     setting.visible = !setting.visible;
                 }
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
                 self.update_sampling();
             }
             Command::SetColumnWidth(column, width) => {
                 self.processes.set_column_width(column, width);
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
             }
             Command::MoveColumn(column, to) => {
                 let columns = &mut self.processes.state.columns;
@@ -1634,7 +2050,7 @@ impl App {
                     let setting = columns.remove(from);
                     columns.insert(to.min(columns.len()), setting);
                 }
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
             }
             Command::SetRefreshInterval(refresh) if self.refresh != refresh => {
                 self.refresh = refresh;
@@ -1698,9 +2114,18 @@ impl App {
                 explorer::restart_explorer();
                 return;
             }
+            Command::ToggleEndTaskConfirmation => {
+                self.actions.skip_confirmation = !self.actions.skip_confirmation;
+            }
             Command::ToggleAlwaysOnTop => {
                 self.always_on_top = !self.always_on_top;
                 window::set_topmost(self.hwnd, self.always_on_top || self.compact_mode);
+            }
+            Command::SetTheme(preference) => {
+                theme::set_preference(preference);
+                self.on_setting_change();
+                self.schedule_save();
+                return;
             }
             Command::ToggleCompactMode => {
                 self.toggle_compact_mode();
@@ -1729,6 +2154,22 @@ impl App {
             Command::ToggleReplaceTaskManager => {
                 self.queue_dialog(PendingDialog::ReplaceTaskManager);
                 return;
+            }
+            Command::Install(choice) => {
+                self.queue_dialog(PendingDialog::Install(choice));
+                return;
+            }
+            Command::Uninstall => {
+                self.queue_dialog(PendingDialog::Uninstall);
+                return;
+            }
+            Command::RepairIntegration => {
+                self.queue_dialog(PendingDialog::RepairIntegration);
+                return;
+            }
+            Command::DismissInstallOffer => {
+                self.install_dismissed = Some(self.banner.dismiss());
+                self.layout();
             }
             Command::About => {
                 self.queue_dialog(PendingDialog::About);
@@ -1868,6 +2309,10 @@ impl App {
         let mut changed = false;
         let mut visible_changed = false;
         for action in actions {
+            if !matches!(action, UiaAction::FocusSetting(id) if id.is_offer()) {
+                // Every other action moves or uses something else: the card gives up the focus.
+                self.drop_banner_focus();
+            }
             match action {
                 UiaAction::SelectTab(tab) => {
                     self.execute(Command::SwitchTab(tab));
@@ -1880,6 +2325,9 @@ impl App {
                 }
                 UiaAction::OpenOverflow => {
                     self.open_overflow();
+                }
+                UiaAction::OpenSettings => {
+                    self.execute(Command::OpenSettings);
                 }
                 UiaAction::SelectRow(key) => {
                     if let Some(response) = self.processes.table.select_process(key) {
@@ -1972,6 +2420,39 @@ impl App {
                         self.execute(command);
                     }
                 }
+                UiaAction::CloseSettings => self.execute(Command::CloseSettings),
+                UiaAction::SelectSettingsSection(section) => {
+                    if self.tab == Tab::Settings {
+                        self.settings_view.open_section(section);
+                        changed = true;
+                    }
+                }
+                UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) if id.is_offer() => {
+                    if self.banner_visible() {
+                        let response = self.banner.activate_id(id);
+                        self.apply_response(response);
+                    }
+                }
+                UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) => {
+                    if self.tab == Tab::Settings
+                        && let Some(command) = self.settings_view.command_for(id, None)
+                    {
+                        self.execute(command);
+                    }
+                }
+                UiaAction::SelectSettingSegment(id, index) => {
+                    if self.tab == Tab::Settings
+                        && let Some(command) =
+                            self.settings_view.command_for(id, Some(usize::from(index)))
+                    {
+                        self.execute(command);
+                    }
+                }
+                UiaAction::FocusSetting(id) => {
+                    if self.focus_setting(id) {
+                        changed = true;
+                    }
+                }
                 UiaAction::SelectPaneTab(tab) => self.execute(Command::DetailsSubTab(tab)),
                 UiaAction::InvokeBrowse => self.execute(Command::BrowseFile),
                 UiaAction::InvokeFindPort => self.execute(Command::QueryPort),
@@ -2005,6 +2486,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            hover_gear: self.hover_gear,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
             note: self
@@ -2029,12 +2511,23 @@ impl App {
             tab: self.tab,
             tabs: self.chrome.tab_rects(),
             search_rect: self.chrome.search,
+            gear_rect: self.chrome.gear,
             overflow_rect: self.chrome.overflow,
             status_rect: self.chrome.status_rect(),
             status_text,
             mode: self.processes.state.mode,
             mode_segments: self.processes.mode_segments(),
             diagnosis_badge: self.badge,
+            banner: if self.banner_visible() {
+                let has_focus = self.banner_has_focus();
+                let mut rows = self.banner.uia(self.language);
+                for row in &mut rows {
+                    row.focused &= has_focus;
+                }
+                rows
+            } else {
+                Vec::new()
+            },
             ..UiaTree::default()
         };
 
@@ -2069,6 +2562,9 @@ impl App {
                             col_index,
                             name: crate::table::header_text(column, system, io_rate, &context)
                                 .into_owned(),
+                            help: column
+                                .help()
+                                .map(|key| context.language.get(key).to_owned()),
                             rect: clipped,
                             offscreen,
                         }
@@ -2219,9 +2715,13 @@ impl App {
                             },
                         ]
                     });
-                let (title, figures) = self.performance.detail_figures(&context);
+                let (title, figures, helps) = self.performance.detail_figures(&context);
                 tree.perf_detail_title = title;
                 tree.perf_figures = figures;
+                tree.perf_figure_help = helps
+                    .into_iter()
+                    .map(|key| key.map(|key| context.language.get(key).to_owned()))
+                    .collect();
             }
             Tab::Startup => {
                 tree.list_title = context.language.get(Key::StartupTabList).to_owned();
@@ -2246,10 +2746,26 @@ impl App {
                 tree.diag_browse_rect = self.diagnosis.browse_rect();
                 tree.diag_find_rect = self.diagnosis.find_rect();
             }
+            Tab::Settings => tree.settings = self.settings_view.uia(self.language),
         }
 
         tree
     }
+}
+
+/// What the install card offers at startup: compares this exe with the installed copy.
+fn install_offer(args: &LaunchArgs, dismissed: Option<&str>) -> install::Offer {
+    let installed = install::installed_exe();
+    let running_installed = std::env::current_exe()
+        .is_ok_and(|exe| install::is_running_installed(&exe, installed.as_deref()));
+    install::offer(
+        crate::integration::about::APP_VERSION,
+        running_installed,
+        &install::status(),
+        dismissed,
+        args.via_ifeo,
+        args.tray,
+    )
 }
 
 /// File named by the developer variable `RTM_FRAME_LOG`; each painted frame appends a line

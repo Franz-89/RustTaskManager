@@ -45,6 +45,8 @@ use self::{
     version::query_version_info,
 };
 
+pub use version::file_version;
+
 /// `GetDriveTypeW` result for network drives.
 const DRIVE_REMOTE: u32 = 4;
 

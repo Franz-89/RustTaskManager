@@ -5,6 +5,7 @@ use crate::{
     gfx::{Graphics, TextStyle},
     metrics::{self as m, Dpi, Point, Rect},
     table::{Modifiers, MouseEvent, PaintContext, Response, Table},
+    tooltip::HelpTarget,
     view_model::{self, AUTO_NAME_WIDTH, Column, Mode, Row, ViewState},
 };
 use rtm_core::model::{ProcessKey, SamplingMode, Snapshot};
@@ -163,6 +164,15 @@ impl ProcessView {
 }
 
 impl View for ProcessView {
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        let (column, anchor) = self.table.header_column_at(point)?;
+        Some(HelpTarget {
+            title: column.label(),
+            body: column.help()?,
+            anchor,
+        })
+    }
+
     fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
         self.bounds = bounds;
         let top = bounds.top + m::MODE_HEIGHT + 2.0 * m::MODE_MARGIN;

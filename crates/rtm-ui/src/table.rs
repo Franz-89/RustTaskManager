@@ -393,6 +393,20 @@ impl Table {
         self.header().contains(point)
     }
 
+    /// The column whose header is under `point`, with the rectangle of its header cell.
+    pub fn header_column_at(&self, point: Point) -> Option<(Column, Rect)> {
+        let header = self.header();
+        if !header.contains(point) {
+            return None;
+        }
+        // No tooltip on a resize grip: the pointer is aiming for it.
+        if self.resize_edge(point).is_some() {
+            return None;
+        }
+        let cell = self.cell_at(point)?;
+        Some((cell.column, self.cell_rect(cell, header)))
+    }
+
     fn header(&self) -> Rect {
         Rect::new(
             self.bounds.left,
@@ -1425,6 +1439,40 @@ mod tests {
             up.command,
             Some(Command::SetColumnWidth(Column::Cpu, m::MIN_COLUMN))
         );
+    }
+
+    #[test]
+    fn header_column_at_maps_points_to_columns() {
+        let state = ViewState::default();
+        let mut table = Table::default();
+        table.layout(Rect::new(0.0, 0.0, 1100.0, 700.0), &state, false);
+        let cpu = *table
+            .cells
+            .iter()
+            .find(|cell| cell.column == Column::Cpu)
+            .unwrap();
+        let (column, rect) = table
+            .header_column_at(header_point((cpu.left + cpu.right) / 2.0))
+            .unwrap();
+        assert_eq!(column, Column::Cpu);
+        assert_eq!((rect.left, rect.right), (cpu.left, cpu.right));
+        assert_eq!(rect.top, table.header_rect().top);
+        assert_eq!(rect.bottom, table.header_rect().bottom);
+        let body = Point {
+            x: cpu.left + 5.0,
+            y: table.body_rect().top + 5.0,
+        };
+        assert_eq!(table.header_column_at(body), None);
+        assert_eq!(table.header_column_at(Point { x: -5.0, y: 5.0 }), None);
+        // The resize grip on the right edge of the cell shows no tooltip.
+        assert_eq!(table.header_column_at(header_point(cpu.right)), None);
+        // With the content scrolled sideways the rectangle follows the cell.
+        table.scroll_x = 30.0;
+        let (column, rect) = table
+            .header_column_at(header_point((cpu.left + cpu.right) / 2.0 - 30.0))
+            .unwrap();
+        assert_eq!(column, Column::Cpu);
+        assert_eq!((rect.left, rect.right), (cpu.left - 30.0, cpu.right - 30.0));
     }
 
     #[test]
