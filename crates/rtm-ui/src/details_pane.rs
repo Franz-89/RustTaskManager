@@ -212,9 +212,7 @@ impl DetailsPane {
         if let Some(target) = self.badges.target_at(point) {
             return Some(target);
         }
-        if self.target.is_none() {
-            return None;
-        }
+        self.target?;
         match self.tab {
             SubTab::General => None,
             SubTab::Network => {
