@@ -63,7 +63,8 @@ const BLOCK_ROWS: usize = 5;
 const BLOCK_HEADER: f32 = 24.0;
 const LINE_HEIGHT: f32 = 18.0;
 const PORT_WIDTH: f32 = 84.0;
-const CUE_MARGIN: f32 = 10.0;
+/// Room the edit keeps on each side of its text: the cell padding and the edit's own inset.
+const CUE_MARGIN: f32 = crate::metrics::CELL_PAD + 2.0;
 const FIELD_HEIGHT: f32 = 28.0;
 const SPLIT_FRACTION: f32 = 0.55;
 const MIN_FINDINGS_WIDTH: f32 = 320.0;
@@ -368,6 +369,7 @@ struct Widths {
     port_label: f32,
     /// The full hint of the search field.
     cue: f32,
+    cue_short: f32,
     find: f32,
     show: f32,
     end: f32,
@@ -382,6 +384,7 @@ impl Default for Widths {
             browse: 84.0,
             port_label: 32.0,
             cue: 0.0,
+            cue_short: 0.0,
             find: 56.0,
             show: 56.0,
             end: 76.0,
@@ -463,6 +466,7 @@ impl DiagnosisView {
             browse: button(Key::Browse)?,
             port_label,
             cue: button(Key::HandlesFieldCue)? - pad,
+            cue_short: button(Key::HandlesFieldCueShort)? - pad,
             find: button(Key::WhoFind)?,
             show: button(Key::DiagShow)?,
             end: button(Key::DiagEndTask)?.max(button(Key::HandlesCloseAction)?),
@@ -503,12 +507,15 @@ impl DiagnosisView {
     }
 
     /// The hint of the search field: the full one when it fits, a shorter one in a narrow window.
-    pub(crate) fn drop_cue(&self) -> Key {
+    pub(crate) fn drop_cue(&self) -> Option<Key> {
         // The edit keeps a margin on both sides of its text.
-        if self.widths.cue + 2.0 * CUE_MARGIN <= self.layout.drop_zone.width() {
-            Key::HandlesFieldCue
+        let room = self.layout.drop_zone.width() - 2.0 * CUE_MARGIN;
+        if self.widths.cue <= room {
+            Some(Key::HandlesFieldCue)
+        } else if self.widths.cue_short <= room {
+            Some(Key::HandlesFieldCueShort)
         } else {
-            Key::HandlesFieldCueShort
+            None
         }
     }
 
@@ -2686,10 +2693,14 @@ mod tests {
     fn a_narrow_search_field_gets_the_short_hint() {
         let mut view = view(10);
         view.widths.cue = 1000.0;
+        view.widths.cue_short = 50.0;
         view.layout(Rect::new(0.0, 44.0, 1100.0, 696.0), Dpi::new(96));
-        assert_eq!(view.drop_cue(), Key::HandlesFieldCueShort);
+        assert_eq!(view.drop_cue(), Some(Key::HandlesFieldCueShort));
         view.widths.cue = 50.0;
-        assert_eq!(view.drop_cue(), Key::HandlesFieldCue);
+        assert_eq!(view.drop_cue(), Some(Key::HandlesFieldCue));
+        view.widths.cue = 1000.0;
+        view.widths.cue_short = 1000.0;
+        assert_eq!(view.drop_cue(), None);
     }
 
     #[test]

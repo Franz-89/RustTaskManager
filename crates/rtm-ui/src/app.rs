@@ -385,9 +385,11 @@ impl App {
         self.port_edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         self.handles.edit.place(self.diagnosis.drop_rect(), dpi);
-        self.handles
-            .edit
-            .set_cue(self.language.get(self.diagnosis.drop_cue()));
+        self.handles.edit.set_cue(
+            self.diagnosis
+                .drop_cue()
+                .map_or("", |key| self.language.get(key)),
+        );
         self.handles
             .edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
@@ -1247,10 +1249,6 @@ impl App {
         let MouseEvent::Move(point) = event else {
             self.hover_point = match event {
                 MouseEvent::Leave => None,
-                MouseEvent::Wheel { .. } => {
-                    self.retrack_hover = true;
-                    self.hover_point
-                }
                 _ => self.hover_point,
             };
             self.hide_tooltip();
@@ -1364,6 +1362,10 @@ impl App {
             }
         }
         let response = self.view_mut().mouse(event);
+        // Only a wheel that moved the content leaves the hover target to be found again.
+        if matches!(event, MouseEvent::Wheel { .. }) && response.changed {
+            self.retrack_hover = true;
+        }
         self.apply_response(response);
         if self.tab == Tab::Startup {
             self.flush_startup_settings();

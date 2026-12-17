@@ -984,7 +984,25 @@ pub(crate) fn wrap_lines(
             if line.is_empty() || measure(&candidate)? <= width {
                 line = candidate;
             } else {
-                lines.push(std::mem::replace(&mut line, word.to_owned()));
+                lines.push(std::mem::take(&mut line));
+                line = word.to_owned();
+            }
+            // A single word wider than the line is cut by characters.
+            while measure(&line)? > width {
+                let mut cut = 0;
+                for (index, ch) in line.char_indices() {
+                    let end = index + ch.len_utf8();
+                    if end > cut && (cut == 0 || measure(&line[..end])? <= width) {
+                        cut = end;
+                    } else {
+                        break;
+                    }
+                }
+                if cut == 0 || cut >= line.len() {
+                    break;
+                }
+                let rest = line.split_off(cut);
+                lines.push(std::mem::replace(&mut line, rest));
             }
         }
         lines.push(line);
@@ -1384,6 +1402,14 @@ pub fn info_badge_rect(label: Rect, label_width: f32, dpi: Dpi) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_word_wider_than_the_line_is_cut_by_characters() {
+        let measure = |s: &str| Ok(s.chars().count() as f32 * 10.0);
+        let lines = super::wrap_lines("ab abcdefghij k", 40.0, measure).unwrap();
+        assert_eq!(lines, ["ab", "abcd", "efgh", "ij k"]);
+        assert!(super::wrap_lines("", 40.0, measure).unwrap().is_empty());
+    }
+
     use super::*;
 
     fn theme(dark: bool, transparent: bool) -> Theme {

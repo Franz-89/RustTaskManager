@@ -178,6 +178,8 @@ pub fn placement(anchor: Rect, size: (f32, f32), bounds: Rect, gap: f32) -> Rect
         let above = anchor.top - gap - height;
         if above >= bounds.top { above } else { below }
     };
+    // Taller than both sides allow: stay inside the window at the cost of covering the anchor.
+    let top = top.min(bounds.bottom - height).max(bounds.top);
     Rect::new(left, top, left + width, top + height)
 }
 
@@ -394,6 +396,20 @@ mod tests {
         let anchor = Rect::new(100.0, 560.0, 140.0, 580.0);
         let r = placement(anchor, (200.0, 50.0), BOUNDS, 6.0);
         assert_eq!(r.top, 504.0);
+    }
+
+    #[test]
+    fn placement_clamps_vertically_when_nothing_fits() {
+        let anchor = Rect::new(100.0, 250.0, 140.0, 270.0);
+        let r = placement(
+            anchor,
+            (200.0, 500.0),
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            6.0,
+        );
+        assert_eq!((r.top, r.bottom), (100.0, 600.0));
+        let r = placement(anchor, (200.0, 700.0), BOUNDS, 6.0);
+        assert_eq!(r.top, 0.0);
     }
 
     #[test]
