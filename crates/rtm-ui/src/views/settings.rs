@@ -1568,6 +1568,31 @@ mod tests {
     }
 
     #[test]
+    fn viewport_stays_inside_the_bounds_and_ignores_points_outside() {
+        for (width, height) in [(900.0, 400.0), (500.0, 400.0)] {
+            let mut view = view(width, height);
+            view.scroll_by(60.0);
+            let page = &view.page;
+            assert!(page.viewport.bottom <= height - EDGE + 0.01);
+            assert!(page.viewport.top >= page.nav[0].1.top);
+            // A row's control that is scrolled below the viewport cannot be hit.
+            let below = view
+                .page
+                .cards
+                .iter()
+                .flat_map(|card| &card.rows)
+                .find(|row| row.control.top >= page.viewport.bottom);
+            if let Some(row) = below {
+                let at = Point {
+                    x: (row.control.left + row.control.right) / 2.0,
+                    y: row.control.top + 1.0,
+                };
+                assert_eq!(view.hit(at), None);
+            }
+        }
+    }
+
+    #[test]
     fn scroll_is_clamped_to_content() {
         let bounds = Rect::new(0.0, 0.0, 900.0, 400.0);
         let top = layout_page(

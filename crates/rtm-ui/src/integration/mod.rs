@@ -38,12 +38,14 @@ use windows_sys::{
         },
         UI::{
             Controls::{
-                TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOGCONFIG,
-                TASKDIALOGCONFIG_0, TD_ERROR_ICON, TD_INFORMATION_ICON, TD_WARNING_ICON,
-                TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TaskDialog,
-                TaskDialogIndirect,
+                PFTASKDIALOGCALLBACK, TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS,
+                TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON, TD_INFORMATION_ICON,
+                TD_WARNING_ICON, TDCBF_CANCEL_BUTTON, TDCBF_OK_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TDN_CREATED, TaskDialogIndirect,
             },
-            WindowsAndMessaging::{IDCANCEL, PostMessageW, WM_APP},
+            WindowsAndMessaging::{
+                BringWindowToTop, IDCANCEL, PostMessageW, SetForegroundWindow, WM_APP,
+            },
         },
     },
     core::PCWSTR,
@@ -73,24 +75,50 @@ pub fn is_elevated() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
+/// TaskDialog callback that brings the dialog to the foreground once it exists.
+unsafe extern "system" fn raise_dialog_callback(
+    hwnd: HWND,
+    msg: u32,
+    _wparam: usize,
+    _lparam: isize,
+    _data: isize,
+) -> i32 {
+    if msg == TDN_CREATED as u32 {
+        // SAFETY: `hwnd` is the live TaskDialog window passed by the notification.
+        unsafe {
+            SetForegroundWindow(hwnd);
+            BringWindowToTop(hwnd);
+        }
+    }
+    0
+}
+
+/// The callback to put in `pfCallback`: an owner-less dialog (one opened by a launch with no
+/// window, e.g. from Windows' "Installed apps") is raised to the foreground so it does not
+/// appear behind other windows; owned dialogs keep the default behavior.
+pub fn raise_if_ownerless(owner: HWND) -> PFTASKDIALOGCALLBACK {
+    owner.is_null().then_some(raise_dialog_callback as _)
+}
+
 /// Displays a simple TaskDialog with an OK button and the chosen system icon.
 pub fn show_task_dialog(owner: HWND, title: &str, instruction: &str, content: &str, icon: PCWSTR) {
     let title = wide(title);
     let instruction = wide(instruction);
     let content = wide(content);
-    // SAFETY: All wide strings are NUL-terminated and live across the synchronous TaskDialog call.
-    unsafe {
-        TaskDialog(
-            owner,
-            null_mut(),
-            title.as_ptr(),
-            instruction.as_ptr(),
-            content.as_ptr(),
-            TDCBF_OK_BUTTON,
-            icon,
-            null_mut(),
-        );
-    }
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_OK_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 { pszMainIcon: icon },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        pfCallback: raise_if_ownerless(owner),
+        ..Default::default()
+    };
+    // SAFETY: `config` and all wide strings are NUL-terminated and live across the synchronous call.
+    unsafe { TaskDialogIndirect(&config, null_mut(), null_mut(), null_mut()) };
 }
 
 pub fn show_info_dialog(owner: HWND, title: &str, instruction: &str, content: &str) {
@@ -134,6 +162,7 @@ pub fn confirm_task_dialog(
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         nDefaultButton: if default_cancel { IDCANCEL } else { CONFIRM_ID },
+        pfCallback: raise_if_ownerless(owner),
         ..Default::default()
     };
     let mut pressed = 0i32;

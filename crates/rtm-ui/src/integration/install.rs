@@ -9,7 +9,7 @@ use super::{
     ComGuard, ElevatedWork,
     args::{LaunchArgs, format_key},
     autostart, confirm_task_dialog, format_win32_error, ifeo, is_elevated, launch, post_error,
-    show_error_dialog,
+    raise_if_ownerless, show_error_dialog,
     single_instance::{self, Peer, PeerQuit},
     system_dir,
 };
@@ -1107,6 +1107,7 @@ fn ask_update(language: Language, installed_version: &str) -> UpdateAnswer {
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         nDefaultButton: UPDATE_ID,
+        pfCallback: raise_if_ownerless(null_mut()),
         ..Default::default()
     };
     let mut pressed = 0i32;

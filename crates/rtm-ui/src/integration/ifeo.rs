@@ -11,7 +11,7 @@
 
 use super::{
     ComGuard, ElevatedWork, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated,
-    post_error, show_error_dialog, system_dir,
+    post_error, raise_if_ownerless, show_error_dialog, system_dir,
 };
 use crate::strings::{Key, Language, wide};
 use std::{
@@ -39,9 +39,10 @@ use windows_sys::{
             Com::CoTaskMemFree,
             Environment::ExpandEnvironmentStringsW,
             Registry::{
-                HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_EXPAND_SZ,
-                REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-                RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
+                REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+                RegDeleteKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+                RegQueryValueExW, RegSetValueExW,
             },
             Threading::{GetExitCodeProcess, WaitForSingleObject},
         },
@@ -741,7 +742,7 @@ fn delete_debugger() -> Result<(), u32> {
             HKEY_LOCAL_MACHINE,
             IFEO_SUBKEY,
             0,
-            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
             &mut hkey,
         )
     };
@@ -753,13 +754,42 @@ fn delete_debugger() -> Result<(), u32> {
     }
     // SAFETY: `hkey` is live and DEBUGGER_VALUE is a static NUL-terminated string.
     let del_status = unsafe { RegDeleteValueW(hkey, DEBUGGER_VALUE) };
+    let mut subkeys = 0u32;
+    let mut values = 0u32;
+    // SAFETY: `hkey` is live; only the two count out-parameters are requested.
+    let info_status = unsafe {
+        RegQueryInfoKeyW(
+            hkey,
+            null_mut(),
+            null_mut(),
+            null(),
+            &mut subkeys,
+            null_mut(),
+            null_mut(),
+            &mut values,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
     // SAFETY: `hkey` was opened above.
     unsafe { RegCloseKey(hkey) };
-    if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
-        Ok(())
-    } else {
-        Err(del_status)
+    if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+        return Err(del_status);
     }
+    if info_status == ERROR_SUCCESS && should_delete_empty_key(values, subkeys) {
+        // SAFETY: Static NUL-terminated taskmgr.exe subkey (never a parent); the call fails
+        // harmlessly if the key gained content meanwhile.
+        unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, IFEO_SUBKEY, KEY_WOW64_64KEY, 0) };
+    }
+    Ok(())
+}
+
+/// Whether the `taskmgr.exe` IFEO key is left empty (no values, no subkeys) after removing
+/// our `Debugger` value, so it can be removed too and the registry returns to how it was.
+fn should_delete_empty_key(values: u32, subkeys: u32) -> bool {
+    values == 0 && subkeys == 0
 }
 
 /// Handles `Command::ToggleReplaceTaskManager` from the UI. Dialogs and the cheap
@@ -868,6 +898,7 @@ fn ask_broken(owner: HWND, language: Language, can_repair: bool) -> Option<IfeoM
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         nDefaultButton: 1001,
+        pfCallback: raise_if_ownerless(owner),
         ..Default::default()
     };
     let mut pressed = 0i32;
@@ -1065,6 +1096,17 @@ mod tests {
     use super::*;
 
     const PROGRAM_FILES: &str = r"C:\Program Files";
+
+    #[test]
+    fn an_emptied_ifeo_key_is_deleted_only_when_nothing_else_is_in_it() {
+        assert!(should_delete_empty_key(0, 0));
+        assert!(
+            !should_delete_empty_key(1, 0),
+            "GlobalFlag or another value"
+        );
+        assert!(!should_delete_empty_key(0, 1), "a subkey");
+        assert!(!should_delete_empty_key(2, 3));
+    }
 
     fn protected() -> Vec<PathBuf> {
         vec![

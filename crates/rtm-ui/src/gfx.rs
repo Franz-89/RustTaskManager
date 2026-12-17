@@ -1380,6 +1380,13 @@ impl Graphics {
         if area.is_empty() {
             return Ok(());
         }
+        // The GDI clip of the memory DC does not stop glyphs from being blended, so when the text
+        // may cross the clip, the pixels outside it are saved and put back after drawing.
+        let reach = self
+            .to_pixels(rect.expand(3.0))
+            .intersect(self.surface.bounds());
+        let guard = (!reach.is_empty() && reach.intersect(self.clip) != reach)
+            .then(|| self.save_pixels(reach));
         let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
         let recording = &entry.recording;
         let color = COLORREF(color.colorref());
@@ -1413,7 +1420,37 @@ impl Graphics {
                 )?;
             }
         }
+        if let Some(saved) = guard {
+            self.restore_outside_clip(reach, &saved);
+        }
         Ok(())
+    }
+
+    /// Copies the pixels of `area` (inside the surface), row by row.
+    fn save_pixels(&mut self, area: Px) -> Vec<u32> {
+        let mut saved =
+            Vec::with_capacity(((area.right - area.left) * (area.bottom - area.top)) as usize);
+        for y in area.top..area.bottom {
+            saved.extend_from_slice(&self.surface.row(y)[area.left as usize..area.right as usize]);
+        }
+        saved
+    }
+
+    /// Puts back the pixels of `area` that lie outside the current clip, from [`Self::save_pixels`].
+    fn restore_outside_clip(&mut self, area: Px, saved: &[u32]) {
+        let clip = self.clip;
+        let width = (area.right - area.left) as usize;
+        for (index, y) in (area.top..area.bottom).enumerate() {
+            let source = &saved[index * width..(index + 1) * width];
+            let row = &mut self.surface.row(y)[area.left as usize..area.right as usize];
+            let inside_rows = y >= clip.top && y < clip.bottom;
+            for (offset, pixel) in row.iter_mut().enumerate() {
+                let x = area.left + offset as i32;
+                if !(inside_rows && x >= clip.left && x < clip.right) {
+                    *pixel = source[offset];
+                }
+            }
+        }
     }
 
     pub fn measure(&mut self, text: &str, style: TextStyle) -> Result<f32> {
