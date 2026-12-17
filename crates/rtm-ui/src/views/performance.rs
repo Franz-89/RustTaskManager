@@ -1517,7 +1517,19 @@ impl View for PerformanceView {
     }
 
     fn help_at(&self, point: Point) -> Option<HelpTarget> {
-        self.badges.target_at(point)
+        if let Some(target) = self.badges.target_at(point) {
+            return Some(target);
+        }
+        // The toggle is a button, so it explains itself on hover instead of wearing a badge.
+        if self.toggle_at(point)? {
+            let anchor = self.cpu_toggle_rects()[1];
+            return Some(HelpTarget {
+                title: Key::LogicalProcessors,
+                body: Key::HelpLogicalProcessors,
+                anchor,
+            });
+        }
+        None
     }
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
@@ -1801,7 +1813,6 @@ fn label_help(key: Key) -> Option<Key> {
     Some(match key {
         Key::Speed => Key::HelpSpeed,
         Key::MaxSpeed => Key::HelpMaxSpeed,
-        Key::LogicalProcessors => Key::HelpLogicalProcessors,
         Key::KernelTime => Key::HelpKernelTime,
         Key::PagingFile => Key::HelpPagingFile,
         Key::Committed => Key::HelpCommitted,
@@ -2585,5 +2596,21 @@ mod tests {
         // Labels without an explanation get no badge.
         assert_eq!(badges[0], None);
         assert_eq!(view.help_at(Point { x: 1.0, y: 1.0 }), None);
+    }
+
+    #[test]
+    fn the_logical_processors_toggle_explains_itself() {
+        let mut view = PerformanceView::default();
+        view.layout(Rect::new(0.0, 0.0, 1100.0, 650.0), Dpi::new(96));
+        view.on_snapshot(sample_snapshot(1, false));
+        let [overall, logical] = view.cpu_toggle_rects();
+        let centre = |r: Rect| Point {
+            x: (r.left + r.right) / 2.0,
+            y: (r.top + r.bottom) / 2.0,
+        };
+        let target = view.help_at(centre(logical)).expect("toggle help");
+        assert_eq!(target.body, Key::HelpLogicalProcessors);
+        assert_eq!(target.anchor, logical);
+        assert_eq!(view.help_at(centre(overall)), None);
     }
 }

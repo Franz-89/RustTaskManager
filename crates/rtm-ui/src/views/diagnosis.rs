@@ -780,6 +780,12 @@ impl DiagnosisView {
 
     // --- cursor -----------------------------------------------------------------------
 
+    /// Where the clock of the cursor (and its "live" note) is drawn.
+    fn live_rect(&self) -> Rect {
+        let title = self.layout.title;
+        Rect::new(title.right - 220.0, title.top, title.right, title.bottom)
+    }
+
     fn axis(&self, history: &SystemHistory) -> Option<Axis> {
         let first = history.time_ms(history.first_seq())?;
         let last = history.time_ms(history.last_seq()?)?;
@@ -1217,17 +1223,7 @@ impl DiagnosisView {
         } else {
             local_clock(cursor_ms, true)
         };
-        gfx.text(
-            &live,
-            Rect::new(
-                l.title.right - 220.0,
-                l.title.top,
-                l.title.right,
-                l.title.bottom,
-            ),
-            TextStyle::Numeric,
-            theme.text,
-        )?;
+        gfx.text(&live, self.live_rect(), TextStyle::Numeric, theme.text)?;
 
         let rows = RowContext::new(self.snapshot.as_deref());
         let width = l.graph_right - l.graph_left;
@@ -2022,7 +2018,21 @@ impl View for DiagnosisView {
     }
 
     fn help_at(&self, point: Point) -> Option<HelpTarget> {
-        self.badges.target_at(point)
+        if let Some(target) = self.badges.target_at(point) {
+            return Some(target);
+        }
+        let live = self.live_rect();
+        if self.cursor.is_live()
+            && live.contains(point)
+            && self.axis(&self.history.borrow()).is_some()
+        {
+            return Some(HelpTarget {
+                title: Key::DiagLive,
+                body: Key::HelpDiagLive,
+                anchor: live,
+            });
+        }
+        None
     }
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
@@ -2041,15 +2051,15 @@ impl View for DiagnosisView {
         match event {
             MouseEvent::Move(point) => {
                 self.pointer = Some(point);
+                let badge = self.badges.track(Some(point));
                 if self.dragging {
-                    return if self.move_cursor_to_x(point.x) {
+                    return if self.move_cursor_to_x(point.x) || badge {
                         Response::changed()
                     } else {
                         Response::default()
                     };
                 }
                 let hit = self.hit(point);
-                let badge = self.badges.track(Some(point));
                 if hit != self.hover {
                     self.hover = hit;
                     return Response::changed();
@@ -2067,6 +2077,7 @@ impl View for DiagnosisView {
             }
             MouseEvent::Down(point, _) => {
                 self.pointer = Some(point);
+                self.badges.track(Some(point));
                 match self.hit(point) {
                     Hit::Timeline => {
                         self.dragging = true;
@@ -2654,5 +2665,18 @@ mod tests {
         let expected = ((noon_utc as i64 + offset) % 86_400_000) / 1000;
         let (h, m, s) = (expected / 3600, expected % 3600 / 60, expected % 60);
         assert_eq!(text, format!("{h:02}:{m:02}:{s:02}"));
+    }
+
+    #[test]
+    fn the_live_readout_explains_itself_only_while_live() {
+        let mut view = view(120);
+        let live = view.live_rect();
+        let point = Point {
+            x: (live.left + live.right) / 2.0,
+            y: (live.top + live.bottom) / 2.0,
+        };
+        assert_eq!(view.help_at(point).map(|t| t.body), Some(Key::HelpDiagLive));
+        view.step_cursor(-5);
+        assert_eq!(view.help_at(point), None);
     }
 }

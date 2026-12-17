@@ -466,6 +466,16 @@ impl NetColumn {
         }
     }
 
+    /// The plain-language explanation of the column, for the header tooltip.
+    pub fn help(self) -> Option<Key> {
+        match self {
+            Self::Protocol => Some(Key::HelpNetProtocol),
+            Self::LocalPort | Self::RemotePort => Some(Key::HelpNetLocalPort),
+            Self::State => Some(Key::HelpNetState),
+            _ => None,
+        }
+    }
+
     pub fn width(self) -> u16 {
         match self {
             Self::Protocol => 70,
@@ -528,6 +538,11 @@ impl ModColumn {
             Self::Base => Key::ModBase,
             Self::Size => Key::ModSize,
         }
+    }
+
+    /// The plain-language explanation of the column, for the header tooltip.
+    pub fn help(self) -> Option<Key> {
+        matches!(self, Self::Base).then_some(Key::HelpModBase)
     }
 
     pub fn width(self) -> u16 {

@@ -209,7 +209,33 @@ impl DetailsPane {
 
     /// The explanation for what is under `point`: the info badge of a General field.
     pub fn help_at(&self, point: Point) -> Option<HelpTarget> {
-        self.badges.target_at(point)
+        if let Some(target) = self.badges.target_at(point) {
+            return Some(target);
+        }
+        if self.target.is_none() {
+            return None;
+        }
+        match self.tab {
+            SubTab::General => None,
+            SubTab::Network => {
+                let (index, anchor) = self.net_grid.header_column_at(point)?;
+                let column = *NetColumn::ALL.get(index)?;
+                Some(HelpTarget {
+                    title: column.title(),
+                    body: column.help()?,
+                    anchor,
+                })
+            }
+            SubTab::Modules => {
+                let (index, anchor) = self.mod_grid.header_column_at(point)?;
+                let column = *ModColumn::ALL.get(index)?;
+                Some(HelpTarget {
+                    title: column.title(),
+                    body: column.help()?,
+                    anchor,
+                })
+            }
+        }
     }
 
     /// Restores the saved height (DIPs); 0 or too small means the default.
@@ -478,10 +504,10 @@ impl DetailsPane {
             MouseEvent::Move(point) => {
                 let was = self.pointer;
                 self.pointer = inside.then_some(point);
-                self.badges.track(self.pointer);
+                let badge = self.badges.track(self.pointer);
                 if !inside {
                     // Let the table see the move; repaint if the hover left the pane.
-                    return was.map(|_| Response::changed());
+                    return (was.is_some() || badge).then(Response::changed);
                 }
             }
             MouseEvent::Wheel { .. } => {
@@ -1189,5 +1215,51 @@ mod tests {
             .help_at(at(badge.left + 7.0, badge.top + 7.0))
             .expect("the badge explains itself");
         assert_eq!(target.body, Key::HelpFieldSha256);
+    }
+
+    #[test]
+    fn network_and_module_headers_explain_technical_columns() {
+        let mut pane = pane();
+        pane.set_target(
+            Some(ProcessKey {
+                pid: 1,
+                create_time: 1,
+            }),
+            "x".into(),
+        );
+        let header = |pane: &DetailsPane, index: usize| {
+            let grid = if pane.tab == SubTab::Network {
+                &pane.net_grid
+            } else {
+                &pane.mod_grid
+            };
+            let rect = grid.header_rect();
+            let mut x = rect.left + 2.0;
+            let mut found = None;
+            while x < rect.right {
+                let point = at(x, (rect.top + rect.bottom) / 2.0);
+                if let Some((i, _)) = grid.header_column_at(point)
+                    && i == index
+                {
+                    found = Some(point);
+                    break;
+                }
+                x += 5.0;
+            }
+            found
+        };
+        pane.set_tab(SubTab::Network);
+        pane.layout(Rect::new(0.0, 0.0, 1400.0, 600.0));
+        let point = header(&pane, 0).expect("protocol header");
+        assert_eq!(
+            pane.help_at(point).map(|t| t.body),
+            Some(Key::HelpNetProtocol)
+        );
+        let point = header(&pane, 1).expect("address header");
+        assert_eq!(pane.help_at(point), None);
+        pane.set_tab(SubTab::Modules);
+        pane.layout(Rect::new(0.0, 0.0, 1400.0, 600.0));
+        let point = header(&pane, 2).expect("base header");
+        assert_eq!(pane.help_at(point).map(|t| t.body), Some(Key::HelpModBase));
     }
 }
