@@ -724,6 +724,7 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
                 };
                 post_error(owner_id, title, failed_title, &message);
             }
+            super::post_settings_refresh(owner_id);
         });
     if spawned.is_err() {
         TOGGLE_RUNNING.store(false, Ordering::Release);

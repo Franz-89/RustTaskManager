@@ -174,6 +174,16 @@ pub fn post_error(owner: isize, title: &str, instruction: &str, content: &str) {
     unsafe { PostMessageW(owner as HWND, ASYNC_RESULT, 0, 0) };
 }
 
+/// Posted to the main window when a worker finished (done, cancelled or failed): the
+/// Settings page reads the registry again.
+pub const SETTINGS_REFRESH: u32 = WM_APP + 41;
+
+/// Tells the UI thread that a worker is over. `owner` is the main window handle as an integer.
+pub fn post_settings_refresh(owner: isize) {
+    // SAFETY: The message carries no pointers and posting to a closed window fails.
+    unsafe { PostMessageW(owner as HWND, SETTINGS_REFRESH, 0, 0) };
+}
+
 /// Show the errors queued by worker threads. Called on the UI thread.
 pub fn show_pending_errors(owner: HWND) {
     let errors = ASYNC_ERRORS

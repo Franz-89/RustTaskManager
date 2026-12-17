@@ -32,7 +32,7 @@ const ROW_MIN_HEIGHT: f32 = 56.0;
 const ROW_PAD: f32 = 12.0;
 const TEXT_LINE: f32 = 18.0;
 /// Average width of a body text character, to guess how many lines a description wraps to.
-const CHAR_WIDTH: f32 = 7.0;
+const CHAR_WIDTH: f32 = 7.5;
 /// Space `Graphics::setting_row` keeps for the control, its gap and its padding.
 const TEXT_RESERVED: f32 = 240.0;
 /// Width `Graphics::setting_row` gives the control on the right of a row.
@@ -44,6 +44,10 @@ const SEGMENT_WIDTH: f32 = 64.0;
 const SEGMENT_HEIGHT: f32 = 32.0;
 const BUTTON_WIDTH: f32 = 140.0;
 const BUTTON_HEIGHT: f32 = 32.0;
+const STATUS_HEIGHT: f32 = 24.0;
+/// Below this width of the text column a row puts its control under the text.
+const MIN_TEXT_COLUMN: f32 = 280.0;
+const STACK_GAP: f32 = 8.0;
 const WHEEL_DELTA: f32 = 120.0;
 const SCROLL_STEP: f32 = 40.0;
 const TOGGLE_MS: f32 = 120.0;
@@ -90,13 +94,19 @@ pub enum SettingId {
     MinimizeToTray,
     CpuPerCore,
     Theme,
+    ThemeActive,
+    AccentInfo,
     ReplaceTaskManager,
     StartWithWindows,
     RecordInBackground,
     ManageRules,
     CheckUpdates,
     CheckUpdatesNow,
+    VirusTotalStatus,
     VirusTotal,
+    AboutVersion,
+    AboutLicense,
+    AboutRepo,
     AboutApp,
 }
 
@@ -145,6 +155,18 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         Key::SettingThemeDesc,
     ),
     (
+        Section::Appearance,
+        SettingId::ThemeActive,
+        Key::SettingThemeActiveTitle,
+        Key::SettingThemeActiveDesc,
+    ),
+    (
+        Section::Appearance,
+        SettingId::AccentInfo,
+        Key::SettingAccentTitle,
+        Key::SettingAccentDesc,
+    ),
+    (
         Section::Windows,
         SettingId::ReplaceTaskManager,
         Key::ReplaceTaskManager,
@@ -182,9 +204,33 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
     ),
     (
         Section::Privacy,
+        SettingId::VirusTotalStatus,
+        Key::SettingVtStatusTitle,
+        Key::SettingVtStatusDesc,
+    ),
+    (
+        Section::Privacy,
         SettingId::VirusTotal,
         Key::SettingVtTitle,
         Key::SettingVtDesc,
+    ),
+    (
+        Section::About,
+        SettingId::AboutVersion,
+        Key::SettingVersionTitle,
+        Key::SettingVersionDesc,
+    ),
+    (
+        Section::About,
+        SettingId::AboutLicense,
+        Key::SettingLicenseTitle,
+        Key::SettingLicenseDesc,
+    ),
+    (
+        Section::About,
+        SettingId::AboutRepo,
+        Key::SettingRepoTitle,
+        Key::SettingRepoDesc,
     ),
     (
         Section::About,
@@ -286,6 +332,43 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
             Key::SettingVtAdd
         }),
         SettingId::AboutApp => Control::Button(Key::About),
+        SettingId::AboutRepo => Control::Button(Key::SettingRepoButton),
+        SettingId::ThemeActive
+        | SettingId::AccentInfo
+        | SettingId::VirusTotalStatus
+        | SettingId::AboutVersion
+        | SettingId::AboutLicense => Control::Status,
+    }
+}
+
+/// The text a `Control::Status` row shows (empty for a row that only informs through its
+/// description).
+fn status_text(id: SettingId, state: &SettingsState, language: Language) -> String {
+    match id {
+        SettingId::ThemeActive => {
+            let dark = match state.theme {
+                ThemePreference::System => state.system_dark,
+                ThemePreference::Light => false,
+                ThemePreference::Dark => true,
+            };
+            language
+                .get(if dark {
+                    Key::SettingThemeDark
+                } else {
+                    Key::SettingThemeLight
+                })
+                .to_owned()
+        }
+        SettingId::VirusTotalStatus => language
+            .get(if state.vt_key_saved {
+                Key::SettingVtKeySaved
+            } else {
+                Key::SettingVtKeyNone
+            })
+            .to_owned(),
+        SettingId::AboutVersion => crate::integration::about::APP_VERSION.to_owned(),
+        SettingId::AboutLicense => crate::integration::about::APP_LICENSE.to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -318,6 +401,12 @@ fn activation(id: SettingId, segment: Option<usize>) -> Option<Command> {
         SettingId::CheckUpdatesNow => Command::CheckUpdatesNow,
         SettingId::VirusTotal => Command::VirusTotalSettings,
         SettingId::AboutApp => Command::About,
+        SettingId::AboutRepo => Command::OpenRepository,
+        SettingId::ThemeActive
+        | SettingId::AccentInfo
+        | SettingId::VirusTotalStatus
+        | SettingId::AboutVersion
+        | SettingId::AboutLicense => return None,
     })
 }
 
@@ -333,7 +422,7 @@ fn control_size(id: SettingId) -> (f32, f32) {
         Control::Toggle(_) => (crate::gfx::TOGGLE_WIDTH, crate::gfx::TOGGLE_HEIGHT),
         Control::Segments(keys, _) => (SEGMENT_WIDTH * keys.len() as f32, SEGMENT_HEIGHT),
         Control::Button(_) => (BUTTON_WIDTH, BUTTON_HEIGHT),
-        Control::Status => (0.0, 0.0),
+        Control::Status => (CONTROL_AREA, STATUS_HEIGHT),
     }
 }
 
@@ -359,6 +448,8 @@ pub struct RowLayout {
     /// control is wider than the area `setting_row` keeps for it).
     pub text: Rect,
     pub control: Rect,
+    /// The control sits under the text, because the text column would be too narrow.
+    pub stacked: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -455,23 +546,54 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
         for &(_, id, _, _) in ROWS.iter().filter(|row| row.0 == section) {
             let (control_width, control_height) = control_size(id);
             let extra = (control_width - CONTROL_AREA).max(0.0);
-            let text_width = (card_width - TEXT_RESERVED - extra).max(0.0);
-            let lines = description_lines(id, text_width);
-            let height = ROW_MIN_HEIGHT.max(2.0 * ROW_PAD + TEXT_LINE * (1 + lines) as f32);
+            let column = card_width - TEXT_RESERVED - extra;
+            let stacked = column < MIN_TEXT_COLUMN;
+            // Stacked rows give the text the whole width (`setting_row` keeps 240 for a control).
+            let text_width = if stacked {
+                card_width - 2.0 * ROW_PAD
+            } else {
+                column
+            }
+            .max(0.0);
+            // One spare line, because the width of the text is only guessed.
+            let lines = description_lines(id, text_width) + 1;
+            let text_height = 2.0 * ROW_PAD + TEXT_LINE * (1 + lines) as f32;
             let left = viewport.left;
+            let height = if stacked {
+                text_height + control_height + STACK_GAP
+            } else {
+                ROW_MIN_HEIGHT.max(text_height)
+            };
             let rect = Rect::new(left, row_top, left + card_width, row_top + height);
-            let control_left = rect.right - ROW_PAD - control_width;
-            let control_top = rect.top + (height - control_height) / 2.0;
+            let (text, control_left, control_top) = if stacked {
+                (
+                    Rect::new(
+                        rect.left,
+                        rect.top,
+                        rect.right + TEXT_RESERVED - 2.0 * ROW_PAD,
+                        rect.top + text_height,
+                    ),
+                    rect.left + ROW_PAD,
+                    rect.top + text_height,
+                )
+            } else {
+                (
+                    Rect::new(rect.left, rect.top, rect.right - extra, rect.bottom),
+                    rect.right - ROW_PAD - control_width,
+                    rect.top + (height - control_height) / 2.0,
+                )
+            };
             rows.push(RowLayout {
                 id,
                 rect,
-                text: Rect::new(rect.left, rect.top, rect.right - extra, rect.bottom),
+                text,
                 control: Rect::new(
                     control_left,
                     control_top,
                     control_left + control_width,
                     control_top + control_height,
                 ),
+                stacked,
             });
             row_top += height;
         }
@@ -518,6 +640,12 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Nav(Section),
+    Control(SettingId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Back,
     Nav(Section),
@@ -537,6 +665,7 @@ pub struct SettingsView {
     selected: Section,
     hover: Option<Hit>,
     focus: Option<SettingId>,
+    nav_focus: Option<Section>,
     /// Toggles that changed lately, with the moment they did.
     animations: Vec<(SettingId, Instant)>,
 }
@@ -568,6 +697,12 @@ impl SettingsView {
         if self.focus.is_some_and(|id| !is_enabled(id, &self.state)) {
             self.focus = None;
         }
+    }
+
+    /// Called when the page opens: the next `set_state` is a fresh start, not a change.
+    pub fn reopen(&mut self) {
+        self.loaded = false;
+        self.animations.clear();
     }
 
     /// Whether a toggle is still sliding.
@@ -606,7 +741,7 @@ impl SettingsView {
             .find(|row| row.id == id)
     }
 
-    /// The controls Tab visits, in order.
+    /// The controls Tab visits after the navigation, in order.
     fn focusable(&self) -> Vec<SettingId> {
         ROWS.iter()
             .map(|row| row.1)
@@ -617,23 +752,59 @@ impl SettingsView {
             .collect()
     }
 
-    /// Moves the keyboard focus to the next (or previous) control, wrapping around.
+    /// Every Tab stop: the navigation items, then the controls.
+    fn stops(&self) -> Vec<Stop> {
+        Section::ALL
+            .iter()
+            .map(|&section| Stop::Nav(section))
+            .chain(self.focusable().into_iter().map(Stop::Control))
+            .collect()
+    }
+
+    fn current_stop(&self) -> Option<Stop> {
+        self.nav_focus
+            .map(Stop::Nav)
+            .or(self.focus.map(Stop::Control))
+    }
+
+    fn set_stop(&mut self, stop: Stop) {
+        match stop {
+            Stop::Nav(section) => {
+                self.nav_focus = Some(section);
+                self.focus = None;
+                self.go_to_section(section);
+            }
+            Stop::Control(id) => {
+                self.focus = Some(id);
+                self.nav_focus = None;
+                self.ensure_visible(id);
+            }
+        }
+    }
+
+    fn go_to_section(&mut self, section: Section) {
+        let index = Section::ALL.iter().position(|&s| s == section).unwrap_or(0);
+        self.scroll = self.page.card_offsets.get(index).copied().unwrap_or(0.0);
+        self.relayout();
+        self.selected = section;
+    }
+
+    /// Moves the keyboard focus to the next (or previous) stop, wrapping around.
     pub fn focus_step(&mut self, backward: bool) -> Response {
-        let order = self.focusable();
+        let order = self.stops();
         if order.is_empty() {
             return Response::default();
         }
         let position = self
-            .focus
-            .and_then(|id| order.iter().position(|&other| other == id));
+            .current_stop()
+            .and_then(|stop| order.iter().position(|&other| other == stop));
         let next = match (position, backward) {
             (None, false) => 0,
             (None, true) => order.len() - 1,
             (Some(p), false) => (p + 1) % order.len(),
             (Some(p), true) => (p + order.len() - 1) % order.len(),
         };
-        self.focus = Some(order[next]);
-        self.ensure_visible(order[next]);
+        self.set_stop(order[next]);
         Response::changed()
     }
 
@@ -731,11 +902,23 @@ impl SettingsView {
         context: &PaintContext<'_>,
         row: &RowLayout,
     ) -> Result<()> {
+        // Nothing of a row may reach its neighbours.
+        gfx.clip(row.rect.expand(4.0), |gfx| {
+            self.paint_row_inside(gfx, context, row)
+        })
+    }
+
+    fn paint_row_inside(
+        &self,
+        gfx: &mut Graphics,
+        context: &PaintContext<'_>,
+        row: &RowLayout,
+    ) -> Result<()> {
         let theme = context.theme;
         let (title, description) = row_keys(row.id);
         let enabled = is_enabled(row.id, &self.state);
-        let wide = row.text.right < row.rect.right;
-        let hover_row = !wide
+        let plain = row.text == row.rect;
+        let hover_row = plain
             && matches!(
                 self.hover,
                 Some(Hit::Control(id) | Hit::Segment(id, _)) if id == row.id
@@ -781,7 +964,10 @@ impl SettingsView {
                 )?;
                 8.0
             }
-            Control::Status => return Ok(()),
+            Control::Status => {
+                let text = status_text(row.id, &self.state, context.language);
+                return gfx.text(&text, row.control, TextStyle::Center, theme.text);
+            }
         };
         if gfx.keyboard_focus && self.focus == Some(row.id) {
             gfx.focus_ring(row.control, ring);
@@ -822,6 +1008,9 @@ impl View for SettingsView {
                 self.selected == section,
                 self.hover == Some(Hit::Nav(section)),
             )?;
+            if gfx.keyboard_focus && self.nav_focus == Some(section) {
+                gfx.focus_ring(rect, 8.0);
+            }
         }
         let viewport = self.page.viewport;
         gfx.clip(viewport, |gfx| {
@@ -849,18 +1038,19 @@ impl View for SettingsView {
             MouseEvent::Down(point, _) => match self.hit(point) {
                 Some(Hit::Back) => Self::command(Some(Command::CloseSettings)),
                 Some(Hit::Nav(section)) => {
-                    let index = Section::ALL.iter().position(|&s| s == section).unwrap_or(0);
-                    self.scroll = self.page.card_offsets.get(index).copied().unwrap_or(0.0);
-                    self.relayout();
-                    self.selected = section;
+                    self.nav_focus = Some(section);
+                    self.focus = None;
+                    self.go_to_section(section);
                     Response::changed()
                 }
                 Some(Hit::Control(id)) => {
                     self.focus = Some(id);
+                    self.nav_focus = None;
                     Self::command(activation(id, None))
                 }
                 Some(Hit::Segment(id, index)) => {
                     self.focus = Some(id);
+                    self.nav_focus = None;
                     Self::command(activation(id, Some(index)))
                 }
                 None => Response::default(),
@@ -888,8 +1078,23 @@ impl View for SettingsView {
                 }
                 _ => Response::default(),
             },
-            Navigation::Up => self.focus_step(true),
-            Navigation::Down => self.focus_step(false),
+            Navigation::Up | Navigation::Down => {
+                if let Some(section) = self.nav_focus {
+                    let index = Section::ALL.iter().position(|&s| s == section).unwrap_or(0);
+                    let next = if key == Navigation::Up {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(Section::ALL.len() - 1)
+                    };
+                    if next == index {
+                        return Response::default();
+                    }
+                    self.set_stop(Stop::Nav(Section::ALL[next]));
+                    Response::changed()
+                } else {
+                    self.focus_step(key == Navigation::Up)
+                }
+            }
             Navigation::Left | Navigation::Right => {
                 let Some(id) = self.focus else {
                     return Response::default();
@@ -1072,18 +1277,107 @@ mod tests {
     }
 
     #[test]
-    fn focus_cycles_through_controls_in_order() {
+    fn focus_cycles_through_nav_then_controls_in_order() {
         let mut view = view(900.0, 3000.0);
+        for section in Section::ALL {
+            assert!(view.focus_step(false).changed);
+            assert_eq!(view.nav_focus, Some(section));
+        }
         let order = view.focusable();
         assert_eq!(order[0], SettingId::Refresh);
         for expected in &order {
             assert!(view.focus_step(false).changed);
             assert_eq!(view.focus, Some(*expected));
+            assert_eq!(view.nav_focus, None);
         }
         view.focus_step(false);
-        assert_eq!(view.focus, Some(order[0]));
+        assert_eq!(view.nav_focus, Some(Section::General));
         view.focus_step(true);
         assert_eq!(view.focus, order.last().copied());
+    }
+
+    #[test]
+    fn up_and_down_move_between_sections_in_the_navigation() {
+        let mut view = view(900.0, 400.0);
+        view.focus_step(false);
+        assert_eq!(view.nav_focus, Some(Section::General));
+        view.key(Navigation::Down, Modifiers::default());
+        assert_eq!(view.nav_focus, Some(Section::Appearance));
+        assert_eq!(view.selected, Section::Appearance);
+        assert!(view.page.scroll > 0.0);
+        view.key(Navigation::Up, Modifiers::default());
+        assert_eq!(view.nav_focus, Some(Section::General));
+        assert!(
+            view.key(Navigation::Up, Modifiers::default())
+                .command
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rows_never_overlap_and_narrow_rows_stack() {
+        for width in [640.0, 700.0, 900.0, 1400.0] {
+            let page = layout_page(Rect::new(0.0, 0.0, width, 800.0), Dpi::new(96), 0.0);
+            let mut last_bottom = f32::MIN;
+            for card in &page.cards {
+                assert!(card.rect.top >= last_bottom, "cards overlap at {width}");
+                let mut row_bottom = card.rect.top;
+                for row in &card.rows {
+                    assert!(row.rect.top >= row_bottom - 0.01, "rows overlap at {width}");
+                    row_bottom = row.rect.bottom;
+                    assert!(row.control.bottom <= row.rect.bottom + 0.01);
+                    assert!(row.text.bottom <= row.rect.bottom + 0.01);
+                    if row.stacked {
+                        assert!(row.control.top >= row.text.bottom - 0.01);
+                    } else {
+                        assert!(row.text.width() - 240.0 >= 280.0, "{:?} at {width}", row.id);
+                    }
+                }
+                assert!(row_bottom <= card.rect.bottom);
+                last_bottom = card.rect.bottom;
+            }
+        }
+        let narrow = layout_page(Rect::new(0.0, 0.0, 640.0, 800.0), Dpi::new(96), 0.0);
+        assert!(narrow.cards.iter().flat_map(|c| &c.rows).all(|r| r.stacked));
+    }
+
+    #[test]
+    fn status_rows_show_their_texts() {
+        let mut state = SettingsState::default();
+        let text = |id, state: &SettingsState| status_text(id, state, Language::Italian);
+        assert_eq!(text(SettingId::VirusTotalStatus, &state), "Nessuna chiave");
+        state.vt_key_saved = true;
+        assert_eq!(text(SettingId::VirusTotalStatus, &state), "Chiave salvata");
+        state.system_dark = true;
+        assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
+        state.theme = ThemePreference::Light;
+        assert_eq!(text(SettingId::ThemeActive, &state), "Chiaro");
+        assert_eq!(
+            text(SettingId::AboutVersion, &state),
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(text(SettingId::AboutLicense, &state), "MIT OR Apache-2.0");
+        let mut view = view(900.0, 3000.0);
+        let rect = control_of(&view, SettingId::AboutRepo);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenRepository)
+        );
+        let rect = control_of(&view, SettingId::AboutVersion);
+        assert_eq!(click(&mut view, rect).command, None);
+    }
+
+    #[test]
+    fn reopening_does_not_animate_toggles() {
+        let mut view = view(900.0, 3000.0);
+        view.reopen();
+        view.set_state(SettingsState {
+            always_on_top: true,
+            ..SettingsState::default()
+        });
+        assert!(!view.animating());
+        view.set_state(SettingsState::default());
+        assert!(view.animating());
     }
 
     #[test]

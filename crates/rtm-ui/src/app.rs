@@ -1565,27 +1565,23 @@ impl App {
     /// What the Settings page shows, read from the app and, for the integrations, the registry.
     fn settings_state(&self) -> SettingsState {
         let installed_path = ifeo::checked_exe_path().is_ok();
-        let state_of = |off_on_broken: Option<IntegrationState>| {
-            if installed_path {
-                off_on_broken.unwrap_or(IntegrationState::Off)
-            } else {
+        // Another program's value, or one that cannot be read, shows as off: switching it on
+        // goes through the confirmation that replaces it.
+        let state_of = |on: bool| {
+            if !installed_path {
                 IntegrationState::Unavailable
+            } else if on {
+                IntegrationState::On
+            } else {
+                IntegrationState::Off
             }
         };
-        let replace_tm = state_of(Some(match ifeo::query_status() {
-            ifeo::IfeoStatus::Disabled => IntegrationState::Off,
-            ifeo::IfeoStatus::EnabledByUs => IntegrationState::On,
-            ifeo::IfeoStatus::EnabledByOther(_) => IntegrationState::Broken,
-        }));
+        let replace_tm = state_of(ifeo::query_status() == ifeo::IfeoStatus::EnabledByUs);
         let start_with_windows = state_of(
             std::env::current_exe()
                 .ok()
                 .and_then(|exe| autostart::ownership(&exe).ok())
-                .map(|ownership| match ownership {
-                    autostart::Ownership::Absent => IntegrationState::Off,
-                    autostart::Ownership::Ours => IntegrationState::On,
-                    autostart::Ownership::Foreign(_) => IntegrationState::Broken,
-                }),
+                == Some(autostart::Ownership::Ours),
         );
         SettingsState {
             refresh: self.refresh,
@@ -1631,6 +1627,7 @@ impl App {
                     self.toggle_compact_mode();
                 }
                 if self.tab != Tab::Settings {
+                    self.settings_view.reopen();
                     self.settings_return = self.tab;
                     self.execute(Command::SwitchTab(Tab::Settings));
                 }

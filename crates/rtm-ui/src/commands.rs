@@ -205,6 +205,8 @@ pub enum Command {
     ToggleCheckUpdates,
     CheckUpdatesNow,
     OpenUpdatePage,
+    /// Open the project page in the browser.
+    OpenRepository,
 }
 
 impl Command {

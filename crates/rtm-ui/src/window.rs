@@ -748,6 +748,10 @@ extern "system" fn window_proc(
             with_app(hwnd, |app| app.on_files_dropped(paths));
             return 0;
         }
+        integration::SETTINGS_REFRESH => {
+            with_app(hwnd, App::refresh_settings);
+            return 0;
+        }
         integration::ASYNC_RESULT => {
             integration::show_pending_errors(hwnd);
             return 0;
