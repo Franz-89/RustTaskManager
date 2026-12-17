@@ -939,6 +939,14 @@ pub fn retain_live_keys(keys: &mut HashSet<ProcessKey>, snapshot: &Snapshot) {
 pub(crate) mod tests {
     use super::*;
 
+    use rtm_core::model::{
+        FileInfo, GpuProcessStats, IoCounters, IoRates, ProcessDetails, SystemStats, WindowInfo,
+    };
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
     #[test]
     fn obvious_columns_have_no_help() {
         assert_eq!(Column::Name.help(), None);
@@ -952,13 +960,6 @@ pub(crate) mod tests {
         assert_eq!(Column::ParentPid.help(), Some(Key::HelpParentPid));
         assert_eq!(Column::Signature.help(), Some(Key::HelpSignature));
     }
-    use rtm_core::model::{
-        FileInfo, GpuProcessStats, IoCounters, IoRates, ProcessDetails, SystemStats, WindowInfo,
-    };
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
 
     pub(crate) fn process(pid: u32, name: &str) -> ProcessStats {
         let key = ProcessKey {

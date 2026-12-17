@@ -614,6 +614,9 @@ extern "system" fn window_proc(
         }
         WM_MOUSEMOVE => {
             track_mouse_leave(hwnd);
+            // MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+            let held = wparam & 0x13 != 0;
+            with_app(hwnd, |app| app.set_buttons_held(held));
             mouse(hwnd, MouseEvent::Move(client_point(hwnd, lparam)));
             return 0;
         }

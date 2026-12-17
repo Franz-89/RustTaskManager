@@ -399,6 +399,10 @@ impl Table {
         if !header.contains(point) {
             return None;
         }
+        // No tooltip on a resize grip: the pointer is aiming for it.
+        if self.resize_edge(point).is_some() {
+            return None;
+        }
         let cell = self.cell_at(point)?;
         Some((cell.column, self.cell_rect(cell, header)))
     }
@@ -1460,6 +1464,15 @@ mod tests {
         };
         assert_eq!(table.header_column_at(body), None);
         assert_eq!(table.header_column_at(Point { x: -5.0, y: 5.0 }), None);
+        // The resize grip on the right edge of the cell shows no tooltip.
+        assert_eq!(table.header_column_at(header_point(cpu.right)), None);
+        // With the content scrolled sideways the rectangle follows the cell.
+        table.scroll_x = 30.0;
+        let (column, rect) = table
+            .header_column_at(header_point((cpu.left + cpu.right) / 2.0 - 30.0))
+            .unwrap();
+        assert_eq!(column, Column::Cpu);
+        assert_eq!((rect.left, rect.right), (cpu.left - 30.0, cpu.right - 30.0));
     }
 
     #[test]

@@ -135,6 +135,8 @@ pub(crate) struct App {
     hover_overflow: bool,
     hover_gear: bool,
     tooltip: Tooltip,
+    /// A mouse button is held (a press or a drag): no tooltips meanwhile.
+    buttons_held: bool,
     pending_menu: Option<PendingMenu>,
     pending_dialog: Option<PendingDialog>,
     actions: actions_ui::State,
@@ -286,6 +288,7 @@ impl App {
             hover_overflow: false,
             hover_gear: false,
             tooltip: Tooltip::default(),
+            buttons_held: false,
             pending_menu: None,
             pending_dialog: None,
             actions,
@@ -1209,12 +1212,17 @@ impl App {
         }
     }
 
+    /// Records whether a mouse button is down, from the `wParam` of a mouse move.
+    pub(crate) fn set_buttons_held(&mut self, held: bool) {
+        self.buttons_held = held;
+    }
+
     fn track_tooltip(&mut self, event: MouseEvent) {
         let MouseEvent::Move(point) = event else {
             self.hide_tooltip();
             return;
         };
-        let target = self.help_at(point);
+        let target = tooltip::hover_target(self.help_at(point), self.buttons_held);
         let was_visible = self.tooltip.visible().is_some();
         match self.tooltip.hover(target) {
             TooltipAction::None => {}

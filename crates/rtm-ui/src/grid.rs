@@ -163,6 +163,10 @@ impl Grid {
         if !header.contains(point) {
             return None;
         }
+        // No tooltip on a resize grip: the pointer is aiming for it.
+        if self.resize_edge(point).is_some() {
+            return None;
+        }
         let column = self.column_at(point)?;
         let (left, right) = self.edges[column];
         Some((column, Rect::new(left, header.top, right, header.bottom)))
@@ -674,6 +678,8 @@ mod tests {
         assert_eq!(rect.bottom, grid.header_rect().bottom);
         assert_eq!(grid.header_column_at(at(150.0, 28.0 + 5.0)), None);
         assert_eq!(grid.header_column_at(at(-5.0, 14.0)), None);
+        // The resize grip between two columns shows no tooltip.
+        assert_eq!(grid.header_column_at(at(100.0, 14.0)), None);
     }
 
     #[test]

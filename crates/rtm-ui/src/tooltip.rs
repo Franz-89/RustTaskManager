@@ -26,6 +26,11 @@ pub struct HelpTarget {
     pub anchor: Rect,
 }
 
+/// The target a hover may track: none while a mouse button is held (a press or a drag).
+pub fn hover_target(target: Option<HelpTarget>, buttons_held: bool) -> Option<HelpTarget> {
+    if buttons_held { None } else { target }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TooltipAction {
     None,
@@ -146,6 +151,13 @@ mod tests {
     }
 
     const BOUNDS: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+
+    #[test]
+    fn a_held_button_suppresses_the_hover_target() {
+        assert_eq!(hover_target(Some(target(0.0)), false), Some(target(0.0)));
+        assert_eq!(hover_target(Some(target(0.0)), true), None);
+        assert_eq!(hover_target(None, false), None);
+    }
 
     #[test]
     fn hover_new_target_starts_timer() {
