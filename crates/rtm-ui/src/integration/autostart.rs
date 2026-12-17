@@ -77,6 +77,31 @@ pub enum Ownership {
     Foreign(String),
 }
 
+/// What the "Start with Windows" switch does, given whose the Run value is and the exe it
+/// would register (`None` when nothing is installed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TogglePlan {
+    /// The value is ours: remove it. This never needs an installed copy.
+    Disable,
+    /// Switching on needs an installed copy.
+    NeedsInstall,
+    Enable(PathBuf),
+    /// Another program's value uses the name: ask before replacing it.
+    AskReplace {
+        existing: String,
+        exe: PathBuf,
+    },
+}
+
+pub fn toggle_plan(ownership: Ownership, exe: Option<PathBuf>) -> TogglePlan {
+    match (ownership, exe) {
+        (Ownership::Ours, _) => TogglePlan::Disable,
+        (_, None) => TogglePlan::NeedsInstall,
+        (Ownership::Foreign(existing), Some(exe)) => TogglePlan::AskReplace { existing, exe },
+        (Ownership::Absent, Some(exe)) => TogglePlan::Enable(exe),
+    }
+}
+
 /// Splits a stored command line into the program path and the rest. A quoted path ends at
 /// the closing quote; an unquoted one at the first blank.
 fn split_command(command: &str) -> (String, String) {
@@ -442,5 +467,36 @@ mod tests {
             ownership_of(&stored, &[portable]),
             Ownership::Foreign(_)
         ));
+    }
+
+    #[test]
+    fn our_value_is_removed_even_with_nothing_installed() {
+        let exe = PathBuf::from(r"C:\Program Files\RustTaskManager\rtm.exe");
+        // Switching off never needs an installed copy.
+        assert_eq!(toggle_plan(Ownership::Ours, None), TogglePlan::Disable);
+        assert_eq!(
+            toggle_plan(Ownership::Ours, Some(exe.clone())),
+            TogglePlan::Disable
+        );
+        // Switching on does.
+        assert_eq!(
+            toggle_plan(Ownership::Absent, None),
+            TogglePlan::NeedsInstall
+        );
+        assert_eq!(
+            toggle_plan(Ownership::Foreign("x".into()), None),
+            TogglePlan::NeedsInstall
+        );
+        assert_eq!(
+            toggle_plan(Ownership::Absent, Some(exe.clone())),
+            TogglePlan::Enable(exe.clone())
+        );
+        assert_eq!(
+            toggle_plan(Ownership::Foreign("x".into()), Some(exe.clone())),
+            TogglePlan::AskReplace {
+                existing: "x".into(),
+                exe
+            }
+        );
     }
 }

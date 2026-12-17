@@ -144,9 +144,14 @@ pub fn run() -> Result<()> {
             autostart: false,
             start_menu: launch_args.start_menu,
         };
-        std::process::exit(install::run_install_elevated(choice, launch_args.dry_run));
+        std::process::exit(install::run_install_elevated(
+            choice,
+            launch_args.force,
+            launch_args.dry_run,
+        ));
     }
-    if launch_args.uninstall_elevated {
+    // `--uninstall --dry-run` only prints the steps, as `--uninstall-elevated --dry-run` does.
+    if launch_args.uninstall_elevated || (launch_args.uninstall && launch_args.dry_run) {
         std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
     }
     // "Uninstall" in Installed apps: the dialogs and the helper, never the main window.

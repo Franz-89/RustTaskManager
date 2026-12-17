@@ -127,6 +127,21 @@ impl InstallBanner {
         self.offer != Offer::None
     }
 
+    /// The switches only belong to a first install: an update keeps IFEO, the Run value and
+    /// the shortcut as they are.
+    fn has_switches(&self) -> bool {
+        self.offer == Offer::Install
+    }
+
+    /// What the Install (or Update) button installs.
+    fn install_choice(&self) -> InstallChoice {
+        if self.has_switches() {
+            self.choice
+        } else {
+            InstallChoice::UPDATE
+        }
+    }
+
     /// The card itself (empty when it is not shown).
     pub fn rect(&self) -> Rect {
         self.rect
@@ -183,7 +198,15 @@ impl InstallBanner {
         y += TITLE_HEIGHT;
         self.body = Rect::new(inner_left, y, inner_right, y + BODY_HEIGHT);
         y += BODY_HEIGHT + GAP;
-        for (_, label, switch) in &mut self.toggles {
+        let shown = if self.has_switches() {
+            self.toggles.len()
+        } else {
+            0
+        };
+        for (_, label, switch) in &mut self.toggles[shown..] {
+            (*label, *switch) = (Rect::default(), Rect::default());
+        }
+        for (_, label, switch) in &mut self.toggles[..shown] {
             let switch_top = y + (ROW_HEIGHT - TOGGLE_HEIGHT) / 2.0;
             let switch_left = (inner_right - TOGGLE_WIDTH).max(inner_left);
             *switch = Rect::new(
@@ -225,6 +248,9 @@ impl InstallBanner {
         if self.dismiss.contains(point) {
             return Some(Hit::Dismiss);
         }
+        if !self.has_switches() {
+            return None;
+        }
         // The whole row of a switch (label included) flips it.
         self.toggles
             .iter()
@@ -239,7 +265,7 @@ impl InstallBanner {
                 Response::changed()
             }
             Hit::Install => Response {
-                command: Some(Command::Install(self.choice)),
+                command: Some(Command::Install(self.install_choice())),
                 ..Response::default()
             },
             Hit::Dismiss => Response {
@@ -255,8 +281,8 @@ impl InstallBanner {
             SettingId::OfferInstall => Hit::Install,
             SettingId::OfferDismiss => Hit::Dismiss,
             other => match BannerToggle::ALL.into_iter().find(|t| t.id() == other) {
-                Some(toggle) => Hit::Toggle(toggle),
-                None => return Response::default(),
+                Some(toggle) if self.has_switches() => Hit::Toggle(toggle),
+                _ => return Response::default(),
             },
         };
         if !self.is_shown() {
@@ -297,6 +323,23 @@ impl InstallBanner {
         }
     }
 
+    fn install_label(&self) -> Key {
+        if self.has_switches() {
+            Key::InstallButton
+        } else {
+            Key::UpdateButton
+        }
+    }
+
+    /// The switches on show.
+    fn shown_toggles(&self) -> &[(BannerToggle, Rect, Rect)] {
+        if self.has_switches() {
+            &self.toggles
+        } else {
+            &[]
+        }
+    }
+
     pub fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         if !self.is_shown() {
             return Ok(());
@@ -317,7 +360,7 @@ impl InstallBanner {
             TextStyle::Body,
             theme.secondary,
         )?;
-        for &(toggle, label, switch) in &self.toggles {
+        for &(toggle, label, switch) in self.shown_toggles() {
             let on = toggle.get(self.choice);
             gfx.text(
                 language.get(toggle.label()),
@@ -330,7 +373,7 @@ impl InstallBanner {
         }
         for (hit, rect, key) in [
             (Hit::Dismiss, self.dismiss, Key::InstallNotNow),
-            (Hit::Install, self.install, Key::InstallButton),
+            (Hit::Install, self.install, self.install_label()),
         ] {
             gfx.button(rect, self.hover == Some(hit));
             gfx.text(language.get(key), rect, TextStyle::Center, theme.text)?;
@@ -354,7 +397,7 @@ impl InstallBanner {
             focused: false,
         };
         let mut rows: Vec<UiaSettingRow> = self
-            .toggles
+            .shown_toggles()
             .iter()
             .map(|&(toggle, _, switch)| {
                 row(
@@ -368,7 +411,7 @@ impl InstallBanner {
             .collect();
         rows.push(row(
             SettingId::OfferInstall,
-            language.get(Key::InstallButton),
+            language.get(self.install_label()),
             language.get(body),
             UiaSettingKind::Button,
             self.install,
@@ -389,7 +432,7 @@ mod tests {
     use super::*;
     use crate::{
         commands::Command,
-        integration::install::{InstallChoice, Offer, offer},
+        integration::install::{InstallChoice, InstallStatus, Offer, offer},
         metrics::{Dpi, Point, Rect},
         table::{Modifiers, MouseEvent},
     };
@@ -464,13 +507,42 @@ mod tests {
         assert!(!banner.is_shown());
         assert_eq!(banner.layout(bounds(), Dpi::new(96)), 0.0);
         // Saved, it keeps the card away for this version only.
+        let none = InstallStatus::NotInstalled;
         assert_eq!(
-            offer(&saved, false, None, Some(&saved), false, false),
+            offer(&saved, false, &none, Some(&saved), false, false),
             Offer::None
         );
         assert_eq!(
-            offer("999.0.0", false, None, Some(&saved), false, false),
+            offer("999.0.0", false, &none, Some(&saved), false, false),
             Offer::Install
         );
+    }
+
+    #[test]
+    fn update_card_has_no_switches_and_keeps_the_integrations() {
+        let mut install_card = InstallBanner::default();
+        install_card.set_offer(Offer::Install);
+        let install_height = install_card.layout(bounds(), Dpi::new(96));
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Update);
+        let height = banner.layout(bounds(), Dpi::new(96));
+        assert!(height > 0.0 && height < install_height);
+        for toggle in BannerToggle::ALL {
+            assert_eq!(banner.toggle_rect(toggle), Rect::default());
+            assert_eq!(banner.activate_id(toggle.id()).command, None);
+        }
+        assert_eq!(banner.choice(), InstallChoice::default());
+        // An update never recreates a shortcut that was deleted or turns anything off.
+        let install = banner.install_rect();
+        assert_eq!(
+            click(&mut banner, install),
+            Some(Command::Install(InstallChoice::UPDATE))
+        );
+        let rows = banner.uia(Language::English);
+        assert!(rows.iter().all(|row| !matches!(
+            row.id,
+            SettingId::OfferReplaceTm | SettingId::OfferAutostart | SettingId::OfferStartMenu
+        )));
+        assert!(rows.iter().any(|row| row.id == SettingId::OfferInstall));
     }
 }

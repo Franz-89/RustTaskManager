@@ -7,7 +7,10 @@ use super::View;
 use crate::{
     commands::{Command, Navigation, Refresh},
     gfx::{Graphics, TextStyle, wrap_widths},
-    integration::install::{self, InstallAction, InstallChoice, InstallStatus, settings_action},
+    integration::{
+        ifeo::IfeoStatus,
+        install::{self, InstallAction, InstallChoice, InstallStatus, settings_action},
+    },
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
@@ -304,16 +307,49 @@ pub enum Control {
     Status,
 }
 
-/// How an integration with Windows stands. `Unavailable` means nothing is installed to point
-/// it at.
+/// How an integration with Windows stands. `Unavailable` means it is off and nothing is
+/// installed to point it at: it only blocks switching on, never off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IntegrationState {
     #[default]
     Unavailable,
     Off,
     On,
-    /// Set up, but pointing at a file that is gone.
-    Broken,
+    /// Set up, but pointing at a file that is gone. `repairable` when there is a copy to point
+    /// it at again; it can always be turned off.
+    Broken {
+        repairable: bool,
+    },
+}
+
+impl IntegrationState {
+    const fn is_broken(self) -> bool {
+        matches!(self, Self::Broken { .. })
+    }
+}
+
+/// The state of a switch that is `on` or not, when `available` says whether there is a copy
+/// to register.
+pub fn integration_state(available: bool, on: bool) -> IntegrationState {
+    if on {
+        IntegrationState::On
+    } else if available {
+        IntegrationState::Off
+    } else {
+        IntegrationState::Unavailable
+    }
+}
+
+/// The state of "Replace Task Manager" for the live IFEO `status`. Another program's value, or
+/// one that cannot be read, shows as off: switching it on goes through the confirmation that
+/// replaces it.
+pub fn replace_tm_state(available: bool, status: &IfeoStatus) -> IntegrationState {
+    match status {
+        IfeoStatus::Broken(_) => IntegrationState::Broken {
+            repairable: available,
+        },
+        status => integration_state(available, *status == IfeoStatus::EnabledByUs),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -361,12 +397,12 @@ pub fn install_title(status: &InstallStatus, language: Language) -> String {
 fn row_title(id: SettingId, state: &SettingsState, language: Language) -> String {
     if id == SettingId::Install {
         let title = install_title(&state.install, language);
-        if state.replace_tm == IntegrationState::Broken {
+        if state.replace_tm.is_broken() {
             format!("{title} - {}", language.get(Key::SettingReplaceBroken))
         } else {
             title
         }
-    } else if id == SettingId::ReplaceTaskManager && state.replace_tm == IntegrationState::Broken {
+    } else if id == SettingId::ReplaceTaskManager && state.replace_tm.is_broken() {
         language.get(Key::SettingReplaceBroken).to_owned()
     } else {
         language.get(row_keys(id).0).to_owned()
@@ -396,10 +432,14 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
                 .position(|&theme| theme == state.theme)
                 .unwrap_or(0),
         ),
-        SettingId::ReplaceTaskManager if state.replace_tm == IntegrationState::Broken => {
-            Control::Button(Key::RepairButton)
-        }
-        SettingId::ReplaceTaskManager => Control::Toggle(state.replace_tm == IntegrationState::On),
+        SettingId::ReplaceTaskManager => match state.replace_tm {
+            IntegrationState::Broken { repairable: true } => Control::Button(Key::RepairButton),
+            // Nothing to repair it with: it can still be turned off.
+            IntegrationState::Broken { repairable: false } => {
+                Control::Button(Key::RestoreTaskManagerButton)
+            }
+            replace_tm => Control::Toggle(replace_tm == IntegrationState::On),
+        },
         SettingId::StartWithWindows => {
             Control::Toggle(state.start_with_windows == IntegrationState::On)
         }
@@ -483,7 +523,9 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::CompactMode => Command::ToggleCompactMode,
         SettingId::MinimizeToTray => Command::ToggleMinimizeToTray,
         SettingId::CpuPerCore => Command::ToggleCpuPercentPerCore,
-        SettingId::ReplaceTaskManager if state.replace_tm == IntegrationState::Broken => {
+        SettingId::ReplaceTaskManager
+            if state.replace_tm == (IntegrationState::Broken { repairable: true }) =>
+        {
             Command::RepairIntegration
         }
         SettingId::ReplaceTaskManager => Command::ToggleReplaceTaskManager,
@@ -1546,7 +1588,7 @@ mod tests {
     fn broken_replacement_shows_repair_button() {
         let mut view = view(900.0, 3000.0);
         let mut state = view.state.clone();
-        state.replace_tm = IntegrationState::Broken;
+        state.replace_tm = IntegrationState::Broken { repairable: true };
         view.set_state(state);
         assert_eq!(
             control_for(SettingId::ReplaceTaskManager, &view.state),
@@ -1560,10 +1602,104 @@ mod tests {
     }
 
     #[test]
+    fn integration_state_only_blocks_switching_on() {
+        use crate::integration::ifeo::IfeoStatus;
+        // Unavailable only when it is off and nothing could be registered.
+        assert_eq!(
+            integration_state(false, false),
+            IntegrationState::Unavailable
+        );
+        assert_eq!(integration_state(true, false), IntegrationState::Off);
+        // On stays on (and can be switched off) with nothing installed.
+        assert_eq!(integration_state(false, true), IntegrationState::On);
+        assert_eq!(integration_state(true, true), IntegrationState::On);
+        assert_eq!(
+            replace_tm_state(false, &IfeoStatus::EnabledByUs),
+            IntegrationState::On
+        );
+        assert_eq!(
+            replace_tm_state(false, &IfeoStatus::Disabled),
+            IntegrationState::Unavailable
+        );
+        assert_eq!(
+            replace_tm_state(true, &IfeoStatus::EnabledByOther("x".into())),
+            IntegrationState::Off
+        );
+        // A broken value shows whether or not anything is installed.
+        assert_eq!(
+            replace_tm_state(true, &IfeoStatus::Broken("x".into())),
+            IntegrationState::Broken { repairable: true }
+        );
+        assert_eq!(
+            replace_tm_state(false, &IfeoStatus::Broken("x".into())),
+            IntegrationState::Broken { repairable: false }
+        );
+    }
+
+    #[test]
+    fn integrations_that_are_on_can_be_switched_off_without_install() {
+        let mut view = view(900.0, 3000.0);
+        let mut state = view.state.clone();
+        state.install = InstallStatus::NotInstalled;
+        state.replace_tm = IntegrationState::On;
+        state.start_with_windows = IntegrationState::On;
+        view.set_state(state);
+        assert!(view.focusable().contains(&SettingId::ReplaceTaskManager));
+        assert!(view.focusable().contains(&SettingId::StartWithWindows));
+        let rect = control_of(&view, SettingId::StartWithWindows);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::ToggleStartWithWindows)
+        );
+        let rect = control_of(&view, SettingId::ReplaceTaskManager);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::ToggleReplaceTaskManager)
+        );
+        let uia = view.uia(Language::English);
+        assert!(
+            uia.rows
+                .iter()
+                .filter(|row| matches!(
+                    row.id,
+                    SettingId::ReplaceTaskManager | SettingId::StartWithWindows
+                ))
+                .all(|row| row.enabled)
+        );
+    }
+
+    #[test]
+    fn broken_replacement_without_install_offers_to_restore_task_manager() {
+        let mut view = view(900.0, 3000.0);
+        let mut state = view.state.clone();
+        state.install = InstallStatus::NotInstalled;
+        state.replace_tm = IntegrationState::Broken { repairable: false };
+        view.set_state(state);
+        assert_eq!(
+            control_for(SettingId::ReplaceTaskManager, &view.state),
+            Control::Button(Key::RestoreTaskManagerButton)
+        );
+        assert!(view.focusable().contains(&SettingId::ReplaceTaskManager));
+        let rect = control_of(&view, SettingId::ReplaceTaskManager);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::ToggleReplaceTaskManager)
+        );
+        let uia = view.uia(Language::English);
+        let row = uia
+            .rows
+            .iter()
+            .find(|row| row.id == SettingId::ReplaceTaskManager)
+            .unwrap();
+        assert!(row.enabled);
+        assert!(row.name.contains("no longer exists"));
+    }
+
+    #[test]
     fn broken_replacement_is_exposed_to_uia_and_install_row_warns() {
         let mut view = view(900.0, 3000.0);
         let mut state = view.state.clone();
-        state.replace_tm = IntegrationState::Broken;
+        state.replace_tm = IntegrationState::Broken { repairable: true };
         view.set_state(state);
         let uia = view.uia(Language::English);
         let row = uia

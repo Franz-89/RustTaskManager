@@ -6,11 +6,12 @@
 //! (`install_from_ui`, `uninstall_from_ui`) and then does the HKCU part.
 
 use super::{
-    ComGuard,
+    ComGuard, ElevatedWork,
     args::{LaunchArgs, format_key},
     autostart, confirm_task_dialog, format_win32_error, ifeo, is_elevated, launch, post_error,
     show_error_dialog,
     single_instance::{self, Peer, PeerQuit},
+    system_dir,
 };
 use crate::strings::{Key, Language, wide};
 use rtm_core::{model::ProcessKey, update::is_newer};
@@ -21,7 +22,6 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 use windows::{
@@ -64,9 +64,10 @@ const UNINSTALL_SUBKEY_DISPLAY: &str =
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The version of this exe, compared with the installed copy's.
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// An install or uninstall started from the UI is still running.
-static FLOW_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Exit code bit of the install helper: everything was installed except the IFEO step, whose
+/// Win32 error is in the low 16 bits. It is the "customer" bit, which no Win32 error or
+/// HRESULT sets on its own.
+const IFEO_FAILED_FLAG: u32 = 0x2000_0000;
 
 /// What the user ticked on the install card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,11 +197,12 @@ pub fn integration_exe() -> Option<PathBuf> {
 }
 
 /// Whether to show the install card. `is_newer` pads missing parts with 0, so the
-/// fourth `.0` of a file version never matters.
+/// fourth `.0` of a file version never matters. An installed copy without a version (made by
+/// hand before the exe had one) counts as older, as in [`settings_action`].
 pub fn offer(
     current_version: &str,
     running_installed: bool,
-    installed_version: Option<&str>,
+    installed: &InstallStatus,
     dismissed_for: Option<&str>,
     via_ifeo: bool,
     tray: bool,
@@ -208,26 +210,27 @@ pub fn offer(
     if running_installed || via_ifeo || tray || dismissed_for == Some(current_version) {
         return Offer::None;
     }
-    match installed_version {
-        None => Offer::Install,
-        Some(installed) if is_newer(current_version, installed) => Offer::Update,
-        Some(_) => Offer::None,
+    match installed {
+        InstallStatus::NotInstalled => Offer::Install,
+        InstallStatus::Installed {
+            version: Some(installed),
+        } if !is_newer(current_version, installed) => Offer::None,
+        InstallStatus::Installed { .. } => Offer::Update,
     }
 }
 
 /// Whether a launch of `current_version` should offer to update the running instance: only
-/// when that instance is the installed copy and its version is known and older.
+/// when that instance is the installed copy and it is older. A copy without a version (made
+/// by hand before the exe had one) counts as older; the user is asked either way.
 pub fn peer_decision(
     current_version: &str,
     peer_exe: Option<&Path>,
     peer_version: Option<&str>,
 ) -> PeerDecision {
     let installed = install_dir().map(|dir| dir.join(EXE_NAME));
-    match (peer_exe, peer_version) {
-        (Some(peer), Some(version))
-            if is_running_installed(peer, installed.as_deref())
-                && is_newer(current_version, version) =>
-        {
+    let older = peer_version.is_none_or(|version| is_newer(current_version, version));
+    match peer_exe {
+        Some(peer) if older && is_running_installed(peer, installed.as_deref()) => {
             PeerDecision::AskUpdate
         }
         _ => PeerDecision::Forward,
@@ -270,7 +273,9 @@ pub fn uninstall_values(exe: &Path, version: &str, size_kb: u32) -> Vec<(&'stati
 }
 
 /// Arguments of the elevated install helper. Autostart is HKCU, so it never travels.
-pub fn install_helper_arguments(choice: InstallChoice) -> String {
+/// `force` (the user agreed to replace another program's Task Manager replacement) only
+/// travels with the replacement.
+pub fn install_helper_arguments(choice: InstallChoice, force: bool) -> String {
     let mut arguments = "--install-elevated".to_owned();
     if choice.replace_tm {
         arguments.push_str(" --replace-tm");
@@ -278,7 +283,52 @@ pub fn install_helper_arguments(choice: InstallChoice) -> String {
     if choice.start_menu {
         arguments.push_str(" --start-menu");
     }
+    if choice.replace_tm && force {
+        arguments.push_str(" --force");
+    }
     arguments
+}
+
+/// The choice to install and whether the IFEO step may overwrite, once the live IFEO
+/// `status` is known. Another program's replacement is only overwritten when `confirm` (the
+/// question the switch asks too) says yes; otherwise the install goes on without the
+/// replacement. A value that cannot be read is left to the helper, which reports it.
+pub fn replacement_plan(
+    choice: InstallChoice,
+    status: Result<&ifeo::IfeoStatus, u32>,
+    confirm: impl FnOnce(&str) -> bool,
+) -> (InstallChoice, bool) {
+    match status {
+        Ok(ifeo::IfeoStatus::EnabledByOther(other)) if choice.replace_tm => {
+            if confirm(other) {
+                (choice, true)
+            } else {
+                (
+                    InstallChoice {
+                        replace_tm: false,
+                        ..choice
+                    },
+                    false,
+                )
+            }
+        }
+        _ => (choice, false),
+    }
+}
+
+/// The exit code of an install helper whose IFEO step failed with `code`.
+fn ifeo_failed_exit_code(code: u32) -> i32 {
+    (IFEO_FAILED_FLAG | (code & 0xFFFF)) as i32
+}
+
+/// The install helper's result: `Ok(Some(error))` when everything was installed but the IFEO
+/// step failed with `error`.
+fn helper_outcome(result: Result<(), u32>) -> Result<Option<u32>, u32> {
+    match result {
+        Ok(()) => Ok(None),
+        Err(code) if code & 0xFFFF_0000 == IFEO_FAILED_FLAG => Ok(Some(code & 0xFFFF)),
+        Err(code) => Err(code),
+    }
 }
 
 pub fn install_steps(choice: InstallChoice) -> Vec<Step> {
@@ -390,7 +440,10 @@ fn copy_exe(src: &Path, dir: &Path) -> Result<(), u32> {
         }
         return Err(io_code(&error));
     }
-    if let Some(target) = aside {
+    // The old exe goes now when nothing runs it, else at the next restart.
+    if let Some(target) = aside
+        && fs::remove_file(&target).is_err()
+    {
         schedule_delete_at_reboot(&target);
     }
     Ok(())
@@ -521,6 +574,19 @@ fn removal_command(dir: &Path) -> String {
     )
 }
 
+/// `<system folder>\cmd.exe`.
+fn system_cmd() -> Option<PathBuf> {
+    Some(system_dir()?.join("cmd.exe"))
+}
+
+/// Moves an elevated helper out of the folder it was started from, which may be the one it
+/// is about to replace or delete.
+fn leave_current_dir() {
+    if let Some(system) = system_dir() {
+        let _ = env::set_current_dir(system);
+    }
+}
+
 /// Whether `dir` is something the removal may delete recursively.
 fn is_removable_install_dir(dir: &Path) -> bool {
     dir.is_absolute()
@@ -542,10 +608,15 @@ fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
         // Nothing to move (already gone) or not movable: leave it to the retries.
         PathBuf::new()
     };
-    let _ = Command::new("cmd.exe")
-        .raw_arg(removal_command(dir))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    // By absolute path, from the system folder: never a `cmd.exe` planted elsewhere, and
+    // never the folder it deletes as its current directory.
+    if let (Some(cmd), Some(system)) = (system_cmd(), system_dir()) {
+        let _ = Command::new(cmd)
+            .raw_arg(removal_command(dir))
+            .current_dir(system)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
     // Fallback if the retries lose against a locked file: the renamed exe goes at the next
     // restart, and so does the folder, which Windows only removes when it is empty.
     if !leftover.as_os_str().is_empty() {
@@ -558,7 +629,7 @@ fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
 fn describe(step: Step, dest: &Path, version: &str, size_kb: u32) -> String {
     match step {
         Step::CopyExe => format!(
-            "CopyExe: copy to {}.new, move any existing {} to rtm.old.exe, rename, delete the old one at reboot",
+            "CopyExe: copy to {}.new, move any existing {} to rtm.old.exe, rename, delete the old one (at reboot if it still runs)",
             dest.display(),
             dest.display()
         ),
@@ -587,8 +658,10 @@ fn describe(step: Step, dest: &Path, version: &str, size_kb: u32) -> String {
         ),
         Step::RemoveUninstallEntry => format!("RemoveUninstallEntry: {UNINSTALL_SUBKEY_DISPLAY}"),
         Step::ScheduleRemoval => format!(
-            "ScheduleRemoval: cmd.exe {} (plus delete at reboot)",
-            removal_command(dest.parent().unwrap_or(dest))
+            "ScheduleRemoval: {} {} from {} (plus delete at reboot)",
+            system_cmd().unwrap_or_default().display(),
+            removal_command(dest.parent().unwrap_or(dest)),
+            system_dir().unwrap_or_default().display()
         ),
         Step::AutostartOn => "AutostartOn: HKCU Run entry (later, in the user's process)".into(),
         Step::AutostartOffIfOurs => {
@@ -602,8 +675,11 @@ fn report_error(what: &str, code: u32) -> i32 {
     code as i32
 }
 
-/// Runs the elevated install steps, or only prints them with `dry_run`.
-pub fn run_install_elevated(choice: InstallChoice, dry_run: bool) -> i32 {
+/// Runs the elevated install steps, or only prints them with `dry_run`. `force` lets the IFEO
+/// step replace another program's value (the user agreed). A failed IFEO step does not undo
+/// or stop the rest: the exit code then carries [`IFEO_FAILED_FLAG`].
+pub fn run_install_elevated(choice: InstallChoice, force: bool, dry_run: bool) -> i32 {
+    leave_current_dir();
     let Some(dir) = install_dir() else {
         return report_error("Install", ERROR_FILE_NOT_FOUND);
     };
@@ -616,9 +692,14 @@ pub fn run_install_elevated(choice: InstallChoice, dry_run: bool) -> i32 {
     let steps = install_steps(choice);
     if dry_run {
         println!(
-            "[dry-run] Install\n  Source: {}\n  Destination: {}",
+            "[dry-run] Install\n  Source: {}\n  Destination: {}\n  Replace another program's Task Manager replacement: {}",
             src.display(),
-            dest.display()
+            dest.display(),
+            if choice.replace_tm && force {
+                "yes"
+            } else {
+                "no"
+            }
         );
         for step in steps {
             println!("  {}", describe(step, &dest, version, size_kb));
@@ -628,6 +709,7 @@ pub fn run_install_elevated(choice: InstallChoice, dry_run: bool) -> i32 {
     if !is_elevated() {
         return report_error("Install", ERROR_ACCESS_DENIED);
     }
+    let mut ifeo_failed = None;
     for step in steps.into_iter().filter(|step| !step.is_hkcu()) {
         let result = match step {
             Step::CopyExe => copy_exe(&src, &dir),
@@ -638,18 +720,27 @@ pub fn run_install_elevated(choice: InstallChoice, dry_run: bool) -> i32 {
             Step::UninstallEntry => {
                 write_uninstall_entry(&uninstall_values(&dest, version, size_kb))
             }
-            Step::IfeoOn => ifeo::enable_for(&dest, false),
+            Step::IfeoOn => match ifeo::enable_for(&dest, force) {
+                // The copy is installed and registered: only the replacement is missing.
+                Err(code) => {
+                    report_error("IfeoOn", code);
+                    ifeo_failed = Some(code);
+                    Ok(())
+                }
+                ok => ok,
+            },
             _ => Ok(()),
         };
         if let Err(code) = result {
             return report_error(&format!("{step:?}"), code);
         }
     }
-    0
+    ifeo_failed.map_or(0, ifeo_failed_exit_code)
 }
 
 /// Runs the elevated uninstall steps, or only prints them with `dry_run`.
 pub fn run_uninstall_elevated(dry_run: bool) -> i32 {
+    leave_current_dir();
     let Some(dir) = install_dir() else {
         return report_error("Uninstall", ERROR_FILE_NOT_FOUND);
     };
@@ -706,41 +797,29 @@ fn failure_text(code: u32, language: Language, cancelled: Key) -> String {
 /// Runs `flow` on a worker thread, so that the UAC prompt and the waits never block the
 /// window; the Settings page reads everything again when it ends. Without an owner window
 /// (a launch that never opens one) the caller waits for the worker, or the process would end
-/// under it. One flow at a time.
-fn run_flow(owner: HWND, name: &str, flow: impl FnOnce(isize) + Send + 'static) {
-    if FLOW_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    // Lets the next flow start however this one ends, a panic included.
-    let guard = FlowGuard;
+/// under it. `work` is held until the flow ends, however it ends (a panic included).
+fn run_flow(
+    owner: HWND,
+    name: &str,
+    work: ElevatedWork,
+    flow: impl FnOnce(isize) + Send + 'static,
+) {
     let owner_id = owner as isize;
     let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
         let _com = ComGuard::init();
         {
-            let _guard = guard;
+            let _work = work;
             flow(owner_id);
         }
         if owner_id != 0 {
             super::post_settings_refresh(owner_id);
         }
     });
-    // A failed spawn drops the closure, and the guard with it.
+    // A failed spawn drops the closure, and the lock with it.
     if let Ok(worker) = spawned
         && owner.is_null()
     {
         let _ = worker.join();
-    }
-}
-
-/// Clears [`FLOW_RUNNING`] when dropped.
-struct FlowGuard;
-
-impl Drop for FlowGuard {
-    fn drop(&mut self) {
-        FLOW_RUNNING.store(false, Ordering::Release);
     }
 }
 
@@ -751,18 +830,43 @@ fn quit_target(peer: Option<Peer>, install_dir: Option<&Path>) -> Option<Peer> {
     peer.filter(|peer| single_instance::is_install_dir_image(&peer.exe.display().to_string(), dir))
 }
 
+/// What became of the installed copy that was running during an install or uninstall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handover {
+    /// None was running.
+    NoPeer,
+    Quit(PeerQuit),
+    /// It was asked to quit but refused or did not answer.
+    Refused,
+}
+
 /// Runs the elevated `helper` around the running instance: `capture` identifies it first,
 /// because the helper renames its exe and a renamed instance no longer looks like the
 /// installed copy; only when the helper succeeded is it asked to quit. A cancelled or failed
 /// helper leaves it running.
-fn with_peer_handover<P>(
+fn with_peer_handover<P, T>(
     capture: impl FnOnce() -> Option<P>,
-    helper: impl FnOnce() -> Result<(), u32>,
+    helper: impl FnOnce() -> Result<T, u32>,
     quit: impl FnOnce(&P) -> Option<PeerQuit>,
-) -> Result<Option<PeerQuit>, u32> {
+) -> Result<(T, Handover), u32> {
     let peer = capture();
-    helper()?;
-    Ok(peer.as_ref().and_then(quit))
+    let value = helper()?;
+    let handover = match peer {
+        None => Handover::NoPeer,
+        Some(peer) => quit(&peer).map_or(Handover::Refused, Handover::Quit),
+    };
+    Ok((value, handover))
+}
+
+/// Whether the installed copy may be started after an update, and with `--tray` or not.
+/// `None` when the old copy refused to quit and still runs: the new one would only hand over
+/// to it, so the user has to close it.
+fn relaunch_tray(handover: Handover, peer_still_running: bool) -> Option<bool> {
+    match handover {
+        Handover::Quit(quit) => Some(quit == PeerQuit::WasInTray),
+        Handover::Refused if peer_still_running => None,
+        Handover::NoPeer | Handover::Refused => Some(false),
+    }
 }
 
 /// The installed instance running now, captured before the helper renames its exe.
@@ -792,23 +896,42 @@ fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
 /// machine-wide part; only after it succeeded does this process write the Run value, ask an
 /// installed copy still running to quit, start the installed exe and close this window.
 /// A cancelled UAC prompt or a failed helper shows an error and changes nothing.
+/// When "Replace Task Manager" is ticked and another program already replaces it, the same
+/// question as the switch's comes first: No installs without the replacement.
 pub fn install_from_ui(owner: HWND, language: Language, choice: InstallChoice) {
-    run_flow(owner, "rtm-install", move |owner_id| {
-        install_flow(owner_id, language, choice);
+    let Some(work) = ElevatedWork::try_begin() else {
+        return;
+    };
+    let status = if choice.replace_tm {
+        ifeo::query_status_checked()
+    } else {
+        Ok(ifeo::IfeoStatus::Disabled)
+    };
+    let (choice, force) =
+        replacement_plan(choice, status.as_ref().map_err(|&code| code), |other| {
+            ifeo::confirm_replace_other(owner, language, other)
+        });
+    run_flow(owner, "rtm-install", work, move |owner_id| {
+        install_flow(owner_id, language, choice, force);
     });
 }
 
-fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
+fn install_flow(owner_id: isize, language: Language, choice: InstallChoice, force: bool) {
     let failed = Key::InstallFailedTitle;
     // An installed copy still running (often in the notification area) gives way to the new
     // one, which then starts the same way.
     let handover = with_peer_handover(
         capture_installed_peer,
-        || ifeo::run_elevated_helper(owner_id as HWND, &install_helper_arguments(choice)),
+        || {
+            helper_outcome(ifeo::run_elevated_helper(
+                owner_id as HWND,
+                &install_helper_arguments(choice, force),
+            ))
+        },
         single_instance::request_quit,
     );
-    let peer_quit = match handover {
-        Ok(peer_quit) => peer_quit,
+    let (ifeo_failed, handover) = match handover {
+        Ok(done) => done,
         Err(code) => {
             report(
                 owner_id,
@@ -819,6 +942,12 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
             return;
         }
     };
+    if let Some(code) = ifeo_failed {
+        let text = language
+            .get(Key::InstallIfeoFailed)
+            .replace("{error}", &format_win32_error(code));
+        report(owner_id, language, failed, &text);
+    }
     let Some(installed) = installed_exe() else {
         report(
             owner_id,
@@ -828,7 +957,8 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
         );
         return;
     };
-    for step in user_steps(handover.map(|_| ()), &install_steps(choice)) {
+    // The helper succeeded (a failure returned above).
+    for step in user_steps(Ok(()), &install_steps(choice)) {
         if step == Step::AutostartOn
             && let Err(code) = autostart::enable(&installed)
         {
@@ -838,7 +968,18 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
             report(owner_id, language, failed, &text);
         }
     }
-    let tray = peer_quit == Some(PeerQuit::WasInTray);
+    // The files are updated either way; an old copy that would not quit must be closed by
+    // the user, or the new one would only hand over to it.
+    let still_running = handover == Handover::Refused && capture_installed_peer().is_some();
+    let Some(tray) = relaunch_tray(handover, still_running) else {
+        report(
+            owner_id,
+            language,
+            failed,
+            language.get(Key::InstallPeerStillRunning),
+        );
+        return;
+    };
     let launched = rtm_core::actions::current_key()
         .and_then(|key| launch_installed(&installed, &relaunch_arguments(key, tray)));
     match launched {
@@ -867,8 +1008,11 @@ pub fn uninstall_from_ui(owner: HWND, language: Language) {
         language.get(Key::UninstallButton),
         true,
     );
-    if confirmed {
-        run_flow(owner, "rtm-uninstall", move |owner_id| {
+    if !confirmed {
+        return;
+    }
+    if let Some(work) = ElevatedWork::try_begin() {
+        run_flow(owner, "rtm-uninstall", work, move |owner_id| {
             uninstall_flow(owner_id, language);
         });
     }
@@ -990,7 +1134,7 @@ pub fn offer_update_of_peer(args: &LaunchArgs, language: Language) -> bool {
     if peer_decision(CURRENT_VERSION, Some(&peer), version.as_deref()) != PeerDecision::AskUpdate {
         return false;
     }
-    match ask_update(language, version.as_deref().unwrap_or_default()) {
+    match ask_update(language, version.as_deref().unwrap_or("?")) {
         UpdateAnswer::Update => {
             install_from_ui(null_mut(), language, InstallChoice::UPDATE);
             true
@@ -1005,10 +1149,18 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn installed(version: Option<&str>) -> InstallStatus {
+        InstallStatus::Installed {
+            version: version.map(str::to_owned),
+        }
+    }
+
+    const NONE: InstallStatus = InstallStatus::NotInstalled;
+
     #[test]
     fn offer_install_when_missing() {
         assert_eq!(
-            offer("0.2.0", false, None, None, false, false),
+            offer("0.2.0", false, &NONE, None, false, false),
             Offer::Install
         );
     }
@@ -1016,7 +1168,23 @@ mod tests {
     #[test]
     fn offer_update_when_installed_is_older() {
         assert_eq!(
-            offer("0.2.0", false, Some("0.1.9.0"), None, false, false),
+            offer(
+                "0.2.0",
+                false,
+                &installed(Some("0.1.9.0")),
+                None,
+                false,
+                false
+            ),
+            Offer::Update
+        );
+    }
+
+    #[test]
+    fn offer_update_when_installed_copy_has_no_version() {
+        // A copy made by hand before the version resource existed counts as older.
+        assert_eq!(
+            offer("0.2.0", false, &installed(None), None, false, false),
             Offer::Update
         );
     }
@@ -1024,30 +1192,44 @@ mod tests {
     #[test]
     fn no_offer_when_same_or_newer() {
         assert_eq!(
-            offer("0.2.0", false, Some("0.2.0.0"), None, false, false),
+            offer(
+                "0.2.0",
+                false,
+                &installed(Some("0.2.0.0")),
+                None,
+                false,
+                false
+            ),
             Offer::None
         );
         assert_eq!(
-            offer("0.2.0", false, Some("0.3.0.0"), None, false, false),
+            offer(
+                "0.2.0",
+                false,
+                &installed(Some("0.3.0.0")),
+                None,
+                false,
+                false
+            ),
             Offer::None
         );
     }
 
     #[test]
     fn no_offer_when_running_installed_or_via_ifeo_or_tray() {
-        assert_eq!(offer("0.2.0", true, None, None, false, false), Offer::None);
-        assert_eq!(offer("0.2.0", false, None, None, true, false), Offer::None);
-        assert_eq!(offer("0.2.0", false, None, None, false, true), Offer::None);
+        assert_eq!(offer("0.2.0", true, &NONE, None, false, false), Offer::None);
+        assert_eq!(offer("0.2.0", false, &NONE, None, true, false), Offer::None);
+        assert_eq!(offer("0.2.0", false, &NONE, None, false, true), Offer::None);
     }
 
     #[test]
     fn dismissed_version_suppresses_only_that_version() {
         assert_eq!(
-            offer("0.2.0", false, None, Some("0.2.0"), false, false),
+            offer("0.2.0", false, &NONE, Some("0.2.0"), false, false),
             Offer::None
         );
         assert_eq!(
-            offer("0.3.0", false, None, Some("0.2.0"), false, false),
+            offer("0.3.0", false, &NONE, Some("0.2.0"), false, false),
             Offer::Install
         );
     }
@@ -1092,16 +1274,113 @@ mod tests {
             start_menu: true,
         };
         assert_eq!(
-            install_helper_arguments(all),
+            install_helper_arguments(all, false),
             "--install-elevated --replace-tm --start-menu"
+        );
+        assert_eq!(
+            install_helper_arguments(all, true),
+            "--install-elevated --replace-tm --start-menu --force"
         );
         let none = InstallChoice {
             replace_tm: false,
             autostart: true,
             start_menu: false,
         };
-        assert_eq!(install_helper_arguments(none), "--install-elevated");
+        assert_eq!(install_helper_arguments(none, false), "--install-elevated");
+        // Without the replacement there is nothing to force.
+        assert_eq!(install_helper_arguments(none, true), "--install-elevated");
         assert!(InstallChoice::default().start_menu);
+    }
+
+    #[test]
+    fn another_programs_replacement_is_only_overwritten_after_asking() {
+        let wanted = InstallChoice {
+            replace_tm: true,
+            autostart: false,
+            start_menu: true,
+        };
+        let other = ifeo::IfeoStatus::EnabledByOther(r"C:\Tools\procexp.exe".into());
+        let mut asked = Vec::new();
+        // Yes: the helper may overwrite it.
+        let plan = replacement_plan(wanted, Ok(&other), |text| {
+            asked.push(text.to_owned());
+            true
+        });
+        assert_eq!(plan, (wanted, true));
+        assert_eq!(asked, [r"C:\Tools\procexp.exe"]);
+        // No: install without the replacement.
+        let plan = replacement_plan(wanted, Ok(&other), |_| false);
+        assert_eq!(
+            plan,
+            (
+                InstallChoice {
+                    replace_tm: false,
+                    ..wanted
+                },
+                false
+            )
+        );
+        // Nothing foreign, or nothing to replace: no question at all.
+        for status in [
+            ifeo::IfeoStatus::Disabled,
+            ifeo::IfeoStatus::EnabledByUs,
+            ifeo::IfeoStatus::Broken(r"C:\Old\rtm.exe".into()),
+        ] {
+            let plan = replacement_plan(wanted, Ok(&status), |_| panic!("asked"));
+            assert_eq!(plan, (wanted, false));
+        }
+        let plan = replacement_plan(wanted, Err(5), |_| panic!("asked"));
+        assert_eq!(plan, (wanted, false));
+        let plain = InstallChoice::UPDATE;
+        assert_eq!(
+            replacement_plan(plain, Ok(&other), |_| panic!("asked")),
+            (plain, false)
+        );
+    }
+
+    #[test]
+    fn a_failed_replacement_does_not_fail_the_install() {
+        assert_eq!(helper_outcome(Ok(())), Ok(None));
+        assert_eq!(helper_outcome(Err(ERROR_CANCELLED)), Err(ERROR_CANCELLED));
+        let code = ifeo_failed_exit_code(ERROR_ACCESS_DENIED);
+        assert_ne!(code, 0);
+        assert_eq!(
+            helper_outcome(Err(code as u32)),
+            Ok(Some(ERROR_ACCESS_DENIED))
+        );
+        // An HRESULT is never taken for the flag.
+        assert_eq!(helper_outcome(Err(0x8007_0005)), Err(0x8007_0005));
+    }
+
+    #[test]
+    fn an_update_replaces_and_removes_the_previous_exe() {
+        let dir = env::temp_dir().join(format!("rtm-copy-exe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.exe");
+        fs::write(&src, b"new").unwrap();
+        let install = dir.join(FOLDER_NAME);
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join(EXE_NAME), b"old").unwrap();
+        assert_eq!(copy_exe(&src, &install), Ok(()));
+        assert_eq!(fs::read(install.join(EXE_NAME)).unwrap(), b"new");
+        // Nothing runs the old exe: it is removed right away, not at the next restart.
+        assert!(!install.join("rtm.old.exe").exists());
+        assert!(!install.join("rtm.exe.new").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removal_runs_cmd_from_the_system_folder() {
+        let system = system_dir().expect("system folder");
+        assert!(system.is_absolute());
+        let cmd = system_cmd().expect("cmd.exe");
+        assert!(cmd.is_absolute());
+        assert_eq!(cmd.parent(), Some(system.as_path()));
+        assert!(
+            cmd.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
+        );
     }
 
     #[test]
@@ -1200,10 +1479,14 @@ mod tests {
             PeerDecision::Forward
         );
         assert_eq!(peer_decision("0.2.0", None, None), PeerDecision::Forward);
-        // An installed copy whose version cannot be read is never replaced unasked.
+    }
+
+    #[test]
+    fn peer_decision_asks_when_installed_peer_has_no_version() {
+        // A copy made by hand before the version resource existed counts as older.
         assert_eq!(
             peer_decision("0.2.0", Some(&installed_path()), None),
-            PeerDecision::Forward
+            PeerDecision::AskUpdate
         );
     }
 
@@ -1296,7 +1579,7 @@ mod tests {
             Some(PeerQuit::WasInTray)
         };
         let done = with_peer_handover(capture, || helper(Ok(())), quit);
-        assert_eq!(done, Ok(Some(PeerQuit::WasInTray)));
+        assert_eq!(done, Ok(((), Handover::Quit(PeerQuit::WasInTray))));
         assert_eq!(*log.borrow(), ["capture", "helper", "quit"]);
 
         // A cancelled UAC prompt leaves the running copy alone.
@@ -1309,19 +1592,30 @@ mod tests {
         // Nothing running: nothing to ask.
         log.borrow_mut().clear();
         let done = with_peer_handover(|| None::<i32>, || helper(Ok(())), quit);
-        assert_eq!(done, Ok(None));
+        assert_eq!(done, Ok(((), Handover::NoPeer)));
         assert_eq!(*log.borrow(), ["helper"]);
+
+        // A copy that does not answer is reported, not ignored.
+        *renamed.borrow_mut() = false;
+        let done = with_peer_handover(capture, || helper(Ok(())), |_: &i32| None);
+        assert_eq!(done, Ok(((), Handover::Refused)));
     }
 
     #[test]
-    fn a_panicking_flow_lets_the_next_one_start() {
-        FLOW_RUNNING.store(true, Ordering::Release);
-        let result = std::panic::catch_unwind(|| {
-            let _guard = FlowGuard;
-            panic!("flow failed");
-        });
-        assert!(result.is_err());
-        assert!(!FLOW_RUNNING.load(Ordering::Acquire));
+    fn a_copy_that_would_not_quit_blocks_the_relaunch() {
+        assert_eq!(relaunch_tray(Handover::NoPeer, false), Some(false));
+        assert_eq!(
+            relaunch_tray(Handover::Quit(PeerQuit::WasInTray), true),
+            Some(true)
+        );
+        assert_eq!(
+            relaunch_tray(Handover::Quit(PeerQuit::WasVisible), true),
+            Some(false)
+        );
+        // It refused and still runs: the new copy would only hand over to it.
+        assert_eq!(relaunch_tray(Handover::Refused, true), None);
+        // It went away on its own in the meantime.
+        assert_eq!(relaunch_tray(Handover::Refused, false), Some(false));
     }
 
     #[test]

@@ -10,8 +10,8 @@
 //! checked on the final path (no UNC, no junction or short-name escape).
 
 use super::{
-    ComGuard, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated, post_error,
-    show_error_dialog,
+    ComGuard, ElevatedWork, args::IfeoMode, confirm_task_dialog, format_win32_error, is_elevated,
+    post_error, show_error_dialog, system_dir,
 };
 use crate::strings::{Key, Language, wide};
 use std::{
@@ -21,7 +21,6 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 use windows_sys::{
@@ -47,6 +46,11 @@ use windows_sys::{
             Threading::{GetExitCodeProcess, WaitForSingleObject},
         },
         UI::{
+            Controls::{
+                TASKDIALOG_BUTTON, TASKDIALOG_COMMON_BUTTON_FLAGS, TASKDIALOGCONFIG,
+                TASKDIALOGCONFIG_0, TD_WARNING_ICON, TDCBF_CANCEL_BUTTON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
+            },
             Shell::{
                 FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
                 KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -67,8 +71,6 @@ const DEBUGGER_VALUE: PCWSTR = w!("Debugger");
 const DRIVE_FIXED: u32 = 3;
 /// How long the unelevated instance waits for the elevated helper after UAC consent.
 const HELPER_TIMEOUT_MS: u32 = 60_000;
-
-static TOGGLE_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Current state of the Task Manager IFEO `Debugger` registry value relative to this executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,10 +250,10 @@ fn plan_change(mode: IfeoMode, status: &IfeoStatus, force: bool) -> Result<Chang
     match (mode, status) {
         (IfeoMode::Enable, IfeoStatus::Disabled | IfeoStatus::EnabledByUs) => Ok(Change::Write),
         (IfeoMode::Enable, IfeoStatus::EnabledByOther(_)) if force => Ok(Change::Write),
-        // A file that no longer exists is replaced without a confirmation; disabling leaves it.
+        // A file that no longer exists is replaced without a confirmation, and turning the
+        // replacement off removes it: it only breaks Ctrl+Shift+Esc.
         (IfeoMode::Enable, IfeoStatus::Broken(_)) => Ok(Change::Write),
-        (IfeoMode::Disable, IfeoStatus::Broken(_)) => Ok(Change::Nothing),
-        (IfeoMode::Disable, IfeoStatus::EnabledByUs) => Ok(Change::Delete),
+        (IfeoMode::Disable, IfeoStatus::Broken(_) | IfeoStatus::EnabledByUs) => Ok(Change::Delete),
         (IfeoMode::Disable, IfeoStatus::Disabled) => Ok(Change::Nothing),
         (_, IfeoStatus::EnabledByOther(_)) => Err(ERROR_ALREADY_EXISTS),
     }
@@ -368,7 +370,7 @@ pub fn format_dry_run_report(
             if force { "yes (--force)" } else { "no" },
         ),
         IfeoMode::Disable => format!(
-            "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\" (only when it is ours)\n  Current value: {current}"
+            "[dry-run] IFEO Disable\n  Key: {IFEO_SUBKEY_DISPLAY}\n  Action: DELETE value \"Debugger\" (only when it is ours or names a missing rtm.exe)\n  Current value: {current}"
         ),
     }
 }
@@ -792,13 +794,11 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
             }
             (IfeoMode::Enable, true)
         }
-        // The file is gone: switching on writes the installed copy again, with nothing to ask.
-        IfeoStatus::Broken(_) => {
-            if !ensure_target(owner, language) {
-                return;
-            }
-            (IfeoMode::Enable, false)
-        }
+        // The file is gone: repair it (with an installed copy) or turn the replacement off.
+        IfeoStatus::Broken(_) => match ask_broken(owner, language, target_exe().is_ok()) {
+            Some(mode) => (mode, false),
+            None => return,
+        },
     };
     run_toggle(owner, language, mode, force);
 }
@@ -820,15 +820,75 @@ fn repair_allowed(status: &IfeoStatus) -> bool {
     matches!(status, IfeoStatus::Broken(_))
 }
 
-/// Runs the change on a worker thread (the registry write or the elevated helper).
+/// What a broken replacement can become: repaired, which needs a copy to point at, or
+/// turned off, which never does.
+fn broken_choices(can_repair: bool) -> Vec<IfeoMode> {
+    if can_repair {
+        vec![IfeoMode::Enable, IfeoMode::Disable]
+    } else {
+        vec![IfeoMode::Disable]
+    }
+}
+
+/// Asks what to do with a replacement that points at a missing file: Repair (when there is
+/// a copy to point at) or Restore Task Manager. `None` when the dialog was closed.
+fn ask_broken(owner: HWND, language: Language, can_repair: bool) -> Option<IfeoMode> {
+    let title = wide(language.get(Key::ReplaceTaskManager));
+    let instruction = wide(language.get(Key::SettingReplaceBroken));
+    let content = wide(language.get(Key::IfeoBrokenBody));
+    let labels: Vec<(IfeoMode, Vec<u16>)> = broken_choices(can_repair)
+        .into_iter()
+        .map(|mode| {
+            let key = match mode {
+                IfeoMode::Enable => Key::RepairButton,
+                IfeoMode::Disable => Key::RestoreTaskManagerButton,
+            };
+            (mode, wide(language.get(key)))
+        })
+        .collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| TASKDIALOG_BUTTON {
+            nButtonID: 1001 + index as i32,
+            pszButtonText: label.as_ptr(),
+        })
+        .collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 1001,
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    if hr < 0 {
+        return None;
+    }
+    usize::try_from(pressed - 1001)
+        .ok()
+        .and_then(|index| labels.get(index))
+        .map(|(mode, _)| *mode)
+}
+
+/// Runs the change on a worker thread (the registry write or the elevated helper). Nothing
+/// happens while another elevated change (an install, for one) is running.
 fn run_toggle(owner: HWND, language: Language, mode: IfeoMode, force: bool) {
     let title = language.get(Key::ReplaceTaskManager);
-    if TOGGLE_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(work) = ElevatedWork::try_begin() else {
         return;
-    }
+    };
     let owner_id = owner as isize;
     let failed_title = language.get(Key::IfeoErrorTitle);
     let changed = language.get(Key::IfeoChangedBody);
@@ -841,7 +901,7 @@ fn run_toggle(owner: HWND, language: Language, mode: IfeoMode, force: bool) {
             } else {
                 launch_elevated_helper(owner_id as HWND, mode, force)
             };
-            TOGGLE_RUNNING.store(false, Ordering::Release);
+            drop(work);
             if let Err(code) = result
                 && code != ERROR_CANCELLED
             {
@@ -854,9 +914,8 @@ fn run_toggle(owner: HWND, language: Language, mode: IfeoMode, force: bool) {
             }
             super::post_settings_refresh(owner_id);
         });
-    if spawned.is_err() {
-        TOGGLE_RUNNING.store(false, Ordering::Release);
-    }
+    // A failed spawn drops the closure, and the lock with it.
+    let _ = spawned;
 }
 
 /// Checks that there is an installed (or otherwise safe) copy to register, and says why not.
@@ -893,23 +952,26 @@ fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool 
             language.get(Key::IfeoEnableButton),
             false,
         ),
-        Some(other) => {
-            let body = format!(
-                "{}\n{}\n\n{}",
-                language.get(Key::IfeoOtherCurrent),
-                other,
-                language.get(Key::IfeoEnableBody),
-            );
-            confirm_task_dialog(
-                owner,
-                title,
-                language.get(Key::IfeoOtherTitle),
-                &body,
-                language.get(Key::IfeoOverwriteButton),
-                true,
-            )
-        }
+        Some(other) => confirm_replace_other(owner, language, other),
     }
+}
+
+/// Asks before replacing `other`, the Task Manager replacement another program set up.
+pub(super) fn confirm_replace_other(owner: HWND, language: Language, other: &str) -> bool {
+    let body = format!(
+        "{}\n{}\n\n{}",
+        language.get(Key::IfeoOtherCurrent),
+        other,
+        language.get(Key::IfeoEnableBody),
+    );
+    confirm_task_dialog(
+        owner,
+        language.get(Key::ReplaceTaskManager),
+        language.get(Key::IfeoOtherTitle),
+        &body,
+        language.get(Key::IfeoOverwriteButton),
+        true,
+    )
 }
 
 fn show_unsafe_path_dialog(owner: HWND, language: Language, reason: UnsafePathReason) {
@@ -955,6 +1017,12 @@ pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u3
     let mut file = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
     file.push(0);
     let params = wide(arguments);
+    // The helper starts in the system folder, never in one it may delete.
+    let directory: Option<Vec<u16>> = system_dir().map(|dir| {
+        let mut units: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        units.push(0);
+        units
+    });
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
@@ -962,6 +1030,7 @@ pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u3
         lpVerb: w!("runas"),
         lpFile: file.as_ptr(),
         lpParameters: params.as_ptr(),
+        lpDirectory: directory.as_ref().map_or(null(), |dir| dir.as_ptr()),
         nShow: SW_HIDE,
         ..Default::default()
     };
@@ -1311,5 +1380,20 @@ mod tests {
         assert!(!repair_allowed(&IfeoStatus::EnabledByOther("x".into())));
         assert!(!repair_allowed(&IfeoStatus::EnabledByUs));
         assert!(!repair_allowed(&IfeoStatus::Disabled));
+    }
+
+    #[test]
+    fn a_broken_replacement_can_always_be_turned_off() {
+        // Turning it off restores Windows Task Manager, with or without an installed copy.
+        assert_eq!(
+            plan_change(IfeoMode::Disable, &IfeoStatus::Broken("x".into()), false),
+            Ok(Change::Delete)
+        );
+        // Repair needs a copy to point at; turning off never does.
+        assert_eq!(
+            broken_choices(true),
+            vec![IfeoMode::Enable, IfeoMode::Disable]
+        );
+        assert_eq!(broken_choices(false), vec![IfeoMode::Disable]);
     }
 }

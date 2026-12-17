@@ -15,9 +15,15 @@ pub mod tray;
 
 use crate::strings::wide;
 use std::{
+    ffi::OsString,
     mem::size_of,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::{null, null_mut},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use windows_sys::{
     Win32::{
@@ -27,6 +33,7 @@ use windows_sys::{
             Com::{
                 COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
             },
+            SystemInformation::GetSystemDirectoryW,
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
         UI::{
@@ -196,6 +203,39 @@ pub fn show_pending_errors(owner: HWND) {
     }
 }
 
+/// `%SystemRoot%\System32`, from the system rather than the environment. Elevated helpers
+/// work from it, so that no folder they may delete is their current directory.
+pub fn system_dir() -> Option<PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: The buffer is writable for its stated length.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    (len > 0 && len < buffer.len()).then(|| PathBuf::from(OsString::from_wide(&buffer[..len])))
+}
+
+/// An elevated change (install, uninstall or the IFEO switch) is running.
+static ELEVATED_WORK: AtomicBool = AtomicBool::new(false);
+
+/// The one elevated change allowed at a time: two helpers at once could each undo what the
+/// other wrote. Dropping it (a panic included) lets the next one start.
+#[must_use]
+pub struct ElevatedWork(());
+
+impl ElevatedWork {
+    /// `None` while another elevated change is running.
+    pub fn try_begin() -> Option<Self> {
+        ELEVATED_WORK
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then_some(Self(()))
+    }
+}
+
+impl Drop for ElevatedWork {
+    fn drop(&mut self) {
+        ELEVATED_WORK.store(false, Ordering::Release);
+    }
+}
+
 /// Initializes COM as a single-threaded apartment for the current thread, as the
 /// shell APIs require, and balances the call on drop.
 pub struct ComGuard(bool);
@@ -219,5 +259,23 @@ impl Drop for ComGuard {
             // SAFETY: Balances the successful CoInitializeEx call on this thread.
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_elevated_change_at_a_time_and_a_panic_releases_it() {
+        let first = ElevatedWork::try_begin().expect("free at first");
+        // An install and an IFEO toggle share the lock.
+        assert!(ElevatedWork::try_begin().is_none());
+        let result = std::panic::catch_unwind(move || {
+            let _held = first;
+            panic!("flow failed");
+        });
+        assert!(result.is_err());
+        assert!(ElevatedWork::try_begin().is_some());
     }
 }

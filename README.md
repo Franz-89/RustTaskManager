@@ -120,7 +120,7 @@ Sotto un carico di CPU e memoria generato da `cargo xtask stress` l'interfaccia 
 
 Scarica lo zip della versione (`RustTaskManager-<versione>-x64.zip` oppure `...-arm64.zip`) dalla pagina delle release (https://github.com/Franz-89/RustTaskManager/releases), verifica l'impronta con il file `.sha256` accanto ed estrai `rtm.exe`.
 
-**Uso portatile.** Puoi eseguire `rtm.exe` da qualsiasi cartella, senza installare nulla: non scrive nel registro, salvo le opzioni che attivi tu (avvio con Windows, sostituzione di Gestione attività). Se non vuoi installarlo, scegli `Non ora` nella scheda d'invito: non ricompare per quella versione.
+**Uso portatile.** Puoi eseguire `rtm.exe` da qualsiasi cartella, senza installare nulla: non scrive nel registro, salvo le opzioni che attivi tu. Per attivare l'avvio con Windows o la sostituzione di Gestione attività serve la copia installata; per spegnerle no: anche senza installazione `Impostazioni` permette di disattivare quelle già presenti (per esempio scritte da una versione precedente). Se non vuoi installarlo, scegli `Non ora` nella scheda d'invito: non ricompare per quella versione.
 
 **Installazione dall'exe.** Al primo avvio fuori da `Program Files`, in cima alla finestra compare una scheda `Installa RustTaskManager`, con tre caselle: sostituire Gestione attività di Windows (Ctrl+Shift+Esc, spenta di serie), avviare con Windows (spenta di serie) e creare il collegamento nel menu Start (accesa di serie). `Installa` chiede una sola conferma di amministratore (UAC) e:
 
@@ -131,11 +131,13 @@ Scarica lo zip della versione (`RustTaskManager-<versione>-x64.zip` oppure `...-
 
 Se annulli la richiesta UAC non cambia nulla. L'installazione è sempre disponibile anche da `Impostazioni` (`Ctrl+,`), sezione `Integrazione con Windows`, che mostra se l'app è installata e dove e offre `Installa`, `Aggiorna`, `Ripara` e `Disinstalla`.
 
-**Aggiornare.** Quando esegui un `rtm.exe` più nuovo della copia installata, la scheda propone `Aggiorna installazione`. Se la copia installata è in esecuzione (per esempio nell'area di notifica) viene chiusa in modo ordinato e quella nuova riparte, nell'area di notifica se lo era la precedente; le impostazioni restano perché stanno in `%APPDATA%`.
+**Aggiornare.** Quando esegui un `rtm.exe` più nuovo della copia installata (o la copia installata non ha un numero di versione, come una copia fatta a mano), la scheda propone `Aggiorna installazione`: l'aggiornamento sostituisce solo l'eseguibile e lascia come sono collegamento, avvio con Windows e sostituzione di Gestione attività. Se la copia installata è in esecuzione (per esempio nell'area di notifica) viene chiusa in modo ordinato e quella nuova riparte, nell'area di notifica se lo era la precedente; se non si chiude, un messaggio chiede di chiuderla e riprovare. Le impostazioni restano perché stanno in `%APPDATA%`.
 
 **Disinstallare.** Da `Impostazioni > App > App installate` (o da `Impostazioni` di RustTaskManager, `Disinstalla`). Dopo la conferma e il UAC il programma toglie la sostituzione di Gestione attività se puntava a lui, il collegamento, la voce di disinstallazione e l'avvio con Windows, poi cancella la cartella in `Program Files` (se non è possibile subito, al prossimo riavvio). Le impostazioni in `%APPDATA%\RustTaskManager` restano, come d'uso su Windows: cancellale a mano se non ti servono.
 
-**Percorso rotto.** Se la sostituzione di Gestione attività punta a un `rtm.exe` che non esiste più (per esempio dopo aver cancellato la cartella a mano), `Impostazioni` mostra un avviso e il pulsante `Ripara`, che la reimposta sulla copia installata.
+**Percorso rotto.** Se la sostituzione di Gestione attività punta a un `rtm.exe` che non esiste più (per esempio dopo aver cancellato la cartella a mano), `Impostazioni` mostra un avviso anche quando l'app non è installata. Con una copia installata il pulsante `Ripara` la reimposta su quella copia; senza, il pulsante `Ripristina Gestione attività` toglie la sostituzione e Ctrl+Shift+Esc torna ad aprire Gestione attività di Windows. La stessa scelta compare usando l'interruttore dal menu `⋯`.
+
+**Sostituzione già presente.** Se scegli di sostituire Gestione attività durante l'installazione e un altro programma lo sostituisce già, prima del UAC compare la stessa domanda dell'interruttore: con `No` l'installazione prosegue senza sostituirlo. Se la sostituzione non riesce, il resto dell'installazione resta valido e un messaggio lo segnala; puoi riprovare dalle Impostazioni.
 
 I manifest per winget sono in `packaging/winget/` (l'indirizzo di scarico è pubblico, quindi si possono pubblicare su `microsoft/winget-pkgs`; vedi `docs/release.md`).
 

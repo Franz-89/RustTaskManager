@@ -61,7 +61,8 @@ pub struct LaunchArgs {
     /// The previous instance an elevated restart waits for.
     pub restart_from: Option<ProcessKey>,
     pub ifeo: Option<IfeoMode>,
-    /// Allow `--ifeo on` to replace a `Debugger` value written by another program.
+    /// Allow `--ifeo on`, or the IFEO step of `--install-elevated`, to replace a `Debugger`
+    /// value written by another program.
     pub force: bool,
     pub dry_run: bool,
     /// Started by Windows in place of `taskmgr.exe` (the Image File Execution
@@ -386,7 +387,10 @@ mod tests {
             "--dry-run",
         ]));
         assert!(args.install_elevated && args.replace_tm && args.start_menu && args.dry_run);
-        assert!(!args.uninstall_elevated && !args.uninstall);
+        assert!(!args.uninstall_elevated && !args.uninstall && !args.force);
+        // `--force`: the user agreed to replace another program's Task Manager replacement.
+        let args = parse_args(os(&["--install-elevated", "--replace-tm", "--force"]));
+        assert!(args.install_elevated && args.replace_tm && args.force);
         let args = parse_args(os(&["--uninstall-elevated"]));
         assert!(args.uninstall_elevated && !args.install_elevated);
         assert!(parse_args(os(&["--uninstall"])).uninstall);
@@ -399,6 +403,7 @@ mod tests {
             "--install-elevated",
             "--replace-tm",
             "--start-menu",
+            "--force",
             "--uninstall-elevated",
             "--uninstall",
         ]));
@@ -406,6 +411,7 @@ mod tests {
         assert!(
             !args.install_elevated
                 && !args.replace_tm
+                && !args.force
                 && !args.start_menu
                 && !args.uninstall_elevated
                 && !args.uninstall

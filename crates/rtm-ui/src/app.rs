@@ -37,7 +37,7 @@ use crate::{
         diagnosis::DiagnosisView,
         performance::PerformanceView,
         processes::ProcessView,
-        settings::{IntegrationState, SettingsState, SettingsView},
+        settings::{SettingsState, SettingsView, integration_state, replace_tm_state},
     },
     who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
@@ -1634,24 +1634,10 @@ impl App {
 
     /// What the Settings page shows, read from the app and, for the integrations, the registry.
     fn settings_state(&self) -> SettingsState {
-        // Nothing installed (and no safe running copy): the toggles act on nothing.
+        // Nothing installed (and no safe running copy): the switches can only be turned off.
         let available = install::integration_exe().is_some();
-        let state_of = |on: bool| {
-            if !available {
-                IntegrationState::Unavailable
-            } else if on {
-                IntegrationState::On
-            } else {
-                IntegrationState::Off
-            }
-        };
-        // Another program's value, or one that cannot be read, shows as off: switching it on
-        // goes through the confirmation that replaces it.
-        let replace_tm = match ifeo::query_status() {
-            ifeo::IfeoStatus::Broken(_) if available => IntegrationState::Broken,
-            status => state_of(status == ifeo::IfeoStatus::EnabledByUs),
-        };
-        let start_with_windows = state_of(autostart::is_enabled());
+        let replace_tm = replace_tm_state(available, &ifeo::query_status());
+        let start_with_windows = integration_state(available, autostart::is_enabled());
         SettingsState {
             refresh: self.refresh,
             confirm_end_task: !self.actions.skip_confirmation,
@@ -2598,13 +2584,10 @@ fn install_offer(args: &LaunchArgs, dismissed: Option<&str>) -> install::Offer {
     let installed = install::installed_exe();
     let running_installed = std::env::current_exe()
         .is_ok_and(|exe| install::is_running_installed(&exe, installed.as_deref()));
-    let installed_version = installed
-        .as_deref()
-        .and_then(rtm_core::details::file_version);
     install::offer(
         crate::integration::about::APP_VERSION,
         running_installed,
-        installed_version.as_deref(),
+        &install::status(),
         dismissed,
         args.via_ifeo,
         args.tray,
