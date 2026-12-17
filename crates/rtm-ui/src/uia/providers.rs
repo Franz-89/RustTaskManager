@@ -363,6 +363,15 @@ pub(crate) struct NodeProvider {
 }
 
 impl NodeProvider_Impl {
+    /// Refuses an action on a Settings control that is not on screen (another tab is shown).
+    fn require_setting_available(&self) -> Result<()> {
+        if self.bridge.lock_tree().setting_available(self.id) {
+            Ok(())
+        } else {
+            Err(err_not_available())
+        }
+    }
+
     fn select_pane_tab(&self, index: usize) {
         let tab = self
             .bridge
@@ -595,9 +604,15 @@ impl IRawElementProviderFragment_Impl for NodeProvider_Impl {
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             NodeId::PaneTab(idx) => self.select_pane_tab(idx),
-            NodeId::SettingsNavItem(section) => self
-                .bridge
-                .dispatch_action(UiaAction::SelectSettingsSection(section)),
+            NodeId::SettingsNavItem(section) => {
+                self.require_setting_available()?;
+                self.bridge
+                    .dispatch_action(UiaAction::SelectSettingsSection(section));
+            }
+            NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _) => {
+                self.require_setting_available()?;
+                self.bridge.dispatch_action(UiaAction::FocusSetting(id));
+            }
             _ => self.bridge.dispatch_action(UiaAction::FocusTable),
         }
         Ok(())
@@ -727,10 +742,13 @@ impl ISelectionItemProvider_Impl for NodeProvider_Impl {
             NodeId::DiagFinding(idx) => self.bridge.dispatch_action(UiaAction::SelectFinding(idx)),
             NodeId::ListRow(idx) => self.bridge.dispatch_action(UiaAction::SelectListRow(idx)),
             NodeId::PaneTab(idx) => self.select_pane_tab(idx),
-            NodeId::SettingsNavItem(section) => self
-                .bridge
-                .dispatch_action(UiaAction::SelectSettingsSection(section)),
+            NodeId::SettingsNavItem(section) => {
+                self.require_setting_available()?;
+                self.bridge
+                    .dispatch_action(UiaAction::SelectSettingsSection(section));
+            }
             NodeId::SettingsSegment(id, index) => {
+                self.require_setting_available()?;
                 if !self.bridge.lock_tree().is_enabled(self.id) {
                     return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
                 }
@@ -1059,6 +1077,7 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
             NodeId::SettingsButton => self.bridge.dispatch_action(UiaAction::OpenSettings),
             NodeId::SettingsBack => self.bridge.dispatch_action(UiaAction::CloseSettings),
             NodeId::SettingsControl(id) => {
+                self.require_setting_available()?;
                 if !self.setting_kind_is(|kind| matches!(kind, UiaSettingKind::Button)) {
                     return Err(err_invalid_op());
                 }
@@ -1095,6 +1114,9 @@ impl IToggleProvider_Impl for NodeProvider_Impl {
             return Err(err_invalid_op());
         };
         let tree = self.bridge.lock_tree();
+        if !tree.setting_available(self.id) {
+            return Err(err_not_available());
+        }
         if tree.toggle_state(id).is_none() {
             return Err(err_invalid_op());
         }

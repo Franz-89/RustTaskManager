@@ -426,6 +426,10 @@ pub(crate) struct TreeDiff {
     pub(crate) diagnosis_structure_changed: bool,
     pub(crate) pane_structure_changed: bool,
     pub(crate) focus_changed: Option<NodeId>,
+    /// Switches (of the Settings page or the install card) whose state changed, with the new one.
+    pub(crate) toggle_changes: Vec<(SettingId, bool)>,
+    /// Segments newly chosen in a choice row of the Settings page.
+    pub(crate) segment_selected: Vec<(SettingId, u8)>,
 }
 
 impl UiaTree {
@@ -736,6 +740,10 @@ impl UiaTree {
         if self.compact_mode {
             return None;
         }
+        // The install card sits above every view but Settings, and its Tab stops come first.
+        if let Some(row) = self.banner.iter().find(|row| row.focused) {
+            return Some(NodeId::SettingsControl(row.id));
+        }
         match self.tab {
             Tab::Processes => {
                 if let Some(row_id) = self.focused_row
@@ -784,6 +792,25 @@ impl UiaTree {
     /// The control kind of a Settings row or install-card control, which decides its UIA patterns.
     pub(crate) fn setting_kind(&self, id: SettingId) -> Option<&UiaSettingKind> {
         self.setting_row(id).map(|row| &row.kind)
+    }
+
+    /// Whether the Settings control or install-card control `node` is on screen now. UI Automation
+    /// actions on a Settings control are refused while another tab is shown.
+    pub(crate) fn setting_available(&self, node: NodeId) -> bool {
+        if let NodeId::SettingsNavItem(_) = node {
+            return !self.compact_mode && self.tab == Tab::Settings;
+        }
+        let (NodeId::SettingsControl(id) | NodeId::SettingsSegment(id, _)) = node else {
+            return true;
+        };
+        if self.compact_mode {
+            return false;
+        }
+        if id.is_offer() {
+            self.banner.iter().any(|row| row.id == id)
+        } else {
+            self.tab == Tab::Settings && self.settings.rows.iter().any(|row| row.id == id)
+        }
     }
 
     fn setting_row(&self, id: SettingId) -> Option<&UiaSettingRow> {
@@ -1481,11 +1508,9 @@ impl UiaTree {
 
     pub(crate) fn is_keyboard_focusable(&self, node: NodeId) -> bool {
         if let NodeId::SettingsControl(id) = node {
-            // The install card is reached with the mouse or UI Automation, not with Tab.
-            return !id.is_offer()
-                && self
-                    .setting_row(id)
-                    .is_some_and(|row| row.enabled && row.kind != UiaSettingKind::Status);
+            return self
+                .setting_row(id)
+                .is_some_and(|row| row.enabled && row.kind != UiaSettingKind::Status);
         }
         matches!(
             node,
@@ -1885,6 +1910,33 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
 
     if !new.compact_mode && new.tab == Tab::Processes && pane_shape(old) != pane_shape(new) {
         diff.pane_structure_changed = true;
+    }
+
+    for new_row in new.settings.rows.iter().chain(&new.banner) {
+        let Some(old_row) = old
+            .settings
+            .rows
+            .iter()
+            .chain(&old.banner)
+            .find(|row| row.id == new_row.id)
+        else {
+            continue;
+        };
+        match (&old_row.kind, &new_row.kind) {
+            (UiaSettingKind::Toggle(was), UiaSettingKind::Toggle(now)) if was != now => {
+                diff.toggle_changes.push((new_row.id, *now));
+            }
+            (UiaSettingKind::Choice(was), UiaSettingKind::Choice(now)) => {
+                let chosen = |segments: &[UiaSegment]| segments.iter().position(|s| s.selected);
+                if let Some(index) = chosen(now)
+                    && chosen(was) != Some(index)
+                    && was.len() == now.len()
+                {
+                    diff.segment_selected.push((new_row.id, index as u8));
+                }
+            }
+            _ => {}
+        }
     }
 
     if main_window_focused {
@@ -2596,14 +2648,105 @@ mod tests {
             tree.setting_kind(SettingId::OfferDismiss),
             Some(&UiaSettingKind::Button)
         );
-        // The card has no Tab stops, so UIA must not offer keyboard focus.
-        assert!(!tree.is_keyboard_focusable(install));
-        assert!(!tree.is_keyboard_focusable(NodeId::SettingsControl(SettingId::OfferStartMenu)));
+        // The card's controls are Tab stops, so UIA offers keyboard focus.
+        assert!(tree.is_keyboard_focusable(install));
+        assert!(tree.is_keyboard_focusable(NodeId::SettingsControl(SettingId::OfferStartMenu)));
+        // Unfocused, the table keeps the focus; a focused control of the card takes it.
+        assert_eq!(tree.focused_node(), Some(NodeId::ProcessTable));
+        tree.banner[1].focused = true;
+        assert_eq!(
+            tree.focused_node(),
+            Some(NodeId::SettingsControl(SettingId::OfferAutostart))
+        );
+        assert_eq!(
+            diff_trees(&UiaTree::default(), &tree, true).focus_changed,
+            Some(NodeId::SettingsControl(SettingId::OfferAutostart))
+        );
+        tree.banner[1].focused = false;
         // Gone with the card.
         let old = tree.clone();
         tree.banner.clear();
         assert!(!tree.root_children().contains(&install));
         assert!(diff_trees(&old, &tree, true).root_structure_changed);
+    }
+
+    #[test]
+    fn settings_value_changes_raise_toggle_and_selection_events() {
+        let old = settings_tree();
+        let mut new = old.clone();
+        for row in &mut new.settings.rows {
+            match (&row.id, &mut row.kind) {
+                (SettingId::AlwaysOnTop, UiaSettingKind::Toggle(on)) => *on = !*on,
+                (SettingId::Theme, UiaSettingKind::Choice(segments)) => {
+                    let chosen = segments.iter().position(|s| s.selected).unwrap();
+                    segments[chosen].selected = false;
+                    segments[(chosen + 1) % 3].selected = true;
+                }
+                _ => {}
+            }
+        }
+        let diff = diff_trees(&old, &new, true);
+        assert_eq!(diff.toggle_changes, vec![(SettingId::AlwaysOnTop, false)]);
+        let chosen = new.settings.rows.iter().find(|r| r.id == SettingId::Theme);
+        let Some(UiaSettingKind::Choice(segments)) = chosen.map(|r| &r.kind) else {
+            panic!("theme is a choice");
+        };
+        let index = segments.iter().position(|s| s.selected).unwrap() as u8;
+        assert_eq!(diff.segment_selected, vec![(SettingId::Theme, index)]);
+        // Nothing changed: nothing raised.
+        let same = diff_trees(&old, &old, true);
+        assert!(same.toggle_changes.is_empty() && same.segment_selected.is_empty());
+    }
+
+    #[test]
+    fn install_card_switch_changes_raise_toggle_events() {
+        use crate::{install_banner::InstallBanner, integration::install::Offer};
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(Rect::new(0.0, 60.0, 900.0, 700.0), Dpi::new(96));
+        let old = UiaTree {
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        banner.activate_id(SettingId::OfferAutostart);
+        let new = UiaTree {
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        let now = new.toggle_state(SettingId::OfferAutostart).unwrap();
+        assert_eq!(
+            diff_trees(&old, &new, true).toggle_changes,
+            vec![(SettingId::OfferAutostart, now)]
+        );
+    }
+
+    #[test]
+    fn settings_actions_are_refused_unless_the_page_is_shown() {
+        let tree = settings_tree();
+        let toggle = NodeId::SettingsControl(SettingId::AlwaysOnTop);
+        let segment = NodeId::SettingsSegment(SettingId::Theme, 1);
+        let nav = NodeId::SettingsNavItem(SettingsSection::General);
+        for node in [toggle, segment, nav] {
+            assert!(tree.setting_available(node));
+        }
+        // Another tab (the page's rows are then not even built), or compact mode.
+        let mut elsewhere = tree.clone();
+        elsewhere.tab = Tab::Processes;
+        let mut compact = tree.clone();
+        compact.compact_mode = true;
+        for hidden in [elsewhere, compact] {
+            for node in [toggle, segment, nav] {
+                assert!(!hidden.setting_available(node));
+            }
+        }
+        let mut stale = tree.clone();
+        stale.settings = UiaSettings::default();
+        assert!(!stale.setting_available(toggle));
+        // Controls of the card follow the card, not the tab.
+        let offer = NodeId::SettingsControl(SettingId::OfferInstall);
+        assert!(!tree.setting_available(offer));
+        // Other nodes are never refused here.
+        assert!(tree.setting_available(NodeId::ProcessTable));
     }
 
     #[test]

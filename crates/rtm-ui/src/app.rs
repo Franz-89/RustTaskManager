@@ -37,7 +37,7 @@ use crate::{
         diagnosis::DiagnosisView,
         performance::PerformanceView,
         processes::ProcessView,
-        settings::{SettingsState, SettingsView, integration_state, replace_tm_state},
+        settings::{SettingId, SettingsState, SettingsView, integration_state, replace_tm_state},
     },
     who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
@@ -1249,6 +1249,11 @@ impl App {
             self.keyboard_focus = false;
             self.request_paint();
         }
+        if matches!(event, MouseEvent::Down(..)) && self.banner.has_focus() {
+            // A click elsewhere takes the focus off the card; a click on it sets it again.
+            self.banner.clear_focus();
+            self.sync_uia(false);
+        }
         if let Some(palette) = &mut self.palette {
             if let MouseEvent::Down(point, _) = event {
                 if let Some(action) = palette.take_clicked(point) {
@@ -1666,6 +1671,83 @@ impl App {
         if self.settings_view.animating() {
             self.animate();
         }
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// UI Automation `SetFocus` on a control of the Settings page or of the install card:
+    /// moves the keyboard focus (and its ring) there, as Tab would.
+    fn focus_setting(&mut self, id: SettingId) -> bool {
+        let moved = if id.is_offer() {
+            self.banner_visible() && self.banner.focus_id(id)
+        } else {
+            self.tab == Tab::Settings && self.settings_view.focus_control(id)
+        };
+        if moved {
+            if id.is_offer() {
+                self.settings_view.clear_focus();
+            } else {
+                self.banner.clear_focus();
+            }
+            self.keyboard_focus = true;
+            window::focus(self.hwnd);
+        }
+        moved
+    }
+
+    /// Whether the keyboard focus is on a control of the install card.
+    pub fn banner_has_focus(&self) -> bool {
+        self.banner_visible() && self.banner.has_focus()
+    }
+
+    /// Tab / Shift+Tab with the install card on screen. The card's controls sit between the
+    /// search box and the view: search, then the card, then the view. `true` when the key moved
+    /// the focus in or out of the card; `false` leaves it to the usual Tab handling.
+    pub fn banner_tab_step(&mut self, backward: bool) -> bool {
+        if !self.banner_visible() {
+            self.banner.clear_focus();
+            return false;
+        }
+        let handled = if self.banner.has_focus() {
+            if self.banner.focus_step(backward) {
+                true
+            } else if backward {
+                self.search.focus();
+                true
+            } else {
+                window::focus(self.hwnd);
+                true
+            }
+        } else if self.search_has_focus() && !backward {
+            self.banner.focus_edge(false);
+            window::focus(self.hwnd);
+            true
+        } else if !self.search_has_focus() && backward {
+            self.banner.focus_edge(true);
+            true
+        } else {
+            false
+        };
+        if handled {
+            self.keyboard_focus = true;
+            self.request_paint();
+            self.sync_uia(false);
+        }
+        handled
+    }
+
+    /// Space or Enter on the focused control of the install card.
+    pub fn banner_activate(&mut self) {
+        let response = self.banner.activate_focused();
+        self.apply_response(response);
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// Escape on the install card: the focus goes back to the view.
+    pub fn banner_leave(&mut self) {
+        self.banner.clear_focus();
+        window::focus(self.hwnd);
         self.request_paint();
         self.sync_uia(false);
     }
@@ -2273,15 +2355,23 @@ impl App {
                     }
                 }
                 UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) => {
-                    if let Some(command) = self.settings_view.command_for(id, None) {
+                    if self.tab == Tab::Settings
+                        && let Some(command) = self.settings_view.command_for(id, None)
+                    {
                         self.execute(command);
                     }
                 }
                 UiaAction::SelectSettingSegment(id, index) => {
-                    if let Some(command) =
-                        self.settings_view.command_for(id, Some(usize::from(index)))
+                    if self.tab == Tab::Settings
+                        && let Some(command) =
+                            self.settings_view.command_for(id, Some(usize::from(index)))
                     {
                         self.execute(command);
+                    }
+                }
+                UiaAction::FocusSetting(id) => {
+                    if self.focus_setting(id) {
+                        changed = true;
                     }
                 }
                 UiaAction::SelectPaneTab(tab) => self.execute(Command::DetailsSubTab(tab)),

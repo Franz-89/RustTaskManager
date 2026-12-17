@@ -39,9 +39,9 @@ use windows::Win32::{
         StructureChangeType_ChildrenInvalidated, UIA_AutomationFocusChangedEventId,
         UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_NamePropertyId,
         UIA_Selection_InvalidatedEventId, UIA_SelectionItem_ElementSelectedEventId,
-        UiaClientsAreListening, UiaDisconnectAllProviders, UiaRaiseAutomationEvent,
-        UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent, UiaRect,
-        UiaReturnRawElementProvider,
+        UIA_ToggleToggleStatePropertyId, UiaClientsAreListening, UiaDisconnectAllProviders,
+        UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+        UiaRaiseStructureChangedEvent, UiaRect, UiaReturnRawElementProvider,
     },
 };
 use windows_sys::Win32::{
@@ -77,6 +77,8 @@ pub(crate) enum UiaAction {
     InvokeSetting(SettingId),
     /// Choose a segment of a choice row of the Settings page.
     SelectSettingSegment(SettingId, u8),
+    /// Move the keyboard focus to a control of the Settings page or the install card.
+    FocusSetting(SettingId),
     SelectRow(ProcessKey),
     AddRowSelection(ProcessKey),
     RemoveRowSelection(ProcessKey),
@@ -513,6 +515,29 @@ impl Controller {
                     new_var.as_raw(),
                 )
             };
+        }
+
+        for (id, on) in diff.toggle_changes {
+            let item = make_node_simple(Arc::clone(bridge), NodeId::SettingsControl(id));
+            // ToggleState: Off = 0, On = 1.
+            let old_var = OwnedVariant::i32(i32::from(!on));
+            let new_var = OwnedVariant::i32(i32::from(on));
+            // SAFETY: `item` is valid and both `OwnedVariant`s remain live for the call.
+            let _ = unsafe {
+                UiaRaiseAutomationPropertyChangedEvent(
+                    &item,
+                    UIA_ToggleToggleStatePropertyId,
+                    old_var.as_raw(),
+                    new_var.as_raw(),
+                )
+            };
+        }
+
+        for (id, index) in diff.segment_selected {
+            let item = make_node_simple(Arc::clone(bridge), NodeId::SettingsSegment(id, index));
+            // SAFETY: `item` is a valid provider for the newly chosen segment.
+            let _ =
+                unsafe { UiaRaiseAutomationEvent(&item, UIA_SelectionItem_ElementSelectedEventId) };
         }
 
         if let Some(focus_node) = diff.focus_changed.or(forced_focus) {

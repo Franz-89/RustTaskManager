@@ -1093,6 +1093,22 @@ impl SettingsView {
             .flatten()
     }
 
+    /// Takes the keyboard focus off the page (it moved to the install card).
+    pub(crate) fn clear_focus(&mut self) {
+        self.focus = None;
+        self.nav_focus = None;
+    }
+
+    /// Moves the keyboard focus to the control `id` (UI Automation `SetFocus`), as Tab would.
+    /// `false` when the control is not a stop (it only informs, or it is unavailable).
+    pub(crate) fn focus_control(&mut self, id: SettingId) -> bool {
+        if !self.focusable().contains(&id) {
+            return false;
+        }
+        self.set_stop(Stop::Control(id));
+        true
+    }
+
     /// Scrolls to the card of `section`, as clicking it in the navigation does.
     pub(crate) fn open_section(&mut self, section: Section) {
         self.nav_focus = Some(section);
@@ -2156,6 +2172,34 @@ mod tests {
             Control::Button(Key::UninstallButton)
         );
         assert_eq!(click(&mut view, rect).command, Some(Command::Uninstall));
+    }
+
+    #[test]
+    fn set_focus_moves_the_ring_like_tab_and_ignores_non_stops() {
+        let mut view = view(900.0, 5000.0);
+        assert!(view.focus_control(SettingId::AlwaysOnTop));
+        assert_eq!(view.focus, Some(SettingId::AlwaysOnTop));
+        assert_eq!(view.nav_focus, None);
+        let row = view
+            .uia(Language::English)
+            .rows
+            .into_iter()
+            .find(|row| row.focused)
+            .map(|row| row.id);
+        assert_eq!(row, Some(SettingId::AlwaysOnTop));
+        // Tab continues from there.
+        let order = view.focusable();
+        let at = order
+            .iter()
+            .position(|&id| id == SettingId::AlwaysOnTop)
+            .unwrap();
+        view.focus_step(false);
+        assert_eq!(view.focus, Some(order[(at + 1) % order.len()]));
+        // An install-card id is not a row of the page.
+        assert!(!view.focus_control(SettingId::OfferInstall));
+        view.clear_focus();
+        assert_eq!(view.focus, None);
+        assert_eq!(view.nav_focus, None);
     }
 
     #[test]

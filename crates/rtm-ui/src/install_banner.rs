@@ -99,6 +99,8 @@ pub struct InstallBanner {
     install: Rect,
     dismiss: Rect,
     hover: Option<Hit>,
+    /// The control the keyboard focus is on (a Tab stop of the main window).
+    focus: Option<Hit>,
 }
 
 impl Default for InstallBanner {
@@ -113,6 +115,7 @@ impl Default for InstallBanner {
             install: Rect::default(),
             dismiss: Rect::default(),
             hover: None,
+            focus: None,
         }
     }
 }
@@ -121,6 +124,7 @@ impl InstallBanner {
     pub fn set_offer(&mut self, offer: Offer) {
         self.offer = offer;
         self.hover = None;
+        self.focus = None;
     }
 
     pub fn is_shown(&self) -> bool {
@@ -184,6 +188,7 @@ impl InstallBanner {
             *self = Self {
                 offer: self.offer,
                 choice: self.choice,
+                focus: self.focus,
                 ..Self::default()
             };
             return 0.0;
@@ -293,9 +298,10 @@ impl InstallBanner {
 
     pub fn mouse(&mut self, event: MouseEvent) -> Response {
         match event {
-            MouseEvent::Down(point, _) => self
-                .hit(point)
-                .map_or_else(Response::default, |hit| self.activate(hit)),
+            MouseEvent::Down(point, _) => self.hit(point).map_or_else(Response::default, |hit| {
+                self.focus = Some(hit);
+                self.activate(hit)
+            }),
             MouseEvent::Move(point) => self.set_hover(self.hit(point)),
             MouseEvent::Leave | MouseEvent::CaptureLost => self.set_hover(None),
             _ => Response::default(),
@@ -313,6 +319,79 @@ impl InstallBanner {
         }
         self.hover = hover;
         Response::changed()
+    }
+
+    /// The Tab stops in visual order: the switches, then Not now and Install.
+    fn stops(&self) -> Vec<Hit> {
+        self.shown_toggles()
+            .iter()
+            .map(|&(toggle, _, _)| Hit::Toggle(toggle))
+            .chain([Hit::Dismiss, Hit::Install])
+            .collect()
+    }
+
+    /// The focused control, if the card is shown and still has it.
+    fn current_focus(&self) -> Option<Hit> {
+        self.focus
+            .filter(|hit| self.is_shown() && self.stops().contains(hit))
+    }
+
+    /// Whether the keyboard focus is on one of the card's controls.
+    pub fn has_focus(&self) -> bool {
+        self.current_focus().is_some()
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.focus = None;
+    }
+
+    /// Puts the focus on the first (or last) control.
+    pub fn focus_edge(&mut self, last: bool) {
+        let stops = self.stops();
+        self.focus = if last { stops.last() } else { stops.first() }.copied();
+    }
+
+    /// Moves the focus to the next (or previous) control. `false` when it leaves the card
+    /// (it is then cleared), `true` when it stays on a control.
+    pub fn focus_step(&mut self, backward: bool) -> bool {
+        let stops = self.stops();
+        let Some(index) = self
+            .current_focus()
+            .and_then(|hit| stops.iter().position(|&other| other == hit))
+        else {
+            self.focus = None;
+            return false;
+        };
+        let next = if backward {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1).filter(|&next| next < stops.len())
+        };
+        self.focus = next.map(|next| stops[next]);
+        self.focus.is_some()
+    }
+
+    /// Puts the focus on the control `id` (from UI Automation).
+    pub fn focus_id(&mut self, id: SettingId) -> bool {
+        let found = self.stops().into_iter().find(|&hit| Self::id_of(hit) == id);
+        if found.is_some() {
+            self.focus = found;
+        }
+        found.is_some()
+    }
+
+    fn id_of(hit: Hit) -> SettingId {
+        match hit {
+            Hit::Toggle(toggle) => toggle.id(),
+            Hit::Install => SettingId::OfferInstall,
+            Hit::Dismiss => SettingId::OfferDismiss,
+        }
+    }
+
+    /// Space or Enter on the focused control: flips a switch, presses a button.
+    pub fn activate_focused(&mut self) -> Response {
+        self.current_focus()
+            .map_or_else(Response::default, |hit| self.activate(hit))
     }
 
     fn title_key(&self) -> (Key, Key) {
@@ -370,6 +449,9 @@ impl InstallBanner {
             )?;
             let hover = self.hover == Some(Hit::Toggle(toggle));
             gfx.toggle(switch, on, if on { 1.0 } else { 0.0 }, hover, true);
+            if gfx.keyboard_focus && self.current_focus() == Some(Hit::Toggle(toggle)) {
+                gfx.focus_ring(switch, switch.height() / 2.0);
+            }
         }
         for (hit, rect, key) in [
             (Hit::Dismiss, self.dismiss, Key::InstallNotNow),
@@ -377,6 +459,9 @@ impl InstallBanner {
         ] {
             gfx.button(rect, self.hover == Some(hit));
             gfx.text(language.get(key), rect, TextStyle::Center, theme.text)?;
+            if gfx.keyboard_focus && self.current_focus() == Some(hit) {
+                gfx.focus_ring(rect, 8.0);
+            }
         }
         Ok(())
     }
@@ -387,14 +472,15 @@ impl InstallBanner {
             return Vec::new();
         }
         let (_, body) = self.title_key();
-        let row = |id, name: &str, help: &str, kind, rect| UiaSettingRow {
+        let focus = self.current_focus();
+        let row = |id, name: &str, help: &str, kind, rect, hit| UiaSettingRow {
             id,
             name: name.to_owned(),
             help: help.to_owned(),
             kind,
             rect,
             enabled: true,
-            focused: false,
+            focused: focus == Some(hit),
         };
         let mut rows: Vec<UiaSettingRow> = self
             .shown_toggles()
@@ -406,6 +492,7 @@ impl InstallBanner {
                     toggle.help().map_or("", |key| language.get(key)),
                     UiaSettingKind::Toggle(toggle.get(self.choice)),
                     switch,
+                    Hit::Toggle(toggle),
                 )
             })
             .collect();
@@ -415,6 +502,7 @@ impl InstallBanner {
             language.get(body),
             UiaSettingKind::Button,
             self.install,
+            Hit::Install,
         ));
         rows.push(row(
             SettingId::OfferDismiss,
@@ -422,6 +510,7 @@ impl InstallBanner {
             "",
             UiaSettingKind::Button,
             self.dismiss,
+            Hit::Dismiss,
         ));
         rows
     }
@@ -544,5 +633,92 @@ mod tests {
             SettingId::OfferReplaceTm | SettingId::OfferAutostart | SettingId::OfferStartMenu
         )));
         assert!(rows.iter().any(|row| row.id == SettingId::OfferInstall));
+    }
+
+    #[test]
+    fn tab_stops_cycle_through_switches_then_buttons() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        assert!(!banner.has_focus());
+        banner.focus_edge(false);
+        let mut seen = vec![banner.current_focus().unwrap()];
+        while banner.focus_step(false) {
+            seen.push(banner.current_focus().unwrap());
+        }
+        assert_eq!(
+            seen,
+            vec![
+                Hit::Toggle(BannerToggle::ReplaceTm),
+                Hit::Toggle(BannerToggle::Autostart),
+                Hit::Toggle(BannerToggle::StartMenu),
+                Hit::Dismiss,
+                Hit::Install,
+            ]
+        );
+        // Past the last stop the focus leaves the card; Shift+Tab from the first does too.
+        assert!(!banner.has_focus());
+        banner.focus_edge(true);
+        assert_eq!(banner.current_focus(), Some(Hit::Install));
+        banner.focus_edge(false);
+        assert!(!banner.focus_step(true));
+        assert!(!banner.has_focus());
+    }
+
+    #[test]
+    fn update_card_tab_stops_are_the_two_buttons() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Update);
+        banner.layout(bounds(), Dpi::new(96));
+        banner.focus_edge(false);
+        assert_eq!(banner.current_focus(), Some(Hit::Dismiss));
+        assert!(banner.focus_step(false));
+        assert_eq!(banner.current_focus(), Some(Hit::Install));
+        assert!(!banner.focus_step(false));
+        assert!(!banner.focus_id(SettingId::OfferAutostart));
+    }
+
+    #[test]
+    fn space_flips_a_focused_switch_and_presses_a_focused_button() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        assert_eq!(banner.activate_focused().command, None);
+        assert!(banner.focus_id(SettingId::OfferAutostart));
+        let before = banner.choice();
+        assert!(banner.activate_focused().changed);
+        assert_eq!(banner.choice().autostart, !before.autostart);
+        assert!(banner.focus_id(SettingId::OfferInstall));
+        assert_eq!(
+            banner.activate_focused().command,
+            Some(Command::Install(banner.choice()))
+        );
+        assert!(banner.focus_id(SettingId::OfferDismiss));
+        assert_eq!(
+            banner.activate_focused().command,
+            Some(Command::DismissInstallOffer)
+        );
+    }
+
+    #[test]
+    fn focus_is_exposed_to_uia_and_dropped_with_the_offer() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        assert!(banner.focus_id(SettingId::OfferStartMenu));
+        let rows = banner.uia(Language::English);
+        let focused: Vec<_> = rows
+            .iter()
+            .filter(|row| row.focused)
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(focused, vec![SettingId::OfferStartMenu]);
+        // A click focuses the control it hits.
+        let install = banner.install_rect();
+        click(&mut banner, install);
+        assert_eq!(banner.current_focus(), Some(Hit::Install));
+        banner.set_offer(Offer::None);
+        assert!(!banner.has_focus());
+        assert!(banner.uia(Language::English).is_empty());
     }
 }

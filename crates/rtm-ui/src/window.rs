@@ -416,6 +416,26 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     if message.message == WM_SYSKEYDOWN && key != VK_F10 {
         return false;
     }
+    if app.banner_has_focus()
+        && !ctrl
+        && !shift
+        && matches!(
+            key,
+            VK_RETURN | VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_DELETE
+        )
+    {
+        // The install card has the keyboard focus: Space and Enter use the control and Esc
+        // leaves it. The other keys would act on the view behind the card, so they do nothing.
+        match key {
+            VK_RETURN | VK_SPACE => app.banner_activate(),
+            VK_ESCAPE => app.banner_leave(),
+            _ => {}
+        }
+        return true;
+    }
+    if key == VK_TAB && !ctrl && app.banner_tab_step(shift) {
+        return true;
+    }
     let command = match key {
         VK_F if ctrl => Command::FocusSearch,
         VK_OEM_2 if !searching && !ctrl && !shift && !alt_down() && slash_key() => {
