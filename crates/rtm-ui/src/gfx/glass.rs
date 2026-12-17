@@ -1,6 +1,6 @@
 //! Software materials. Only small, quarter-resolution samples survive a frame.
 //! The live DIB is both the source of the glass and the destination of compositing.
-use super::{Canvas, Color, Dpi, Graphics, Px, Rect, Surface, Theme, blend, pixel};
+use super::{Canvas, Color, Dpi, Graphics, Px, Rect, Surface, TextStyle, Theme, blend, pixel};
 use crate::metrics::{CARD_RADIUS, FOCUS, PILL_INSET, PILL_RADIUS};
 use windows_core::Result;
 
@@ -880,6 +880,110 @@ fn expand(texels: &[u32], out: &mut [u32]) {
     }
 }
 
+/// Size in device pixels of a toggle switch at `dpi` (40 x 20 DIP).
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
+pub fn toggle_size(dpi: Dpi) -> (f32, f32) {
+    (
+        dpi.pixels(TOGGLE_WIDTH) as f32,
+        dpi.pixels(TOGGLE_HEIGHT) as f32,
+    )
+}
+
+/// Horizontal centre of the toggle knob: `progress` 0 is the left end of the track, 1 the right.
+pub fn knob_x(rect: Rect, progress: f32) -> f32 {
+    let radius = rect.height() / 2.0;
+    let travel = (rect.width() - rect.height()).max(0.0);
+    rect.left + radius + travel * progress.clamp(0.0, 1.0)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
+const TOGGLE_WIDTH: f32 = 40.0;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
+const TOGGLE_HEIGHT: f32 = 20.0;
+const KNOB_INSET: f32 = 2.0;
+const DISABLED_ALPHA: f32 = 0.4;
+/// Width reserved for the control on the right of a setting row.
+const SETTING_CONTROL_WIDTH: f32 = 200.0;
+const SETTING_GAP: f32 = 16.0;
+const SETTING_PAD: f32 = 12.0;
+const SETTING_LINE: f32 = 18.0;
+const NAV_PAD: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+struct ToggleState {
+    on: bool,
+    progress: f32,
+    hover: bool,
+    enabled: bool,
+}
+
+fn paint_toggle(canvas: &mut Canvas<'_>, dpi: Dpi, theme: Theme, rect: Rect, state: ToggleState) {
+    let scale = dpi.scale();
+    let area = Px {
+        left: (rect.left * scale).round() as i32,
+        top: (rect.top * scale).round() as i32,
+        right: (rect.right * scale).round() as i32,
+        bottom: (rect.bottom * scale).round() as i32,
+    };
+    let clip = canvas.bounds();
+    let alpha = if state.enabled {
+        255
+    } else {
+        (255.0 * DISABLED_ALPHA).round() as u32
+    };
+    let track = if state.on { theme.accent } else { theme.border };
+    let track = if state.hover && state.enabled {
+        track.mix(theme.text, 0.15)
+    } else {
+        track
+    };
+    let height = area.bottom - area.top;
+    rounded(canvas, area, clip, height / 2, pixel(track), alpha, 0);
+    let inset = dpi.pixels(KNOB_INSET);
+    let diameter = (height - 2 * inset).max(1);
+    let centre = (knob_x(rect, state.progress) * scale).round() as i32;
+    let left = centre - diameter / 2;
+    let top = area.top + inset;
+    let knob = Px {
+        left,
+        top,
+        right: left + diameter,
+        bottom: top + diameter,
+    };
+    let colour = if state.on {
+        Color::rgb(0xffffff)
+    } else {
+        theme.secondary
+    };
+    rounded(canvas, knob, clip, diameter / 2, pixel(colour), alpha, 0);
+}
+
+/// Greedy word wrap of `text` into lines no wider than `width`, using `measure` for widths.
+fn wrap_lines(
+    text: &str,
+    width: f32,
+    mut measure: impl FnMut(&str) -> Result<f32>,
+) -> Result<Vec<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if line.is_empty() || measure(&candidate)? <= width {
+                line = candidate;
+            } else {
+                lines.push(std::mem::replace(&mut line, word.to_owned()));
+            }
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 impl Graphics {
     // Reserve normal hit/scroll bounds, but continue painting into the
     // chrome. A nested grid inherits its details pane's clip.
@@ -1074,6 +1178,97 @@ impl Graphics {
         }
     }
 
+    /// A pill switch. `progress` (0..=1) slides the knob; `rect` is in DIPs.
+    pub fn toggle(&mut self, rect: Rect, on: bool, progress: f32, hover: bool, enabled: bool) {
+        let theme = self.material.theme();
+        let rect = Rect {
+            top: rect.top - self.dpi.dips(self.origin),
+            bottom: rect.bottom - self.dpi.dips(self.origin),
+            ..rect
+        };
+        let dpi = self.dpi;
+        paint_toggle(
+            &mut self.surface.as_canvas(),
+            dpi,
+            theme,
+            rect,
+            ToggleState {
+                on,
+                progress,
+                hover,
+                enabled,
+            },
+        );
+    }
+
+    /// A title with an optional wrapped description. Returns the free rectangle on the right
+    /// for the row's control.
+    pub fn setting_row(
+        &mut self,
+        rect: Rect,
+        title: &str,
+        description: Option<&str>,
+        hover: bool,
+    ) -> Result<Rect> {
+        let t = self.material.theme();
+        if hover {
+            if t.high_contrast {
+                self.outline(rect, PILL_RADIUS, t.text);
+            } else {
+                let tone = self.neutral();
+                self.round(rect, PILL_RADIUS, tone, 0.06);
+            }
+        }
+        let control = Rect::new(
+            (rect.right - SETTING_CONTROL_WIDTH - SETTING_PAD).max(rect.left),
+            rect.top,
+            rect.right - SETTING_PAD,
+            rect.bottom,
+        );
+        let text_width = (control.left - SETTING_GAP - rect.left - SETTING_PAD).max(0.0);
+        let mut lines = Vec::new();
+        if let Some(description) = description {
+            lines = wrap_lines(description, text_width, |s| {
+                self.measure(s, TextStyle::Body)
+            })?;
+        }
+        let block = SETTING_LINE * (1 + lines.len()) as f32;
+        let mut y = rect.top + ((rect.height() - block) / 2.0).max(0.0);
+        let left = rect.left + SETTING_PAD;
+        self.text(
+            title,
+            Rect::new(left, y, left + text_width, y + SETTING_LINE),
+            TextStyle::Body,
+            t.text,
+        )?;
+        for line in &lines {
+            y += SETTING_LINE;
+            self.text(
+                line,
+                Rect::new(left, y, left + text_width, y + SETTING_LINE),
+                TextStyle::Body,
+                t.secondary,
+            )?;
+        }
+        Ok(control)
+    }
+
+    /// A navigation entry; the selected one sits on a raised lens.
+    pub fn nav_item(&mut self, rect: Rect, label: &str, selected: bool, hover: bool) -> Result<()> {
+        let t = self.material.theme();
+        if selected {
+            self.lens(rect, 8.0);
+        } else if hover {
+            if t.high_contrast {
+                self.outline(rect, 8.0, t.text);
+            } else {
+                let tone = self.neutral();
+                self.round(rect, 8.0, tone, 0.06);
+            }
+        }
+        self.text(label, rect.inset(NAV_PAD, 0.0), TextStyle::Body, t.text)
+    }
+
     // Only the opening sheet needs a temporary copy, bounded to the sheet and shadow.
     pub fn sheet(
         &mut self,
@@ -1146,6 +1341,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn toggle_size_scales_with_dpi() {
+        assert_eq!(toggle_size(Dpi::new(96)), (40.0, 20.0));
+        assert_eq!(toggle_size(Dpi::new(192)), (80.0, 40.0));
+    }
+
+    #[test]
+    fn knob_moves_from_left_to_right() {
+        let rect = Rect::new(10.0, 4.0, 50.0, 24.0);
+        let half = rect.height() / 2.0;
+        assert!(knob_x(rect, 0.0) - half >= rect.left);
+        assert!(knob_x(rect, 0.0) - half < rect.left + 4.0);
+        assert!(knob_x(rect, 1.0) + half <= rect.right);
+        assert!(knob_x(rect, 1.0) + half > rect.right - 4.0);
+        let centre = (rect.left + rect.right) / 2.0;
+        assert!((knob_x(rect, 0.5) - centre).abs() <= 0.5);
+    }
+
+    #[test]
+    fn toggle_on_paints_accent() {
+        let theme = Theme::new(false, Color::rgb(0x0067c0));
+        let (w, h) = (80, 40);
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut surface = surface(&mut pixels, w, h);
+        let rect = Rect::new(10.0, 10.0, 50.0, 30.0);
+        paint_toggle(
+            &mut surface.as_canvas(),
+            Dpi::new(96),
+            theme,
+            rect,
+            ToggleState {
+                on: true,
+                progress: 1.0,
+                hover: false,
+                enabled: true,
+            },
+        );
+        // Left part of the track, far from the knob, which sits at the right end.
+        assert_eq!(pixels[(20 * w + 20) as usize], pixel(theme.accent));
     }
 
     #[test]
