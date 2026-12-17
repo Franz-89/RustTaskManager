@@ -44,7 +44,8 @@ use windows_sys::{
                 TDF_ALLOW_DIALOG_CANCELLATION, TDN_CREATED, TaskDialogIndirect,
             },
             WindowsAndMessaging::{
-                BringWindowToTop, IDCANCEL, PostMessageW, SetForegroundWindow, WM_APP,
+                BringWindowToTop, HWND_NOTOPMOST, HWND_TOPMOST, IDCANCEL, PostMessageW, SWP_NOMOVE,
+                SWP_NOSIZE, SetForegroundWindow, SetWindowPos, WM_APP,
             },
         },
     },
@@ -88,6 +89,10 @@ unsafe extern "system" fn raise_dialog_callback(
         unsafe {
             SetForegroundWindow(hwnd);
             BringWindowToTop(hwnd);
+            // The foreground lock may refuse the calls above: a momentary topmost state still
+            // puts the dialog in front of the other windows.
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
     }
     0

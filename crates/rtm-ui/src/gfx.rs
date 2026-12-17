@@ -507,6 +507,46 @@ impl Px {
     }
 }
 
+/// The parts of `reach` outside `clip` as four disjoint rectangles (top, bottom, left, right;
+/// empty ones included), so only those pixels need saving around a draw that may overflow.
+fn outside_strips(reach: Px, clip: Px) -> [Px; 4] {
+    let none = Px {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if reach.is_empty() {
+        return [none; 4];
+    }
+    let inside = reach.intersect(clip);
+    if inside.is_empty() {
+        return [reach, none, none, none];
+    }
+    [
+        Px {
+            bottom: inside.top,
+            ..reach
+        },
+        Px {
+            top: inside.bottom,
+            ..reach
+        },
+        Px {
+            right: inside.left,
+            top: inside.top,
+            bottom: inside.bottom,
+            ..reach
+        },
+        Px {
+            left: inside.right,
+            top: inside.top,
+            bottom: inside.bottom,
+            ..reach
+        },
+    ]
+}
+
 /// The 32-bit top-down or bottom-up pixel memory behind the DirectWrite bitmap target.
 struct Surface {
     bits: *mut u32,
@@ -531,6 +571,23 @@ impl Surface {
         // SAFETY: `bits` points to `height` rows of `stride` pixels owned by the GDI bitmap.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.stride * self.height as usize) }
             .fill(value);
+    }
+
+    /// Appends the pixels of `area` (inside the surface) to `out`, row by row.
+    fn copy_out(&mut self, area: Px, out: &mut Vec<u32>) {
+        for y in area.top..area.bottom {
+            out.extend_from_slice(&self.row(y)[area.left as usize..area.right as usize]);
+        }
+    }
+
+    /// Writes back pixels saved by [`Self::copy_out`]; returns how many were consumed.
+    fn copy_back(&mut self, area: Px, saved: &[u32]) -> usize {
+        let width = (area.right - area.left) as usize;
+        for (index, y) in (area.top..area.bottom).enumerate() {
+            self.row(y)[area.left as usize..area.right as usize]
+                .copy_from_slice(&saved[index * width..(index + 1) * width]);
+        }
+        width * (area.bottom - area.top) as usize
     }
 
     /// Returns the pixels of row `y`, which must lie inside the surface.
@@ -931,6 +988,8 @@ pub struct Graphics {
     graph_pts: Vec<Point>,
     material: glass::Material,
     origin: i32,
+    /// Scratch for the pixels `text` saves outside the clip; reused to avoid allocations.
+    text_saved: Vec<u32>,
     pub keyboard_focus: bool,
 }
 
@@ -970,6 +1029,7 @@ impl Graphics {
             graph_pts: Vec::new(),
             material: glass::Material::default(),
             origin: 0,
+            text_saved: Vec::new(),
             keyboard_focus: false,
         })
     }
@@ -1380,13 +1440,27 @@ impl Graphics {
         if area.is_empty() {
             return Ok(());
         }
-        // The GDI clip of the memory DC does not stop glyphs from being blended, so when the text
-        // may cross the clip, the pixels outside it are saved and put back after drawing.
+        // The GDI clip of the memory DC does not stop glyphs from being blended, so the pixels of
+        // the strips of `reach` outside the clip are saved before drawing and put back after.
         let reach = self
             .to_pixels(rect.expand(3.0))
             .intersect(self.surface.bounds());
-        let guard = (!reach.is_empty() && reach.intersect(self.clip) != reach)
-            .then(|| self.save_pixels(reach));
+        let strips = outside_strips(reach, self.clip);
+        let mut saved = std::mem::take(&mut self.text_saved);
+        saved.clear();
+        for strip in strips.iter().filter(|strip| !strip.is_empty()) {
+            self.surface.copy_out(*strip, &mut saved);
+        }
+        let result = self.draw_runs(text, rect, style, color);
+        let mut at = 0;
+        for strip in strips.iter().filter(|strip| !strip.is_empty()) {
+            at += self.surface.copy_back(*strip, &saved[at..]);
+        }
+        self.text_saved = saved;
+        result
+    }
+
+    fn draw_runs(&mut self, text: &str, rect: Rect, style: TextStyle, color: Color) -> Result<()> {
         let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
         let recording = &entry.recording;
         let color = COLORREF(color.colorref());
@@ -1394,8 +1468,8 @@ impl Graphics {
             // SAFETY: The arrays hold `count` entries from `first` (and the offsets from their own
             // start), as recorded, and live in the cache entry for this call. The font face is
             // bitwise-copied into a ManuallyDrop, so no reference is released, and the target and
-            // rendering parameters are live COM objects. The enclosing `clip` calls restrict the
-            // memory DC.
+            // rendering parameters are live COM objects. The memory DC clip does not limit the
+            // glyphs; `text` puts back the pixels outside the clip.
             unsafe {
                 let glyph_run = DWRITE_GLYPH_RUN {
                     fontFace: ManuallyDrop::new(Some(std::ptr::read(&run.face))),
@@ -1420,37 +1494,7 @@ impl Graphics {
                 )?;
             }
         }
-        if let Some(saved) = guard {
-            self.restore_outside_clip(reach, &saved);
-        }
         Ok(())
-    }
-
-    /// Copies the pixels of `area` (inside the surface), row by row.
-    fn save_pixels(&mut self, area: Px) -> Vec<u32> {
-        let mut saved =
-            Vec::with_capacity(((area.right - area.left) * (area.bottom - area.top)) as usize);
-        for y in area.top..area.bottom {
-            saved.extend_from_slice(&self.surface.row(y)[area.left as usize..area.right as usize]);
-        }
-        saved
-    }
-
-    /// Puts back the pixels of `area` that lie outside the current clip, from [`Self::save_pixels`].
-    fn restore_outside_clip(&mut self, area: Px, saved: &[u32]) {
-        let clip = self.clip;
-        let width = (area.right - area.left) as usize;
-        for (index, y) in (area.top..area.bottom).enumerate() {
-            let source = &saved[index * width..(index + 1) * width];
-            let row = &mut self.surface.row(y)[area.left as usize..area.right as usize];
-            let inside_rows = y >= clip.top && y < clip.bottom;
-            for (offset, pixel) in row.iter_mut().enumerate() {
-                let x = area.left + offset as i32;
-                if !(inside_rows && x >= clip.left && x < clip.right) {
-                    *pixel = source[offset];
-                }
-            }
-        }
     }
 
     pub fn measure(&mut self, text: &str, style: TextStyle) -> Result<f32> {
@@ -1772,6 +1816,59 @@ mod tests {
             .filter(|&x| pixels[5 * 24 + x] == 0x0000_ff00)
             .count();
         assert!(lit > 4 && lit < 15, "expected dashed pixels, got {lit}");
+    }
+
+    #[test]
+    fn outside_strips_cover_exactly_the_part_outside_the_clip() {
+        let px = |left, top, right, bottom| Px {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let covered = |reach: Px, clip: Px| -> Vec<(i32, i32)> {
+            let mut points = Vec::new();
+            for strip in outside_strips(reach, clip) {
+                for y in strip.top..strip.bottom.max(strip.top) {
+                    for x in strip.left..strip.right.max(strip.left) {
+                        points.push((x, y));
+                    }
+                }
+            }
+            points.sort_unstable();
+            points
+        };
+        let expected = |reach: Px, clip: Px| -> Vec<(i32, i32)> {
+            let mut points = Vec::new();
+            for y in reach.top..reach.bottom {
+                for x in reach.left..reach.right {
+                    let inside =
+                        x >= clip.left && x < clip.right && y >= clip.top && y < clip.bottom;
+                    if !inside {
+                        points.push((x, y));
+                    }
+                }
+            }
+            points.sort_unstable();
+            points
+        };
+        let reach = px(10, 10, 30, 20);
+        // Inside, each edge crossed, corners, fully outside, and empty.
+        for clip in [
+            px(0, 0, 100, 100),
+            px(15, 0, 100, 100),
+            px(0, 0, 25, 100),
+            px(0, 12, 100, 100),
+            px(0, 0, 100, 15),
+            px(15, 12, 25, 15),
+            px(25, 15, 100, 100),
+            px(40, 40, 50, 50),
+            px(0, 0, 0, 0),
+        ] {
+            assert_eq!(covered(reach, clip), expected(reach, clip), "{clip:?}");
+        }
+        assert!(covered(reach, px(0, 0, 100, 100)).is_empty());
+        assert!(covered(px(5, 5, 5, 9), px(0, 0, 100, 100)).is_empty());
     }
 
     #[test]

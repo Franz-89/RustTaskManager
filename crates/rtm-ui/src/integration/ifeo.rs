@@ -779,8 +779,9 @@ fn delete_debugger() -> Result<(), u32> {
         return Err(del_status);
     }
     if info_status == ERROR_SUCCESS && should_delete_empty_key(values, subkeys) {
-        // SAFETY: Static NUL-terminated taskmgr.exe subkey (never a parent); the call fails
-        // harmlessly if the key gained content meanwhile.
+        // SAFETY: Static NUL-terminated taskmgr.exe subkey (never a parent). The call
+        // would also remove any values, but they were just counted as none; it fails (leaving the
+        // key) if a subkey appeared meanwhile.
         unsafe { RegDeleteKeyExW(HKEY_LOCAL_MACHINE, IFEO_SUBKEY, KEY_WOW64_64KEY, 0) };
     }
     Ok(())

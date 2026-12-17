@@ -1582,13 +1582,12 @@ mod tests {
                 .iter()
                 .flat_map(|card| &card.rows)
                 .find(|row| row.control.top >= page.viewport.bottom);
-            if let Some(row) = below {
-                let at = Point {
-                    x: (row.control.left + row.control.right) / 2.0,
-                    y: row.control.top + 1.0,
-                };
-                assert_eq!(view.hit(at), None);
-            }
+            let row = below.expect("a row is scrolled below the viewport");
+            let at = Point {
+                x: (row.control.left + row.control.right) / 2.0,
+                y: row.control.top + 1.0,
+            };
+            assert_eq!(view.hit(at), None);
         }
     }
 
