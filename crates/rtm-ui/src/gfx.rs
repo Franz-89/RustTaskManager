@@ -114,8 +114,19 @@ impl Recording {
     }
 }
 
+/// How far the ink of a layout extends beyond its layout box, in DIPs (positive = outside).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Overhang {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
 struct CachedLayout {
     recording: Recording,
+    /// Ink extent relative to the layout box, so `text` knows what a draw can touch.
+    overhang: Overhang,
     /// Width of the laid-out text, for measuring.
     width: f32,
     last_use: u64,
@@ -435,10 +446,11 @@ impl Text {
             let mut size = DWRITE_TEXT_METRICS::default();
             // SAFETY: The recorder ignores the null context and lives through the synchronous
             // Draw call, and the metrics output is writable.
-            unsafe {
+            let ink = unsafe {
                 layout.Draw(None, &recorder, 0.0, 0.0)?;
                 layout.GetMetrics(&mut size)?;
-            }
+                layout.GetOverhangMetrics()?
+            };
             drop(recorder);
             let mut recording = recording.lock().map_err(|_| E_FAIL)?.take_all();
             recording.runs.shrink_to_fit();
@@ -449,6 +461,12 @@ impl Text {
                 text.to_owned(),
                 CachedLayout {
                     recording,
+                    overhang: Overhang {
+                        left: ink.left,
+                        top: ink.top,
+                        right: ink.right,
+                        bottom: ink.bottom,
+                    },
                     width: size.width,
                     last_use: self.usage,
                 },
@@ -504,6 +522,17 @@ impl Px {
 
     fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
+    }
+}
+
+/// Pixels a text draw can touch: the layout box at (`left`, `top`) DIPs, sized `width` x `height`,
+/// grown by its ink `overhang` and one antialias pixel, scaled to pixels.
+fn ink_reach(left: f32, top: f32, width: f32, height: f32, overhang: Overhang, scale: f32) -> Px {
+    Px {
+        left: ((left - overhang.left) * scale).floor() as i32 - 1,
+        top: ((top - overhang.top) * scale).floor() as i32 - 1,
+        right: ((left + width + overhang.right) * scale).ceil() as i32 + 1,
+        bottom: ((top + height + overhang.bottom) * scale).ceil() as i32 + 1,
     }
 }
 
@@ -1441,10 +1470,21 @@ impl Graphics {
             return Ok(());
         }
         // The GDI clip of the memory DC does not stop glyphs from being blended, so the pixels of
-        // the strips of `reach` outside the clip are saved before drawing and put back after.
-        let reach = self
-            .to_pixels(rect.expand(3.0))
-            .intersect(self.surface.bounds());
+        // the strips of the text's real ink outside the clip are saved before drawing and put
+        // back after. Text whose ink stays inside the clip pays nothing.
+        let overhang = self
+            .text
+            .layout(text, rect.width(), rect.height(), style)?
+            .overhang;
+        let reach = ink_reach(
+            rect.left,
+            rect.top - self.dpi.dips(self.origin),
+            rect.width(),
+            rect.height(),
+            overhang,
+            self.dpi.scale(),
+        )
+        .intersect(self.surface.bounds());
         let strips = outside_strips(reach, self.clip);
         let mut saved = std::mem::take(&mut self.text_saved);
         saved.clear();
@@ -1816,6 +1856,56 @@ mod tests {
             .filter(|&x| pixels[5 * 24 + x] == 0x0000_ff00)
             .count();
         assert!(lit > 4 && lit < 15, "expected dashed pixels, got {lit}");
+    }
+
+    #[test]
+    fn ink_reach_grows_the_box_by_overhang_and_a_margin() {
+        let overhang = Overhang {
+            left: 1.0,
+            top: 2.0,
+            right: 0.5,
+            bottom: 0.0,
+        };
+        let reach = ink_reach(10.0, 20.0, 30.0, 8.0, overhang, 2.0);
+        assert_eq!(
+            reach,
+            Px {
+                left: 17,
+                top: 35,
+                right: 82,
+                bottom: 57,
+            }
+        );
+        // No overhang: just the box plus the antialias pixel.
+        let plain = ink_reach(10.0, 20.0, 30.0, 8.0, Overhang::default(), 1.0);
+        assert_eq!(
+            plain,
+            Px {
+                left: 9,
+                top: 19,
+                right: 41,
+                bottom: 29,
+            }
+        );
+    }
+
+    #[test]
+    fn reach_inside_the_clip_needs_no_strips() {
+        let clip = Px {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 40,
+        };
+        let reach = ink_reach(10.0, 10.0, 30.0, 10.0, Overhang::default(), 1.0);
+        assert!(outside_strips(reach, clip).iter().all(|s| s.is_empty()));
+        let crossing = ink_reach(10.0, 10.0, 30.0, 10.0, Overhang::default(), 1.0);
+        let tight = Px { top: 12, ..clip };
+        assert!(
+            outside_strips(crossing, tight)
+                .iter()
+                .any(|s| !s.is_empty())
+        );
     }
 
     #[test]
