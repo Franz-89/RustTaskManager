@@ -880,7 +880,8 @@ fn expand(texels: &[u32], out: &mut [u32]) {
     }
 }
 
-/// Size in device pixels of a toggle switch at `dpi` (40 x 20 DIP).
+/// Size of a toggle switch at `dpi` in DEVICE PIXELS (40 x 20 DIP scaled). `Graphics::toggle`
+/// takes its rect in DIPs: build that from `TOGGLE_WIDTH` / `TOGGLE_HEIGHT`, not from this.
 #[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
 pub fn toggle_size(dpi: Dpi) -> (f32, f32) {
     (
@@ -917,7 +918,16 @@ struct ToggleState {
     enabled: bool,
 }
 
-fn paint_toggle(canvas: &mut Canvas<'_>, dpi: Dpi, theme: Theme, rect: Rect, state: ToggleState) {
+/// Paints a toggle into `canvas`. `rect` is in DIPs (`TOGGLE_WIDTH` x `TOGGLE_HEIGHT`); `clip`
+/// is in device pixels.
+fn paint_toggle(
+    canvas: &mut Canvas<'_>,
+    clip: Px,
+    dpi: Dpi,
+    theme: Theme,
+    rect: Rect,
+    state: ToggleState,
+) {
     let scale = dpi.scale();
     let area = Px {
         left: (rect.left * scale).round() as i32,
@@ -925,7 +935,7 @@ fn paint_toggle(canvas: &mut Canvas<'_>, dpi: Dpi, theme: Theme, rect: Rect, sta
         right: (rect.right * scale).round() as i32,
         bottom: (rect.bottom * scale).round() as i32,
     };
-    let clip = canvas.bounds();
+    let clip = clip.intersect(canvas.bounds());
     let alpha = if state.enabled {
         255
     } else {
@@ -1178,7 +1188,8 @@ impl Graphics {
         }
     }
 
-    /// A pill switch. `progress` (0..=1) slides the knob; `rect` is in DIPs.
+    /// A pill switch. `progress` (0..=1) slides the knob. `rect` is in DIPs: build it from
+    /// `TOGGLE_WIDTH` / `TOGGLE_HEIGHT` (not from `toggle_size`, which is in device pixels).
     pub fn toggle(&mut self, rect: Rect, on: bool, progress: f32, hover: bool, enabled: bool) {
         let theme = self.material.theme();
         let rect = Rect {
@@ -1186,9 +1197,10 @@ impl Graphics {
             bottom: rect.bottom - self.dpi.dips(self.origin),
             ..rect
         };
-        let dpi = self.dpi;
+        let (dpi, clip) = (self.dpi, self.clip);
         paint_toggle(
             &mut self.surface.as_canvas(),
+            clip,
             dpi,
             theme,
             rect,
@@ -1370,6 +1382,12 @@ mod tests {
         let rect = Rect::new(10.0, 10.0, 50.0, 30.0);
         paint_toggle(
             &mut surface.as_canvas(),
+            Px {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
             Dpi::new(96),
             theme,
             rect,
@@ -1382,6 +1400,67 @@ mod tests {
         );
         // Left part of the track, far from the knob, which sits at the right end.
         assert_eq!(pixels[(20 * w + 20) as usize], pixel(theme.accent));
+    }
+
+    fn paint_on(w: i32, h: i32, dpi: u32, clip: Px, rect: Rect, theme: Theme) -> Vec<u32> {
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let mut surface = surface(&mut pixels, w, h);
+        paint_toggle(
+            &mut surface.as_canvas(),
+            clip,
+            Dpi::new(dpi),
+            theme,
+            rect,
+            ToggleState {
+                on: true,
+                progress: 0.0,
+                hover: false,
+                enabled: true,
+            },
+        );
+        pixels
+    }
+
+    #[test]
+    fn toggle_track_spans_scaled_device_pixels() {
+        let theme = Theme::new(false, Color::rgb(0x0067c0));
+        let (w, h) = (200, 100);
+        let rect = Rect::new(10.0, 10.0, 10.0 + TOGGLE_WIDTH, 10.0 + TOGGLE_HEIGHT);
+        let full = Px {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        // Track spans x 20..100 and y 20..60 at 192 dpi. Knob (progress 0) is at the left.
+        let p = paint_on(w, h, 192, full, rect, theme);
+        let row = |y: i32, x: i32| p[(y * w + x) as usize];
+        assert_eq!(row(40, 95), pixel(theme.accent));
+        assert_eq!(row(40, 83), pixel(theme.accent));
+        assert_eq!(row(40, 105), 0);
+        assert_eq!(row(40, 15), 0);
+        assert_eq!(row(15, 60), 0);
+        assert_eq!(row(65, 60), 0);
+    }
+
+    #[test]
+    fn toggle_respects_the_clip() {
+        let theme = Theme::new(false, Color::rgb(0x0067c0));
+        let (w, h) = (80, 40);
+        let rect = Rect::new(10.0, 10.0, 50.0, 30.0);
+        let clip = Px {
+            left: 0,
+            top: 0,
+            right: 32,
+            bottom: h,
+        };
+        let p = paint_on(w, h, 96, clip, rect, theme);
+        assert_eq!(p[(20 * w + 30) as usize], pixel(theme.accent));
+        for y in 0..h {
+            for x in 32..w {
+                assert_eq!(p[(y * w + x) as usize], 0, "({x},{y})");
+            }
+        }
     }
 
     #[test]
