@@ -108,6 +108,9 @@ strings! {
     UiaTopProcesses => ("Top processes", "Processi principali"),
     // command palette
     CommandPalette => ("Command palette\tCtrl+K", "Raccolta comandi\tCtrl+K"),
+    // settings page
+    Settings => ("Settings…\tCtrl+,", "Impostazioni…\tCtrl+,"), SettingsTitle => ("Settings", "Impostazioni"),
+    Back => ("Back", "Indietro"), UiaSettings => ("Settings", "Impostazioni"),
     PaletteCue => ("Search commands or processes, or type port or kill…", "Cerca comandi o processi oppure digita port o kill…"),
     PaletteNoResults => ("No matches", "Nessun risultato"),
     PaletteFindPort => ("Find port owner", "Trova proprietario porta"),

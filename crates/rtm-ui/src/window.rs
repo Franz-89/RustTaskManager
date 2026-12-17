@@ -369,6 +369,10 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         }
         return true;
     }
+    if message.message == WM_KEYDOWN && key == VK_OEM_COMMA && ctrl && !shift {
+        app.execute(Command::OpenSettings);
+        return true;
+    }
     if app.is_compact() {
         if key == VK_ESCAPE && !ctrl && !shift {
             app.execute(Command::ToggleCompactMode);
@@ -390,6 +394,7 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         }
         VK_S if ctrl && !shift => Command::ExportSnapshot,
         VK_RETURN if !searching && app.on_processes_tab() => Command::ShowDetails,
+        VK_ESCAPE if !ctrl && !shift && app.on_settings_tab() => Command::CloseSettings,
         VK_ESCAPE if !ctrl && !shift => Command::ClearSearch,
         VK_TAB if ctrl => {
             app.switch_tab();
@@ -484,6 +489,9 @@ extern "system" fn window_proc(
             return 0;
         }
         WM_SIZE => {
+            if wparam == SIZE_MINIMIZED as usize {
+                with_app(hwnd, App::hide_tooltip);
+            }
             if wparam == SIZE_MINIMIZED as usize && WINDOW_MINIMIZE_TO_TRAY.get() {
                 post(hwnd, HIDE_TO_TRAY);
             }
@@ -754,6 +762,11 @@ extern "system" fn window_proc(
         WM_GETOBJECT if lparam as i32 == windows::Win32::UI::Accessibility::UiaRootObjectId => {
             if let Some(lresult) = with_app(hwnd, |app| app.on_get_object(wparam, lparam)) {
                 return lresult;
+            }
+        }
+        WM_ACTIVATE => {
+            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                with_app(hwnd, App::hide_tooltip);
             }
         }
         WM_SETFOCUS => {

@@ -216,10 +216,11 @@ impl Settings {
             );
         }
         let tab = match self.tab {
-            Tab::Processes => "processes",
             Tab::Performance => "performance",
             Tab::Diagnosis => "diagnosis",
             Tab::Startup => "startup",
+            // The Settings page is never the saved tab: the app passes its return tab.
+            Tab::Processes | Tab::Settings => "processes",
             Tab::Services => "services",
         };
         let _ = writeln!(
@@ -344,6 +345,16 @@ mod tests {
             Settings::parse(&Settings::default().serialize()),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn settings_tab_is_never_persisted() {
+        let settings = Settings {
+            tab: Tab::Settings,
+            ..Settings::default()
+        };
+        assert!(settings.serialize().contains("tab=processes"));
+        assert_eq!(Settings::parse("[view]\ntab=settings").tab, Tab::Processes);
     }
 
     #[test]

@@ -204,12 +204,13 @@ fn run_verification() -> Result<()> {
             vec![
                 "TabList",
                 "SearchBox",
+                "SettingsButton",
                 "OverflowButton",
                 "ModeSwitch",
                 "ProcessTable",
                 "StatusBar",
             ],
-            "native Search EDIT must be positioned in tree order between TabList and OverflowButton"
+            "native Search EDIT must be positioned in tree order between TabList and SettingsButton"
         );
 
         let elements = find_all_descendants(&uia, &root)?;

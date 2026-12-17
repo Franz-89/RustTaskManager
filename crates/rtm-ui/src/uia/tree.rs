@@ -43,6 +43,7 @@ pub(crate) enum NodeId {
     TabList,
     TabItem(Tab),
     SearchBox,
+    SettingsButton,
     OverflowButton,
     ModeSwitch,
     ModeItem(Mode),
@@ -214,6 +215,7 @@ pub(crate) struct UiaTree {
     pub(crate) tab: Tab,
     pub(crate) tabs: [(Tab, Rect); Tab::COUNT],
     pub(crate) search_rect: Rect,
+    pub(crate) gear_rect: Rect,
     pub(crate) overflow_rect: Rect,
     pub(crate) status_rect: Rect,
     pub(crate) status_text: String,
@@ -268,6 +270,7 @@ impl Default for UiaTree {
             tab: Tab::Processes,
             tabs: Tab::ALL.map(|tab| (tab, Rect::default())),
             search_rect: Rect::default(),
+            gear_rect: Rect::default(),
             overflow_rect: Rect::default(),
             status_rect: Rect::default(),
             status_text: String::new(),
@@ -367,6 +370,7 @@ impl UiaTree {
                 let mut children = vec![
                     NodeId::TabList,
                     NodeId::SearchBox,
+                    NodeId::SettingsButton,
                     NodeId::OverflowButton,
                     NodeId::ModeSwitch,
                     NodeId::ProcessTable,
@@ -380,6 +384,7 @@ impl UiaTree {
             Tab::Performance => vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ResourceList,
                 NodeId::PerfDetails,
@@ -389,6 +394,7 @@ impl UiaTree {
                 let mut children = vec![
                     NodeId::TabList,
                     NodeId::SearchBox,
+                    NodeId::SettingsButton,
                     NodeId::OverflowButton,
                     NodeId::DiagTimeline,
                     NodeId::DiagFindings,
@@ -401,11 +407,24 @@ impl UiaTree {
                 children
             }
             Tab::Startup | Tab::Services => {
-                let mut children = vec![NodeId::TabList, NodeId::SearchBox, NodeId::OverflowButton];
+                let mut children = vec![
+                    NodeId::TabList,
+                    NodeId::SearchBox,
+                    NodeId::SettingsButton,
+                    NodeId::OverflowButton,
+                ];
                 children.extend((0..self.list_buttons.len()).map(NodeId::ListButton));
                 children.extend([NodeId::ListView, NodeId::StatusBar]);
                 children
             }
+            // The page itself has no nodes yet.
+            Tab::Settings => vec![
+                NodeId::TabList,
+                NodeId::SearchBox,
+                NodeId::SettingsButton,
+                NodeId::OverflowButton,
+                NodeId::StatusBar,
+            ],
         }
     }
 
@@ -507,6 +526,7 @@ impl UiaTree {
         match node {
             NodeId::TabList
             | NodeId::SearchBox
+            | NodeId::SettingsButton
             | NodeId::OverflowButton
             | NodeId::ModeSwitch
             | NodeId::ProcessTable
@@ -629,6 +649,7 @@ impl UiaTree {
                     .position(|row| row.selected)
                     .map_or(NodeId::ListView, NodeId::ListRow),
             ),
+            Tab::Settings => None,
         }
     }
 
@@ -657,6 +678,9 @@ impl UiaTree {
             if rect.contains(point) {
                 return HitResult::Node(NodeId::TabItem(tab));
             }
+        }
+        if self.gear_rect.contains(point) {
+            return HitResult::Node(NodeId::SettingsButton);
         }
         if self.overflow_rect.contains(point) {
             return HitResult::Node(NodeId::OverflowButton);
@@ -791,6 +815,7 @@ impl UiaTree {
                     return HitResult::Node(NodeId::ListView);
                 }
             }
+            Tab::Settings => {}
         }
         HitResult::Root
     }
@@ -819,7 +844,7 @@ impl UiaTree {
             | NodeId::DiagBrowse
             | NodeId::DiagFind => UIA_ButtonControlTypeId,
             NodeId::SearchBox => windows::Win32::UI::Accessibility::UIA_EditControlTypeId,
-            NodeId::OverflowButton => UIA_ButtonControlTypeId,
+            NodeId::SettingsButton | NodeId::OverflowButton => UIA_ButtonControlTypeId,
             NodeId::ProcessTable => UIA_DataGridControlTypeId,
             NodeId::TableHeader => UIA_HeaderControlTypeId,
             NodeId::HeaderItem(_) => UIA_HeaderItemControlTypeId,
@@ -847,6 +872,9 @@ impl UiaTree {
             NodeId::TabItem(Tab::Diagnosis) => lang.get(Key::Diagnosis).to_owned(),
             NodeId::TabItem(Tab::Startup) => lang.get(Key::Startup).to_owned(),
             NodeId::TabItem(Tab::Services) => lang.get(Key::Services).to_owned(),
+            NodeId::TabItem(Tab::Settings) | NodeId::SettingsButton => {
+                lang.get(Key::UiaSettings).to_owned()
+            }
             NodeId::ListView => self.list_title.clone(),
             NodeId::PaneGroup => self
                 .pane
@@ -1002,6 +1030,8 @@ impl UiaTree {
             NodeId::TabItem(Tab::Diagnosis) => "TabDiagnosis".to_owned(),
             NodeId::TabItem(Tab::Startup) => "TabStartup".to_owned(),
             NodeId::TabItem(Tab::Services) => "TabServices".to_owned(),
+            NodeId::TabItem(Tab::Settings) => "TabSettings".to_owned(),
+            NodeId::SettingsButton => "SettingsButton".to_owned(),
             NodeId::ListView => "ListView".to_owned(),
             NodeId::PaneGroup => "DetailsPane".to_owned(),
             NodeId::PaneTabs => "DetailsTabs".to_owned(),
@@ -1097,6 +1127,7 @@ impl UiaTree {
                 .find(|&&(t, _)| t == tab)
                 .map_or(Rect::default(), |&(_, rect)| rect),
             NodeId::SearchBox => self.search_rect,
+            NodeId::SettingsButton => self.gear_rect,
             NodeId::OverflowButton => self.overflow_rect,
             NodeId::ModeSwitch => union_rect(
                 union_rect(self.mode_segments[0].1, self.mode_segments[1].1),
@@ -1357,6 +1388,8 @@ pub(crate) fn runtime_id(node: NodeId) -> Vec<i32> {
         NodeId::TabItem(Tab::Diagnosis) => vec![prefix, 2, 2],
         NodeId::TabItem(Tab::Startup) => vec![prefix, 2, 3],
         NodeId::TabItem(Tab::Services) => vec![prefix, 2, 4],
+        NodeId::TabItem(Tab::Settings) => vec![prefix, 2, 5],
+        NodeId::SettingsButton => vec![prefix, 43],
         NodeId::ListView => vec![prefix, 34],
         NodeId::ListRow(idx) => vec![prefix, 35, idx as i32],
         NodeId::ListButton(idx) => vec![prefix, 36, idx as i32],
@@ -1794,6 +1827,7 @@ mod tests {
             vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ModeSwitch,
                 NodeId::ProcessTable,
@@ -1803,6 +1837,10 @@ mod tests {
         assert_eq!(tree.next_sibling(NodeId::TabList), Some(NodeId::SearchBox));
         assert_eq!(
             tree.next_sibling(NodeId::SearchBox),
+            Some(NodeId::SettingsButton)
+        );
+        assert_eq!(
+            tree.next_sibling(NodeId::SettingsButton),
             Some(NodeId::OverflowButton)
         );
         assert_eq!(
@@ -1820,6 +1858,26 @@ mod tests {
                 Column::Cpu
             )),
             Some(NodeId::ProcessRow(RowId::Process(sample_key(10))))
+        );
+    }
+
+    #[test]
+    fn settings_button_is_a_named_invokable_button() {
+        let mut tree = sample_tree();
+        tree.gear_rect = Rect::new(1042.0, 8.0, 1050.0, 36.0);
+        assert_eq!(
+            tree.hit_test(Point { x: 1046.0, y: 20.0 }),
+            HitResult::Node(NodeId::SettingsButton)
+        );
+        assert_eq!(
+            tree.control_type(NodeId::SettingsButton),
+            UIA_ButtonControlTypeId
+        );
+        assert_eq!(tree.automation_id(NodeId::SettingsButton), "SettingsButton");
+        assert!(!tree.name(NodeId::SettingsButton).is_empty());
+        assert_ne!(
+            runtime_id(NodeId::SettingsButton),
+            runtime_id(NodeId::OverflowButton)
         );
     }
 
@@ -1969,6 +2027,7 @@ mod tests {
             vec![
                 NodeId::TabList,
                 NodeId::SearchBox,
+                NodeId::SettingsButton,
                 NodeId::OverflowButton,
                 NodeId::ResourceList,
                 NodeId::PerfDetails,

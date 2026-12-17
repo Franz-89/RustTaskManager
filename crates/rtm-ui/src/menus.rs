@@ -64,6 +64,7 @@ impl Menu {
     ) -> Option<Self> {
         let mut menu = Self::new()?;
         let lang = context.language;
+        menu.push(lang.get(Key::Settings), Command::OpenSettings, 0);
         menu.push(lang.get(Key::NewTask), Command::NewTask, 0);
         menu.push(lang.get(Key::RestartExplorer), Command::RestartExplorer, 0);
         menu.push(

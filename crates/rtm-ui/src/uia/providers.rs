@@ -412,7 +412,8 @@ impl NodeProvider_Impl {
             },
             UIA_InvokePatternId => matches!(
                 self.id,
-                NodeId::OverflowButton
+                NodeId::SettingsButton
+                    | NodeId::OverflowButton
                     | NodeId::HeaderItem(_)
                     | NodeId::DiagFindingButton(..)
                     | NodeId::DiagResultButton(..)
@@ -989,6 +990,7 @@ impl IInvokeProvider_Impl for NodeProvider_Impl {
             return Err(err_not_available());
         }
         match self.id {
+            NodeId::SettingsButton => self.bridge.dispatch_action(UiaAction::OpenSettings),
             NodeId::OverflowButton => self.bridge.dispatch_action(UiaAction::OpenOverflow),
             NodeId::HeaderItem(col) => self.bridge.dispatch_action(UiaAction::SortBy(col)),
             NodeId::DiagFindingButton(idx, kind) => self

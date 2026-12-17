@@ -63,6 +63,7 @@ pub(crate) enum UiaAction {
     SelectMode(Mode),
     SortBy(Column),
     OpenOverflow,
+    OpenSettings,
     SelectRow(ProcessKey),
     AddRowSelection(ProcessKey),
     RemoveRowSelection(ProcessKey),

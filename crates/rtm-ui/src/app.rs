@@ -30,7 +30,10 @@ use crate::{
         UiaRowSummary, UiaTree,
     },
     view_model::{Column, Mode, RowKind, Section, ViewState},
-    views::{View, diagnosis::DiagnosisView, performance::PerformanceView, processes::ProcessView},
+    views::{
+        View, diagnosis::DiagnosisView, performance::PerformanceView, processes::ProcessView,
+        settings::SettingsView,
+    },
     who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
 };
@@ -114,11 +117,15 @@ pub(crate) struct App {
     theme: Theme,
     geometry: window::Geometry,
     tab: Tab,
+    /// The tab the Settings page returns to.
+    settings_return: Tab,
+    settings_view: SettingsView,
     refresh: Refresh,
     snapshot: Option<Arc<Snapshot>>,
     dirty: bool,
     presented: bool,
     hover_overflow: bool,
+    hover_gear: bool,
     tooltip: Tooltip,
     pending_menu: Option<PendingMenu>,
     pending_dialog: Option<PendingDialog>,
@@ -253,11 +260,14 @@ impl App {
             theme,
             geometry,
             tab: initial_tab,
+            settings_return: initial_tab,
+            settings_view: SettingsView::default(),
             refresh: settings.refresh,
             snapshot: None,
             dirty: true,
             presented: false,
             hover_overflow: false,
+            hover_gear: false,
             tooltip: Tooltip::default(),
             pending_menu: None,
             pending_dialog: None,
@@ -329,6 +339,7 @@ impl App {
         self.diagnosis.layout(self.chrome.view, dpi);
         self.p4.services.layout(self.chrome.view, dpi);
         self.startup.view.layout(self.chrome.view, dpi);
+        self.settings_view.layout(self.chrome.view, dpi);
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
         if !self.compact_mode {
@@ -357,6 +368,7 @@ impl App {
             Tab::Diagnosis => &mut self.diagnosis,
             Tab::Services => &mut self.p4.services,
             Tab::Startup => &mut self.startup.view,
+            Tab::Settings => &mut self.settings_view,
         }
     }
 
@@ -518,6 +530,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            hover_gear: self.hover_gear,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
             note: self
@@ -540,6 +553,7 @@ impl App {
                 Tab::Diagnosis => &self.diagnosis,
                 Tab::Services => &self.p4.services,
                 Tab::Startup => &self.startup.view,
+                Tab::Settings => &self.settings_view,
             }
         };
         if let Some(graphics) = &mut self.graphics {
@@ -817,7 +831,11 @@ impl App {
         self.settings_dirty = false;
         let settings = Settings {
             placement: self.placement,
-            tab: self.tab,
+            tab: if self.tab == Tab::Settings {
+                self.settings_return
+            } else {
+                self.tab
+            },
             theme: theme::preference(),
             mode: self.processes.state.mode,
             sort: self.processes.state.sort,
@@ -860,6 +878,7 @@ impl App {
         if !self.minimize_to_tray || self.hidden_to_tray {
             return;
         }
+        self.hide_tooltip();
         self.hidden_to_tray = true;
         window::hide_window(self.hwnd);
         self.update_sampling();
@@ -1123,6 +1142,7 @@ impl App {
             Tab::Diagnosis => &self.diagnosis,
             Tab::Services => &self.p4.services,
             Tab::Startup => &self.startup.view,
+            Tab::Settings => &self.settings_view,
         };
         view.help_at(point)
     }
@@ -1199,6 +1219,14 @@ impl App {
                 self.search.focus();
                 return;
             }
+            if self.chrome.gear.contains(point) {
+                self.execute(if self.tab == Tab::Settings {
+                    Command::CloseSettings
+                } else {
+                    Command::OpenSettings
+                });
+                return;
+            }
             if self.chrome.overflow.contains(point) {
                 self.open_overflow();
                 return;
@@ -1215,6 +1243,15 @@ impl App {
         };
         if hovering != self.hover_overflow {
             self.hover_overflow = hovering;
+            self.request_paint();
+        }
+        let hovering_gear = match event {
+            MouseEvent::Move(point) => self.chrome.gear.contains(point),
+            MouseEvent::Leave => false,
+            _ => self.hover_gear,
+        };
+        if hovering_gear != self.hover_gear {
+            self.hover_gear = hovering_gear;
             self.request_paint();
         }
         let response = self.view_mut().mouse(event);
@@ -1506,12 +1543,30 @@ impl App {
         false
     }
 
+    pub fn on_settings_tab(&self) -> bool {
+        self.tab == Tab::Settings
+    }
+
     pub fn switch_tab(&mut self) {
         self.execute(Command::SwitchTab(self.tab.next()));
     }
 
     pub fn execute(&mut self, command: Command) {
         match command {
+            Command::OpenSettings => {
+                if self.compact_mode {
+                    self.toggle_compact_mode();
+                }
+                if self.tab != Tab::Settings {
+                    self.settings_return = self.tab;
+                    self.execute(Command::SwitchTab(Tab::Settings));
+                }
+            }
+            Command::CloseSettings => {
+                if self.tab == Tab::Settings {
+                    self.execute(Command::SwitchTab(self.settings_return));
+                }
+            }
             Command::OpenCommandPalette => {
                 if self.palette_is_open() {
                     self.dismiss_palette(true);
@@ -1612,6 +1667,7 @@ impl App {
                 return;
             }
             Command::SwitchTab(tab) if self.tab != tab => {
+                self.hide_tooltip();
                 if self.tab == Tab::Processes
                     && self.processes.mouse(MouseEvent::CaptureLost).changed
                 {
@@ -1627,7 +1683,16 @@ impl App {
                 {
                     window::release_capture(self.hwnd);
                 }
-                let slide = self.theme.motion && self.tab != tab && !self.compact_mode;
+                // The Settings page has no tab in the capsule, so nothing slides to or from it.
+                let slide = self.theme.motion
+                    && self.tab != tab
+                    && !self.compact_mode
+                    && self.tab != Tab::Settings
+                    && tab != Tab::Settings;
+                if tab == Tab::Settings || self.tab == Tab::Settings {
+                    self.motion.lens = None;
+                    self.chrome.lens = None;
+                }
                 if slide {
                     self.motion.from = self
                         .chrome
@@ -1955,6 +2020,9 @@ impl App {
                 UiaAction::OpenOverflow => {
                     self.open_overflow();
                 }
+                UiaAction::OpenSettings => {
+                    self.execute(Command::OpenSettings);
+                }
                 UiaAction::SelectRow(key) => {
                     if let Some(response) = self.processes.table.select_process(key) {
                         window::focus(self.hwnd);
@@ -2079,6 +2147,7 @@ impl App {
                 && !self.processes.state.filter.trim().is_empty())
             .then(|| self.processes.table.matched_processes()),
             hover_overflow: self.hover_overflow,
+            hover_gear: self.hover_gear,
             diagnosis_badge: self.badge,
             startup_text: startup_text.as_deref(),
             note: self
@@ -2103,6 +2172,7 @@ impl App {
             tab: self.tab,
             tabs: self.chrome.tab_rects(),
             search_rect: self.chrome.search,
+            gear_rect: self.chrome.gear,
             overflow_rect: self.chrome.overflow,
             status_rect: self.chrome.status_rect(),
             status_text,
@@ -2320,6 +2390,7 @@ impl App {
                 tree.diag_browse_rect = self.diagnosis.browse_rect();
                 tree.diag_find_rect = self.diagnosis.find_rect();
             }
+            Tab::Settings => {}
         }
 
         tree

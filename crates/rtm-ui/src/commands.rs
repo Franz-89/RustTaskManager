@@ -13,6 +13,8 @@ pub enum Tab {
     Diagnosis,
     Startup,
     Services,
+    /// The Settings page. Hidden: not in `ALL`, not in the tab capsule, never persisted.
+    Settings,
 }
 
 impl Tab {
@@ -32,7 +34,7 @@ impl Tab {
             Self::Performance => Self::Diagnosis,
             Self::Diagnosis => Self::Startup,
             Self::Startup => Self::Services,
-            Self::Services => Self::Processes,
+            Self::Services | Self::Settings => Self::Processes,
         }
     }
 }
@@ -115,6 +117,8 @@ pub enum Command {
     FocusTable,
     ClearSearch,
     OpenCommandPalette,
+    OpenSettings,
+    CloseSettings,
     Navigate(Navigation),
     NewTask,
     RestartExplorer,
@@ -222,5 +226,16 @@ impl Command {
                 | Self::CopyCommandLine
                 | Self::CreateMemoryDump
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_from_settings_goes_to_processes() {
+        assert_eq!(Tab::Settings.next(), Tab::Processes);
+        assert!(!Tab::ALL.contains(&Tab::Settings));
     }
 }

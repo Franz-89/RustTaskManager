@@ -34,6 +34,8 @@ pub struct Chrome {
     /// The search text drawn in place of the hidden native edit while the palette is open.
     pub palette_search: Option<String>,
     pub overflow: Rect,
+    /// The Settings button, between the search field and the overflow button.
+    pub gear: Rect,
     pub view: Rect,
     status: Rect,
 }
@@ -50,6 +52,7 @@ impl Default for Chrome {
             search_focused: false,
             palette_search: None,
             overflow: Rect::default(),
+            gear: Rect::default(),
             view: Rect::default(),
             status: Rect::default(),
         }
@@ -74,7 +77,13 @@ impl Chrome {
         let top = (m::TOP - m::SEARCH_HEIGHT) / 2.0;
         let right = (width - m::TOP_PAD).max(0.0);
         self.overflow = Rect::new(right - m::SEARCH_HEIGHT, top, right, top + m::SEARCH_HEIGHT);
-        let search_end = self.overflow.left - 8.0;
+        self.gear = Rect::new(
+            self.overflow.left - 8.0 - m::SEARCH_HEIGHT,
+            top,
+            self.overflow.left - 8.0,
+            top + m::SEARCH_HEIGHT,
+        );
+        let search_end = self.gear.left - 8.0;
         let mut left = m::TOP_PAD + m::LENS_PAD;
         let available = search_end - m::SEARCH_NARROW - left - 12.0 - m::LENS_PAD;
         let shrink = ((self.tab_widths.iter().sum::<f32>() - available) / Tab::COUNT as f32)
@@ -146,7 +155,11 @@ impl Chrome {
         .expand(m::LENS_PAD);
         // Keep only the pixels that will be sampled by floating controls.
         for (start, end, controls) in [
-            (0.0, m::TOP, &[capsule, self.search, self.overflow][..]),
+            (
+                0.0,
+                m::TOP,
+                &[capsule, self.search, self.gear, self.overflow][..],
+            ),
             (self.view.bottom, self.height, &[self.status][..]),
         ] {
             let mut x = 0.0;
@@ -165,8 +178,11 @@ impl Chrome {
                 // A darker track lets the white lens read as raised.
                 gfx.round(capsule, r, Color::rgb(0), 0.04);
             }
-            let lens = self.lens.unwrap_or_else(|| self.target(status.tab));
-            gfx.lens(lens, r - m::LENS_PAD);
+            // The hidden Settings page has no tab, so no lens either.
+            if status.tab != Tab::Settings {
+                let lens = self.lens.unwrap_or_else(|| self.target(status.tab));
+                gfx.lens(lens, r - m::LENS_PAD);
+            }
             for ((tab, rect), (_, key)) in self.tabs.into_iter().zip(TABS) {
                 let label = context.language.get(key);
                 let label_width = gfx.measure(label, TextStyle::Tab)?;
@@ -240,6 +256,40 @@ impl Chrome {
                 1.4,
                 theme.secondary,
             )?;
+            gfx.glass(self.gear, r, Glass::Floating);
+            if status.hover_gear || status.tab == Tab::Settings {
+                gfx.round(
+                    self.gear,
+                    r,
+                    Color::rgb(if theme.dark { 0xffffff } else { 0 }),
+                    0.08,
+                );
+            }
+            let (gx, gy) = (
+                (self.gear.left + self.gear.right) / 2.0,
+                (self.gear.top + self.gear.bottom) / 2.0,
+            );
+            gfx.outline(
+                Rect::new(gx - 4.5, gy - 4.5, gx + 4.5, gy + 4.5),
+                4.5,
+                theme.text,
+            );
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = angle.sin_cos();
+                gfx.line(
+                    Point {
+                        x: gx + cos * 6.0,
+                        y: gy + sin * 6.0,
+                    },
+                    Point {
+                        x: gx + cos * 8.0,
+                        y: gy + sin * 8.0,
+                    },
+                    1.6,
+                    theme.text,
+                )?;
+            }
             gfx.glass(self.overflow, r, Glass::Floating);
             if status.hover_overflow {
                 gfx.round(
@@ -309,6 +359,7 @@ pub struct Status<'a> {
     pub snapshot: Option<&'a Snapshot>,
     pub matched_processes: Option<usize>,
     pub hover_overflow: bool,
+    pub hover_gear: bool,
     /// Active findings of warning or high severity.
     pub diagnosis_badge: usize,
     /// The status text of the Startup tab, when it is shown.
@@ -368,4 +419,18 @@ pub(crate) fn status_text(status: &Status<'_>, context: &PaintContext<'_>) -> St
         text.push_str(note);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gear_sits_between_search_and_overflow() {
+        let mut chrome = Chrome::default();
+        chrome.layout(1200.0, 800.0);
+        assert!(chrome.gear.right <= chrome.overflow.left);
+        assert!(chrome.search.right <= chrome.gear.left - 8.0);
+        assert_eq!(chrome.gear.width(), m::SEARCH_HEIGHT);
+    }
 }

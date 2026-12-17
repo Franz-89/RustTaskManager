@@ -241,6 +241,7 @@ fn parse(input: &str) -> Query<'_> {
 }
 
 const COMMANDS: &[(Command, Key)] = &[
+    (Command::OpenSettings, Key::Settings),
     (Command::NewTask, Key::NewTask),
     (Command::SwitchTab(Tab::Processes), Key::Processes),
     (Command::SwitchTab(Tab::Performance), Key::Performance),
