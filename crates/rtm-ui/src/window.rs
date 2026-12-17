@@ -422,11 +422,25 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
         && !ctrl
         && matches!(
             key,
-            VK_RETURN | VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_DELETE
+            VK_RETURN
+                | VK_SPACE
+                | VK_ESCAPE
+                | VK_UP
+                | VK_DOWN
+                | VK_LEFT
+                | VK_RIGHT
+                | VK_DELETE
+                | VK_HOME
+                | VK_END
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_APPS
         )
     {
         // The install card has the keyboard focus: Space and Enter use the control and Esc
-        // leaves it. The other keys would act on the view behind the card, so they do nothing.
+        // leaves it. The keys that would act on the view behind the card (arrows, Delete,
+        // Home/End, Page Up/Down, the context-menu key) do nothing. Ctrl shortcuts, Tab, F5
+        // and F10 are global and pass through.
         match key {
             VK_RETURN | VK_SPACE => app.banner_activate(),
             VK_ESCAPE => app.banner_leave(),
@@ -1294,14 +1308,15 @@ pub fn capture(hwnd: HWND) {
 }
 
 /// Whether `hwnd` holds the mouse capture (a drag in progress).
-pub fn has_focus(hwnd: HWND) -> bool {
-    // SAFETY: GetFocus reads the focus of this UI thread.
-    unsafe { GetFocus() == hwnd }
-}
-
 pub fn has_capture(hwnd: HWND) -> bool {
     // SAFETY: GetCapture reads the capture of this UI thread.
     unsafe { GetCapture() == hwnd }
+}
+
+/// Whether `hwnd` itself (not one of its child edits) holds the keyboard focus.
+pub fn has_focus(hwnd: HWND) -> bool {
+    // SAFETY: GetFocus reads the focus of this UI thread.
+    unsafe { GetFocus() == hwnd }
 }
 
 pub fn release_capture(hwnd: HWND) {

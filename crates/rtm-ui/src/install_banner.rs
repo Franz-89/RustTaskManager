@@ -340,6 +340,13 @@ impl InstallBanner {
         self.current_focus().is_some()
     }
 
+    /// A command was executed: the ones that put the keyboard focus elsewhere drop the card's.
+    pub fn on_command(&mut self, command: &Command) {
+        if command_moves_focus_off_card(command) {
+            self.focus = None;
+        }
+    }
+
     pub fn clear_focus(&mut self) {
         self.focus = None;
     }
@@ -418,7 +425,13 @@ impl InstallBanner {
         }
     }
 
-    pub fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+    /// `focused`: the keyboard focus is really on the card (it draws the ring).
+    pub fn paint(
+        &self,
+        gfx: &mut Graphics,
+        context: &PaintContext<'_>,
+        focused: bool,
+    ) -> Result<()> {
         if !self.is_shown() {
             return Ok(());
         }
@@ -448,7 +461,7 @@ impl InstallBanner {
             )?;
             let hover = self.hover == Some(Hit::Toggle(toggle));
             gfx.toggle(switch, on, if on { 1.0 } else { 0.0 }, hover, true);
-            if gfx.keyboard_focus && self.current_focus() == Some(Hit::Toggle(toggle)) {
+            if focused && self.current_focus() == Some(Hit::Toggle(toggle)) {
                 gfx.focus_ring(switch, switch.height() / 2.0);
             }
         }
@@ -458,7 +471,7 @@ impl InstallBanner {
         ] {
             gfx.button(rect, self.hover == Some(hit));
             gfx.text(language.get(key), rect, TextStyle::Center, theme.text)?;
-            if gfx.keyboard_focus && self.current_focus() == Some(hit) {
+            if focused && self.current_focus() == Some(hit) {
                 gfx.focus_ring(rect, 8.0);
             }
         }
@@ -513,6 +526,21 @@ impl InstallBanner {
         ));
         rows
     }
+}
+
+/// The commands that put the keyboard focus on something other than the install card.
+fn command_moves_focus_off_card(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::FocusSearch
+            | Command::FocusTable
+            | Command::ClearSearch
+            | Command::SwitchTab(_)
+            | Command::OpenSettings
+            | Command::CloseSettings
+            | Command::ToggleCompactMode
+            | Command::OpenCommandPalette
+    )
 }
 
 #[cfg(test)]
@@ -662,6 +690,33 @@ mod tests {
         banner.focus_edge(false);
         assert!(!banner.focus_step(true));
         assert!(!banner.has_focus());
+    }
+
+    #[test]
+    fn focus_moving_commands_drop_the_card_focus_and_others_keep_it() {
+        use crate::commands::Navigation;
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        for command in [
+            Command::FocusSearch,
+            Command::FocusTable,
+            Command::ClearSearch,
+            Command::SwitchTab(crate::commands::Tab::Services),
+            Command::OpenSettings,
+            Command::CloseSettings,
+            Command::ToggleCompactMode,
+            Command::OpenCommandPalette,
+        ] {
+            banner.focus_edge(false);
+            banner.on_command(&command);
+            assert!(!banner.has_focus(), "{command:?}");
+        }
+        for command in [Command::SampleNow, Command::Navigate(Navigation::Down)] {
+            banner.focus_edge(false);
+            banner.on_command(&command);
+            assert!(banner.has_focus(), "{command:?}");
+        }
     }
 
     #[test]

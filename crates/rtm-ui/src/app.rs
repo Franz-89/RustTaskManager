@@ -607,6 +607,7 @@ impl App {
         self.chrome.palette_search =
             (self.palette.is_some() && !self.compact_mode).then(|| self.search.text());
         let compact_mode = self.compact_mode;
+        let banner_focus = self.banner_has_focus();
         let banner = self.banner_visible().then_some(&self.banner);
         let view: &dyn View = if compact_mode {
             &self.compact
@@ -630,7 +631,7 @@ impl App {
             graphics.frame(&self.theme, banded, |graphics| {
                 view.paint(graphics, &context)?;
                 if let Some(banner) = banner {
-                    banner.paint(graphics, &context)?;
+                    banner.paint(graphics, &context, banner_focus)?;
                 }
                 if !compact_mode {
                     self.chrome.paint(graphics, &context, &status)?;
@@ -1270,6 +1271,19 @@ impl App {
     }
 
     pub fn mouse(&mut self, event: MouseEvent) {
+        // A click never leaves the keyboard focus on the card: it acts and lets go.
+        let had_card_focus = matches!(event, MouseEvent::Down(..)) && self.banner.has_focus();
+        if had_card_focus {
+            self.banner.clear_focus();
+        }
+        self.mouse_event(event);
+        if had_card_focus {
+            self.request_paint();
+            self.sync_uia(false);
+        }
+    }
+
+    fn mouse_event(&mut self, event: MouseEvent) {
         if self.actions.picking {
             return;
         }
@@ -1277,10 +1291,6 @@ impl App {
         if matches!(event, MouseEvent::Down(..)) && self.keyboard_focus {
             self.keyboard_focus = false;
             self.request_paint();
-        }
-        if matches!(event, MouseEvent::Down(..)) {
-            // A click never leaves the keyboard focus on the card: it acts and lets go.
-            self.drop_banner_focus();
         }
         if let Some(palette) = &mut self.palette {
             if let MouseEvent::Down(point, _) = event {
@@ -1782,6 +1792,7 @@ impl App {
             true
         } else if !self.search_has_focus() && backward {
             self.banner.focus_edge(true);
+            window::focus(self.hwnd);
             true
         } else {
             false
@@ -1817,8 +1828,11 @@ impl App {
     }
 
     fn run_command(&mut self, command: Command) {
-        if command_moves_focus_off_card(&command) {
-            self.drop_banner_focus();
+        let had_card_focus = self.banner.has_focus();
+        self.banner.on_command(&command);
+        if had_card_focus && !self.banner.has_focus() {
+            self.request_paint();
+            self.sync_uia(false);
         }
         match command {
             Command::OpenSettings => {
@@ -2295,6 +2309,10 @@ impl App {
         let mut changed = false;
         let mut visible_changed = false;
         for action in actions {
+            if !matches!(action, UiaAction::FocusSetting(id) if id.is_offer()) {
+                // Every other action moves or uses something else: the card gives up the focus.
+                self.drop_banner_focus();
+            }
             match action {
                 UiaAction::SelectTab(tab) => {
                     self.execute(Command::SwitchTab(tab));
@@ -2766,42 +2784,5 @@ fn log_frame(path: &std::path::Path, tab: Tab, elapsed: std::time::Duration) {
         .open(path)
     {
         let _ = writeln!(file, "{tab:?} {}", elapsed.as_micros());
-    }
-}
-
-/// The commands that put the keyboard focus on something other than the install card.
-fn command_moves_focus_off_card(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::FocusSearch
-            | Command::FocusTable
-            | Command::ClearSearch
-            | Command::SwitchTab(_)
-            | Command::OpenSettings
-            | Command::CloseSettings
-            | Command::ToggleCompactMode
-            | Command::OpenCommandPalette
-    )
-}
-
-#[cfg(test)]
-mod banner_focus_tests {
-    use super::*;
-
-    #[test]
-    fn every_focus_moving_command_drops_the_card_focus() {
-        for command in [
-            Command::FocusSearch,
-            Command::FocusTable,
-            Command::ClearSearch,
-            Command::SwitchTab(Tab::Services),
-            Command::OpenSettings,
-            Command::CloseSettings,
-            Command::ToggleCompactMode,
-            Command::OpenCommandPalette,
-        ] {
-            assert!(command_moves_focus_off_card(&command), "{command:?}");
-        }
-        assert!(!command_moves_focus_off_card(&Command::SampleNow));
     }
 }

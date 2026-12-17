@@ -1912,20 +1912,17 @@ pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool
         diff.pane_structure_changed = true;
     }
 
-    // The rows keep their order between two trees of the same page: pair them by position.
-    let rows = |tree: &UiaTree| -> Vec<UiaSettingRow> {
-        tree.settings
-            .rows
-            .iter()
-            .chain(&tree.banner)
-            .cloned()
-            .collect()
-    };
-    let (old_rows, new_rows) = (rows(old), rows(new));
-    for (old_row, new_row) in old_rows.iter().zip(&new_rows) {
-        if old_row.id != new_row.id {
+    let old_rows: std::collections::HashMap<SettingId, &UiaSettingRow> = old
+        .settings
+        .rows
+        .iter()
+        .chain(&old.banner)
+        .map(|row| (row.id, row))
+        .collect();
+    for new_row in new.settings.rows.iter().chain(&new.banner) {
+        let Some(old_row) = old_rows.get(&new_row.id) else {
             continue;
-        }
+        };
         match (&old_row.kind, &new_row.kind) {
             (UiaSettingKind::Toggle(was), UiaSettingKind::Toggle(now)) if was != now => {
                 diff.toggle_changes.push((new_row.id, *now));
@@ -2700,6 +2697,30 @@ mod tests {
         // Nothing changed: nothing raised.
         let same = diff_trees(&old, &old, true);
         assert!(same.toggle_changes.is_empty() && same.segment_selected.is_empty());
+    }
+
+    #[test]
+    fn a_shifting_row_list_does_not_hide_a_toggle_change() {
+        let old = settings_tree();
+        let mut new = old.clone();
+        // A row appears at the top (the list shifts) and a switch flips in the same sync.
+        let first = new.settings.rows.remove(0);
+        new.settings.rows.push(first);
+        let flipped = new
+            .settings
+            .rows
+            .iter_mut()
+            .find(|row| row.id == SettingId::AlwaysOnTop)
+            .unwrap();
+        let UiaSettingKind::Toggle(on) = &mut flipped.kind else {
+            panic!("always on top is a switch");
+        };
+        *on = !*on;
+        let now = *on;
+        assert_eq!(
+            diff_trees(&old, &new, true).toggle_changes,
+            vec![(SettingId::AlwaysOnTop, now)]
+        );
     }
 
     #[test]
