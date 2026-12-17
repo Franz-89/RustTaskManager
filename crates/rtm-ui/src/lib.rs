@@ -36,4 +36,5 @@ mod vt_worker;
 mod who;
 mod window;
 
+pub use integration::tray::render_icon_rgba;
 pub use window::run;

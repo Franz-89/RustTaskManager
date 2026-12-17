@@ -401,6 +401,62 @@ pub fn open_tray_menu(hwnd: HWND, always_on_top: bool, language: Language) -> Op
     }
 }
 
+/// Renders the application icon artwork at `size` x `size` pixels as `0xAARRGGBB` words in
+/// row-major, top-down order: the tray's framed CPU bar graph with a fixed rising load.
+///
+/// `dark` selects the tray's dark panel (for a dark taskbar); the executable icon uses the
+/// light variant so it also reads on light backgrounds.
+pub fn render_icon_rgba(size: u32, dark: bool) -> Vec<u32> {
+    const LOAD: [f32; TRAY_SAMPLES] = [
+        20.0, 35.0, 28.0, 45.0, 40.0, 58.0, 52.0, 66.0, 60.0, 78.0, 72.0, 92.0,
+    ];
+    let (background, border, bar) = if dark {
+        (BG_RGBA, BORDER_RGBA, Color::rgb(0x2ecc71))
+    } else {
+        (
+            [0xf3, 0xf3, 0xf5, 0xff],
+            [0x7a, 0x7c, 0x86, 0xff],
+            Color::rgb(0x0067c0),
+        )
+    };
+    let pack = |[r, g, b, a]: [u8; 4]| u32::from_be_bytes([a, r, g, b]);
+    let size = size.max(1) as usize;
+    let mut pixels = vec![pack(background); size * size];
+    // The 16 px artwork has a 1 px frame and a 1 px gap; scale both with the icon.
+    let frame = (size / 16).max(1);
+    let inner_left = frame * 2;
+    let inner_top = frame * 2;
+    let inner_bottom = size.saturating_sub(frame * 2);
+    let inner_width = inner_bottom.saturating_sub(inner_left);
+    let inner_height = inner_bottom.saturating_sub(inner_top);
+    for y in 0..size {
+        for x in 0..size {
+            if x < frame || y < frame || x >= size - frame || y >= size - frame {
+                pixels[y * size + x] = pack(border);
+            }
+        }
+    }
+    for (index, &pct) in LOAD.iter().enumerate() {
+        let color = if pct >= 90.0 {
+            HIGH_COLOR
+        } else if pct >= 75.0 {
+            WARN_COLOR
+        } else {
+            bar
+        };
+        let [r, g, b, _] = color.0.to_be_bytes();
+        let left = inner_left + index * inner_width / TRAY_SAMPLES;
+        let right = inner_left + (index + 1) * inner_width / TRAY_SAMPLES;
+        let height = ((pct / 100.0) * inner_height as f32).round() as usize;
+        for y in inner_bottom.saturating_sub(height)..inner_bottom {
+            for x in left..right {
+                pixels[y * size + x] = pack([r, g, b, 0xff]);
+            }
+        }
+    }
+    pixels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +496,18 @@ mod tests {
         );
         assert_eq!(pixel_at(&pixels, 12, 8), [bb, bg, br, 0xff]);
         assert_eq!(pixel_at(&pixels, 12, 13), [bb, bg, br, 0xff]);
+    }
+
+    #[test]
+    fn icon_artwork_is_framed_and_fully_opaque_at_every_size() {
+        for size in [16u32, 24, 32, 48, 256] {
+            let pixels = render_icon_rgba(size, false);
+            assert_eq!(pixels.len(), (size * size) as usize);
+            assert!(pixels.iter().all(|&p| p >> 24 == 0xff));
+            let border = pixels[0];
+            assert_eq!(pixels[(size * size - 1) as usize], border);
+            assert_ne!(pixels[((size / 2) * size + size / 2) as usize], border);
+        }
     }
 
     #[test]
