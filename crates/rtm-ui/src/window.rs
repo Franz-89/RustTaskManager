@@ -420,7 +420,7 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     }
     if app.banner_has_focus()
         && !ctrl
-        && matches!(
+        && (matches!(
             key,
             VK_RETURN
                 | VK_SPACE
@@ -435,12 +435,12 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
                 | VK_PRIOR
                 | VK_NEXT
                 | VK_APPS
-        )
+        ) || (key == VK_F10 && shift))
     {
         // The install card has the keyboard focus: Space and Enter use the control and Esc
         // leaves it. The keys that would act on the view behind the card (arrows, Delete,
-        // Home/End, Page Up/Down, the context-menu key) do nothing. Ctrl shortcuts, Tab, F5
-        // and F10 are global and pass through.
+        // Home/End, Page Up/Down, the context-menu key and Shift+F10) do nothing. Ctrl
+        // shortcuts, Tab, F5 and F10 alone (the menu bar) are global and pass through.
         match key {
             VK_RETURN | VK_SPACE => app.banner_activate(),
             VK_ESCAPE => app.banner_leave(),
