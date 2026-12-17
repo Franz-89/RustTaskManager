@@ -181,43 +181,75 @@ pub fn placement(anchor: Rect, size: (f32, f32), bounds: Rect, gap: f32) -> Rect
     Rect::new(left, top, left + width, top + height)
 }
 
+/// The wrapped title and body of a tooltip, and the width of its widest line.
+#[derive(Debug, PartialEq)]
+struct TooltipText {
+    title: Vec<String>,
+    body: Vec<String>,
+    widest: f32,
+}
+
+impl TooltipText {
+    /// Wraps the title and the body to `width`; `measure` gives the width of a line in a style.
+    fn wrap(
+        title: &str,
+        body: &str,
+        width: f32,
+        mut measure: impl FnMut(&str, TextStyle) -> Result<f32>,
+    ) -> Result<Self> {
+        let title = wrap_lines(title, width, |s| measure(s, TextStyle::Header))?;
+        let body = wrap_lines(body, width, |s| measure(s, TextStyle::Body))?;
+        let mut widest = 0.0_f32;
+        for line in &title {
+            widest = widest.max(measure(line, TextStyle::Header)?);
+        }
+        for line in &body {
+            widest = widest.max(measure(line, TextStyle::Body)?);
+        }
+        Ok(Self {
+            title,
+            body,
+            widest,
+        })
+    }
+
+    fn height(&self) -> f32 {
+        LINE * (self.title.len() + self.body.len()) as f32 + 2.0 * PAD
+    }
+}
+
 pub fn paint_tooltip(
     gfx: &mut Graphics,
     context: &PaintContext<'_>,
     target: HelpTarget,
     bounds: Rect,
 ) -> Result<()> {
-    let (title, body) = (
+    let text_width = MAX_WIDTH - 2.0 * PAD;
+    let text = TooltipText::wrap(
         context.language.get(target.title),
         context.language.get(target.body),
-    );
-    let text_width = MAX_WIDTH - 2.0 * PAD;
-    let lines = wrap_lines(body, text_width, |s| gfx.measure(s, TextStyle::Body))?;
-    let mut widest = gfx.measure(title, TextStyle::Header)?;
-    for line in &lines {
-        widest = widest.max(gfx.measure(line, TextStyle::Body)?);
-    }
-    let width = (widest.min(text_width) + 2.0 * PAD).ceil();
-    let height = LINE * (1 + lines.len()) as f32 + 2.0 * PAD;
-    let rect = placement(target.anchor, (width, height), bounds, GAP);
+        text_width,
+        |s, style| gfx.measure(s, style),
+    )?;
+    let width = (text.widest.min(text_width) + 2.0 * PAD).ceil();
+    let rect = placement(target.anchor, (width, text.height()), bounds, GAP);
     let theme = context.theme;
     gfx.glass(rect, RADIUS, Glass::Floating);
     let left = rect.left + PAD;
     let mut y = rect.top + PAD;
-    gfx.text(
-        title,
-        Rect::new(left, y, left + text_width, y + LINE),
-        TextStyle::Header,
-        theme.text,
-    )?;
-    for line in &lines {
-        y += LINE;
-        gfx.text(
-            line,
-            Rect::new(left, y, left + text_width, y + LINE),
-            TextStyle::Body,
-            theme.secondary,
-        )?;
+    for (lines, style, color) in [
+        (&text.title, TextStyle::Header, theme.text),
+        (&text.body, TextStyle::Body, theme.secondary),
+    ] {
+        for line in lines {
+            gfx.text(
+                line,
+                Rect::new(left, y, left + text_width, y + LINE),
+                style,
+                color,
+            )?;
+            y += LINE;
+        }
     }
     Ok(())
 }
@@ -284,6 +316,46 @@ mod tests {
         assert!(tip.fire());
         assert_eq!(tip.visible(), Some(target(0.0)));
         assert!(tip.hide());
+    }
+
+    #[test]
+    fn hide_cancels_pending_and_visible_tooltips() {
+        let mut tip = Tooltip::default();
+        // Pending only: nothing to repaint, but the target is gone and the timer must not show it.
+        tip.hover(Some(target(0.0)));
+        assert!(!tip.hide());
+        assert!(!tip.fire());
+        // Visible: the repaint is requested and a later hover starts the delay again.
+        tip.hover(Some(target(0.0)));
+        tip.fire();
+        assert!(tip.hide());
+        assert_eq!(tip.visible(), None);
+        assert_eq!(tip.hover(Some(target(0.0))), TooltipAction::StartTimer);
+    }
+
+    /// Ten DIPs per character, whatever the style.
+    fn ten_per_char(s: &str, _: TextStyle) -> Result<f32> {
+        Ok(s.chars().count() as f32 * 10.0)
+    }
+
+    #[test]
+    fn a_long_title_wraps_and_the_card_grows_to_fit() {
+        let short = TooltipText::wrap("Title", "body", 100.0, ten_per_char).unwrap();
+        assert_eq!(short.title, ["Title"]);
+        assert_eq!(short.height(), LINE * 2.0 + 2.0 * PAD);
+        let long = TooltipText::wrap("A very long title", "body", 100.0, ten_per_char).unwrap();
+        assert!(long.title.len() > 1);
+        assert!(
+            long.title
+                .iter()
+                .all(|line| line.len() as f32 * 10.0 <= 100.0)
+        );
+        assert_eq!(
+            long.height(),
+            LINE * (long.title.len() + 1) as f32 + 2.0 * PAD
+        );
+        assert!(long.height() > short.height());
+        assert!(long.widest <= 100.0);
     }
 
     #[test]

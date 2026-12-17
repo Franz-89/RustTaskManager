@@ -470,7 +470,8 @@ impl NetColumn {
     pub fn help(self) -> Option<Key> {
         match self {
             Self::Protocol => Some(Key::HelpNetProtocol),
-            Self::LocalPort | Self::RemotePort => Some(Key::HelpNetLocalPort),
+            Self::LocalPort => Some(Key::HelpNetLocalPort),
+            Self::RemotePort => Some(Key::HelpNetRemotePort),
             Self::State => Some(Key::HelpNetState),
             _ => None,
         }
@@ -620,6 +621,12 @@ mod tests {
     use super::*;
     use rtm_core::security::VtStats;
     use std::{net::IpAddr, path::PathBuf, time::Duration};
+
+    #[test]
+    fn each_port_column_has_its_own_help() {
+        assert_eq!(NetColumn::LocalPort.help(), Some(Key::HelpNetLocalPort));
+        assert_eq!(NetColumn::RemotePort.help(), Some(Key::HelpNetRemotePort));
+    }
 
     fn addr(ip: &str, port: u16) -> SocketAddr {
         SocketAddr::new(ip.parse::<IpAddr>().expect("valid test address"), port)

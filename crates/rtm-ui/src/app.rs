@@ -137,6 +137,10 @@ pub(crate) struct App {
     tooltip: Tooltip,
     /// A mouse button is held (a press or a drag): no tooltips meanwhile.
     buttons_held: bool,
+    /// Where the pointer was last seen over the window, for re-tracking after a scroll.
+    hover_point: Option<Point>,
+    /// A wheel scroll moved the content: hover tracking runs again once it is painted.
+    retrack_hover: bool,
     pending_menu: Option<PendingMenu>,
     pending_dialog: Option<PendingDialog>,
     actions: actions_ui::State,
@@ -289,6 +293,8 @@ impl App {
             hover_gear: false,
             tooltip: Tooltip::default(),
             buttons_held: false,
+            hover_point: None,
+            retrack_hover: false,
             pending_menu: None,
             pending_dialog: None,
             actions,
@@ -375,6 +381,9 @@ impl App {
         self.port_edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
         self.handles.edit.place(self.diagnosis.drop_rect(), dpi);
+        self.handles
+            .edit
+            .set_cue(self.language.get(self.diagnosis.drop_cue()));
         self.handles
             .edit
             .set_visible(!self.compact_mode && self.tab == Tab::Diagnosis);
@@ -529,6 +538,7 @@ impl App {
             return;
         }
         self.dirty = false;
+        let retrack = std::mem::take(&mut self.retrack_hover);
         let frame_log = frame_log_path();
         let started = frame_log.map(|_| std::time::Instant::now());
         let result = self.draw();
@@ -545,6 +555,9 @@ impl App {
             } else {
                 eprintln!("{error}");
             }
+        } else if retrack && let Some(point) = self.hover_point {
+            // The scrolled content (and its info badges) is on screen now: track it again.
+            self.mouse(MouseEvent::Move(point));
         }
     }
 
@@ -1211,6 +1224,10 @@ impl App {
     /// The hover delay elapsed.
     pub(crate) fn fire_tooltip(&mut self) {
         window::tooltip_timer(self.hwnd, false);
+        if self.geometry.minimized || self.hidden_to_tray {
+            self.hide_tooltip();
+            return;
+        }
         if self.tooltip.fire() {
             self.request_paint();
         }
@@ -1223,9 +1240,18 @@ impl App {
 
     fn track_tooltip(&mut self, event: MouseEvent) {
         let MouseEvent::Move(point) = event else {
+            self.hover_point = match event {
+                MouseEvent::Leave => None,
+                MouseEvent::Wheel { .. } => {
+                    self.retrack_hover = true;
+                    self.hover_point
+                }
+                _ => self.hover_point,
+            };
             self.hide_tooltip();
             return;
         };
+        self.hover_point = Some(point);
         let target = tooltip::hover_target(self.help_at(point), self.buttons_held);
         let was_visible = self.tooltip.visible().is_some();
         match self.tooltip.hover(target) {

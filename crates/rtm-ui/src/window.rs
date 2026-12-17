@@ -59,6 +59,8 @@ const SHOW_TRAY_MENU: u32 = WM_APP + 12;
 const RUN_DIALOG: u32 = WM_APP + 13;
 const WHO_RESULT: u32 = WM_APP + 14;
 const HANDLE_CLOSED: u32 = WM_APP + 15;
+/// Retries a tooltip hide that arrived while the app was borrowed.
+const HIDE_TOOLTIP: u32 = WM_APP + 16;
 /// Sent with `WM_DROPFILES` by Explorer; both must pass UIPI for an elevated window.
 const WM_COPYGLOBALDATA: u32 = 0x0049;
 pub(crate) const UIA_ACTION: u32 = WM_APP + 30;
@@ -544,7 +546,7 @@ extern "system" fn window_proc(
         }
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED as usize {
-                with_app(hwnd, App::hide_tooltip);
+                hide_tooltip(hwnd);
             }
             if wparam == SIZE_MINIMIZED as usize && WINDOW_MINIMIZE_TO_TRAY.get() {
                 post(hwnd, HIDE_TO_TRAY);
@@ -746,6 +748,10 @@ extern "system" fn window_proc(
             with_app(hwnd, App::hide_to_tray);
             return 0;
         }
+        HIDE_TOOLTIP => {
+            hide_tooltip(hwnd);
+            return 0;
+        }
         TRAY_CALLBACK => {
             let event = (lparam & 0xffff) as u32;
             match event {
@@ -849,7 +855,7 @@ extern "system" fn window_proc(
         }
         WM_ACTIVATE => {
             if (wparam & 0xffff) as u32 == WA_INACTIVE {
-                with_app(hwnd, App::hide_tooltip);
+                hide_tooltip(hwnd);
             }
         }
         WM_SETFOCUS => {
@@ -1201,6 +1207,15 @@ pub fn screen_to_client(hwnd: HWND, mut point: POINT, dpi: Dpi) -> Point {
     }
 }
 
+/// Drops the tooltip. The delay timer is cancelled at once; when the app is borrowed (a
+/// reentrant message) the rest is retried from the queue instead of being lost.
+fn hide_tooltip(hwnd: HWND) {
+    tooltip_timer(hwnd, false);
+    if with_app(hwnd, App::hide_tooltip).is_none() {
+        post(hwnd, HIDE_TOOLTIP);
+    }
+}
+
 fn post(hwnd: HWND, message: u32) {
     // SAFETY: PostMessageW only queues integer parameters and fails harmlessly
     // if the HWND is being destroyed.
@@ -1390,6 +1405,7 @@ pub struct SearchEdit {
     font: HFONT,
     font_dpi: Option<Dpi>,
     variable_font: bool,
+    cue: String,
 }
 
 impl SearchEdit {
@@ -1433,7 +1449,19 @@ impl SearchEdit {
         Ok(edit)
     }
 
+    /// Changes the grey hint shown while the field is empty.
+    pub fn set_cue(&mut self, cue: &str) {
+        if self.cue == cue {
+            return;
+        }
+        cue.clone_into(&mut self.cue);
+        let cue = wide(cue);
+        // SAFETY: The edit is live and terminated text is copied during the synchronous call.
+        unsafe { SendMessageW(self.hwnd, EM_SETCUEBANNER, 1, cue.as_ptr() as LPARAM) };
+    }
+
     fn with_cue(parent: HWND, id: usize, cue: &str) -> Result<Self> {
+        let text = cue.to_owned();
         let cue = wide(cue);
         // SAFETY: The parent is live, both strings are terminated, and the edit control
         // copies the cue during the synchronous SendMessageW call.
@@ -1463,6 +1491,7 @@ impl SearchEdit {
                 font: null_mut(),
                 font_dpi: None,
                 variable_font: false,
+                cue: text,
             })
         }
     }
