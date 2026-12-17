@@ -9,15 +9,18 @@ mod variant;
 
 pub(crate) use tree::{
     NodeId, RowId, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaListButton, UiaListRow, UiaPane,
-    UiaPaneItem, UiaPaneList, UiaPaneTab, UiaResourceItem, UiaRow, UiaRowSummary, UiaTree,
-    clip_rect,
+    UiaPaneItem, UiaPaneList, UiaPaneTab, UiaResourceItem, UiaRow, UiaRowSummary, UiaSegment,
+    UiaSettingKind, UiaSettingNav, UiaSettingRow, UiaSettings, UiaTree, clip_rect,
 };
 
 use crate::{
     commands::Tab,
     metrics::{Dpi, Point},
     view_model::{Column, Mode},
-    views::diagnosis::ButtonKind,
+    views::{
+        diagnosis::ButtonKind,
+        settings::{Section as SettingsSection, SettingId},
+    },
     window,
 };
 use rtm_core::model::ProcessKey;
@@ -64,6 +67,16 @@ pub(crate) enum UiaAction {
     SortBy(Column),
     OpenOverflow,
     OpenSettings,
+    /// The Back button of the Settings page.
+    CloseSettings,
+    /// Go to a section of the Settings page.
+    SelectSettingsSection(SettingsSection),
+    /// Flip a toggle row of the Settings page.
+    Toggle(SettingId),
+    /// Press a button row of the Settings page.
+    InvokeSetting(SettingId),
+    /// Choose a segment of a choice row of the Settings page.
+    SelectSettingSegment(SettingId, u8),
     SelectRow(ProcessKey),
     AddRowSelection(ProcessKey),
     RemoveRowSelection(ProcessKey),

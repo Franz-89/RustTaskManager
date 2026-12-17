@@ -11,6 +11,7 @@ use crate::{
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
     theme::ThemePreference,
+    uia::{UiaSegment, UiaSettingKind, UiaSettingNav, UiaSettingRow, UiaSettings, clip_rect},
 };
 use rtm_core::model::{ProcessKey, Snapshot};
 use std::{sync::Arc, time::Instant};
@@ -802,6 +803,86 @@ impl SettingsView {
         let t = (start.elapsed().as_secs_f32() * 1000.0 / TOGGLE_MS).min(1.0);
         let eased = 1.0 - (1.0 - t).powi(3);
         if on { eased } else { 1.0 - eased }
+    }
+
+    /// The page for UI Automation: the Back button, the sections and every row's control, the
+    /// rows clipped to the part of the page that is visible.
+    pub(crate) fn uia(&self, language: Language) -> UiaSettings {
+        let viewport = self.page.viewport;
+        let nav = self
+            .page
+            .nav
+            .iter()
+            .map(|&(section, rect)| UiaSettingNav {
+                section,
+                name: language.get(section.title()).to_owned(),
+                rect,
+                selected: self.selected == section,
+                focused: self.nav_focus == Some(section),
+            })
+            .collect();
+        let rows = self
+            .page
+            .cards
+            .iter()
+            .flat_map(|card| &card.rows)
+            .map(|row| {
+                let (title, description) = row_keys(row.id);
+                let mut name = language.get(title).to_owned();
+                let kind = match control_for(row.id, &self.state) {
+                    Control::Toggle(on) => UiaSettingKind::Toggle(on),
+                    Control::Button(_) => UiaSettingKind::Button,
+                    Control::Segments(keys, chosen) => UiaSettingKind::Choice(
+                        segment_rects(row.control, keys.len())
+                            .into_iter()
+                            .zip(keys)
+                            .enumerate()
+                            .map(|(index, (rect, &key))| UiaSegment {
+                                name: language.get(key).to_owned(),
+                                rect: clip_rect(rect, viewport),
+                                selected: index == chosen,
+                            })
+                            .collect(),
+                    ),
+                    Control::Status => {
+                        let text = status_text(row.id, &self.state, language);
+                        if !text.is_empty() {
+                            name = format!("{name}: {text}");
+                        }
+                        UiaSettingKind::Status
+                    }
+                };
+                UiaSettingRow {
+                    id: row.id,
+                    name,
+                    help: language.get(description).to_owned(),
+                    kind,
+                    rect: clip_rect(row.control, viewport),
+                    enabled: is_enabled(row.id, &self.state),
+                    focused: self.focus == Some(row.id),
+                }
+            })
+            .collect();
+        UiaSettings {
+            back: self.back,
+            nav,
+            rows,
+        }
+    }
+
+    /// The command that using the control of `id` runs (`segment` is the chosen segment of a
+    /// choice row). `None` for a row that only informs, or while its control is unavailable.
+    pub(crate) fn command_for(&self, id: SettingId, segment: Option<usize>) -> Option<Command> {
+        is_enabled(id, &self.state)
+            .then(|| activation(id, segment))
+            .flatten()
+    }
+
+    /// Scrolls to the card of `section`, as clicking it in the navigation does.
+    pub(crate) fn open_section(&mut self, section: Section) {
+        self.nav_focus = Some(section);
+        self.focus = None;
+        self.go_to_section(section);
     }
 
     fn row(&self, id: SettingId) -> Option<&RowLayout> {

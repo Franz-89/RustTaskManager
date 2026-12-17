@@ -27,16 +27,18 @@ use windows::Win32::{
     },
     UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
-        IUIAutomationGridItemPattern, IUIAutomationGridPattern, IUIAutomationItemContainerPattern,
-        IUIAutomationSelectionItemPattern, IUIAutomationTableItemPattern,
-        IUIAutomationTablePattern, IUIAutomationVirtualizedItemPattern, TreeScope_Descendants,
-        UIA_ButtonControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-        UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GridItemPatternId,
-        UIA_GridPatternId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+        IUIAutomationGridItemPattern, IUIAutomationGridPattern, IUIAutomationInvokePattern,
+        IUIAutomationItemContainerPattern, IUIAutomationSelectionItemPattern,
+        IUIAutomationTableItemPattern, IUIAutomationTablePattern, IUIAutomationTogglePattern,
+        IUIAutomationVirtualizedItemPattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
+        UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_EditControlTypeId,
+        UIA_ExpandCollapsePatternId, UIA_GridItemPatternId, UIA_GridPatternId,
+        UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_InvokePatternId,
         UIA_ItemContainerPatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-        UIA_PROPERTY_ID, UIA_SelectionItemPatternId, UIA_StatusBarControlTypeId,
-        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableItemPatternId, UIA_TablePatternId,
-        UIA_TextControlTypeId, UIA_VirtualizedItemPatternId,
+        UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
+        UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+        UIA_TableItemPatternId, UIA_TablePatternId, UIA_TextControlTypeId, UIA_TogglePatternId,
+        UIA_VirtualizedItemPatternId,
     },
 };
 use windows_core::Result;
@@ -508,6 +510,7 @@ fn run_verification() -> Result<()> {
         thread::sleep(Duration::from_millis(200));
 
         verify_details_pane(&uia, &root, hwnd, pid, &data_items)?;
+        verify_settings_page(&uia, &root)?;
 
         println!("UIA verification PASSED!");
         Ok(())
@@ -656,6 +659,135 @@ fn verify_details_pane(
     assert!(
         find("DetailsField_")?.is_empty(),
         "General fields leave the tree on the Modules tab"
+    );
+    Ok(())
+}
+
+/// Finds the elements whose automation id starts with `prefix`, with their name and type.
+fn find_by_id(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    prefix: &str,
+) -> Result<Vec<(String, i32, IUIAutomationElement)>> {
+    let mut found = Vec::new();
+    for el in find_all_descendants(uia, root)? {
+        // SAFETY: Valid UIA element returned by FindAll.
+        let (id, name, ct) = unsafe {
+            (
+                bstr_string(&el.CurrentAutomationId()?),
+                bstr_string(&el.CurrentName()?),
+                el.CurrentControlType()?.0,
+            )
+        };
+        if id.starts_with(prefix) {
+            found.push((name, ct, el));
+        }
+    }
+    Ok(found)
+}
+
+/// The one element with exactly this automation id.
+fn find_exact(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    automation_id: &str,
+) -> Result<IUIAutomationElement> {
+    for el in find_all_descendants(uia, root)? {
+        // SAFETY: Valid UIA element returned by FindAll.
+        if unsafe { bstr_string(&el.CurrentAutomationId()?) } == automation_id {
+            return Ok(el);
+        }
+    }
+    panic!("no element with automation id {automation_id:?}");
+}
+
+/// Opens the Settings page through the gear's Invoke pattern and checks its sections, the
+/// Toggle pattern, the help text and the theme choice; then leaves through the Back button.
+fn verify_settings_page(uia: &IUIAutomation, root: &IUIAutomationElement) -> Result<()> {
+    let gear = find_exact(uia, root, "SettingsButton")?;
+    // SAFETY: The gear supports the Invoke pattern.
+    unsafe {
+        let invoke: IUIAutomationInvokePattern = gear.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        invoke.Invoke()?;
+    }
+    thread::sleep(Duration::from_millis(600));
+
+    let nav = find_by_id(uia, root, "SettingsNav_")?;
+    let nav_names: Vec<&str> = nav.iter().map(|(n, _, _)| n.as_str()).collect();
+    println!("Settings sections: {nav_names:?}");
+    assert_eq!(nav.len(), 6, "six sections in the navigation");
+    assert!(
+        nav.iter()
+            .all(|(_, ct, _)| *ct == UIA_ListItemControlTypeId.0)
+    );
+    // SAFETY: Navigation items support the SelectionItem pattern.
+    unsafe {
+        let item: IUIAutomationSelectionItemPattern =
+            nav[0].2.GetCurrentPatternAs(UIA_SelectionItemPatternId)?;
+        assert!(
+            item.CurrentIsSelected()?.as_bool(),
+            "first section starts selected"
+        );
+    }
+
+    let toggle_el = find_exact(uia, root, "Setting_AlwaysOnTop")?;
+    // SAFETY: A toggle row supports the Toggle pattern and has a help text.
+    unsafe {
+        assert_eq!(toggle_el.CurrentControlType()?, UIA_ButtonControlTypeId);
+        let help = bstr_string(&toggle_el.CurrentHelpText()?);
+        println!(
+            "AlwaysOnTop: name={:?} help={help:?}",
+            bstr_string(&toggle_el.CurrentName()?)
+        );
+        assert!(!help.trim().is_empty(), "AlwaysOnTop has a help text");
+        let toggle: IUIAutomationTogglePattern =
+            toggle_el.GetCurrentPatternAs(UIA_TogglePatternId)?;
+        let before = toggle.CurrentToggleState()?;
+        toggle.Toggle()?;
+        thread::sleep(Duration::from_millis(500));
+        let after = toggle.CurrentToggleState()?;
+        println!("AlwaysOnTop toggle: {} -> {}", before.0, after.0);
+        assert_ne!(before, after, "Toggle() changes the toggle state");
+        // Put it back as it was.
+        toggle.Toggle()?;
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(toggle.CurrentToggleState()?, before, "toggled back");
+    }
+
+    let themes = find_by_id(uia, root, "Setting_Theme_")?;
+    let theme_names: Vec<&str> = themes.iter().map(|(n, _, _)| n.as_str()).collect();
+    println!("Theme segments: {theme_names:?}");
+    assert_eq!(themes.len(), 3, "System, Light and Dark");
+    assert!(
+        themes
+            .iter()
+            .all(|(_, ct, _)| *ct == UIA_RadioButtonControlTypeId.0)
+    );
+    // SAFETY: Radio segments support the SelectionItem pattern.
+    unsafe {
+        let selected = themes
+            .iter()
+            .filter(|(_, _, el)| {
+                el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .and_then(|pattern| pattern.CurrentIsSelected())
+                .is_ok_and(|selected| selected.as_bool())
+            })
+            .count();
+        assert_eq!(selected, 1, "exactly one theme is selected");
+    }
+
+    let back = find_exact(uia, root, "SettingsBack")?;
+    // SAFETY: The Back button supports the Invoke pattern.
+    unsafe {
+        let invoke: IUIAutomationInvokePattern = back.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        invoke.Invoke()?;
+    }
+    thread::sleep(Duration::from_millis(600));
+    assert!(
+        find_by_id(uia, root, "SettingsNav_")?.is_empty(),
+        "Back leaves the Settings page"
     );
     Ok(())
 }

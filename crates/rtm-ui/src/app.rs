@@ -2188,6 +2188,25 @@ impl App {
                         self.execute(command);
                     }
                 }
+                UiaAction::CloseSettings => self.execute(Command::CloseSettings),
+                UiaAction::SelectSettingsSection(section) => {
+                    if self.tab == Tab::Settings {
+                        self.settings_view.open_section(section);
+                        changed = true;
+                    }
+                }
+                UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) => {
+                    if let Some(command) = self.settings_view.command_for(id, None) {
+                        self.execute(command);
+                    }
+                }
+                UiaAction::SelectSettingSegment(id, index) => {
+                    if let Some(command) =
+                        self.settings_view.command_for(id, Some(usize::from(index)))
+                    {
+                        self.execute(command);
+                    }
+                }
                 UiaAction::SelectPaneTab(tab) => self.execute(Command::DetailsSubTab(tab)),
                 UiaAction::InvokeBrowse => self.execute(Command::BrowseFile),
                 UiaAction::InvokeFindPort => self.execute(Command::QueryPort),
@@ -2464,7 +2483,7 @@ impl App {
                 tree.diag_browse_rect = self.diagnosis.browse_rect();
                 tree.diag_find_rect = self.diagnosis.find_rect();
             }
-            Tab::Settings => {}
+            Tab::Settings => tree.settings = self.settings_view.uia(self.language),
         }
 
         tree
