@@ -12,7 +12,7 @@ cargo xtask package --manifests-only            # only write them, from the zips
 cargo xtask package --manifests-only --version 0.1.0 --base-url https://example.org/releases/v0.1.0
 ```
 
-The command reads `target/package/RustTaskManager-<version>-x64.zip.sha256` and the arm64 one (both zips must exist: the ARM64 one comes from CI, download the release assets into `target/package`), and writes the filled manifests to `target/package/winget/<version>/`. The default URL is `https://github.com/Franz-89/RustTaskManager-releases/releases/download/v<version>/<zip name>`; use `--base-url` to change the folder.
+The command reads `target/package/RustTaskManager-<version>-x64.zip.sha256` and the arm64 one (both zips must exist: the ARM64 one comes from CI, download the release assets into `target/package`), and writes the filled manifests to `target/package/winget/<version>/`. The default URL is `https://github.com/Franz-89/RustTaskManager/releases/download/v<version>/<zip name>`; use `--base-url` to change the folder.
 
 ## Validate and test locally
 
@@ -24,7 +24,7 @@ winget install --manifest target\package\winget\<version>
 
 ## Submission to the community repository
 
-The release assets live in the public repository `Franz-89/RustTaskManager-releases` (the source repository is private), so `InstallerUrl` is downloadable without authentication and the manifests can be submitted to `microsoft/winget-pkgs` (for example with `wingetcreate submit` or a pull request). The repository name appears in `xtask/src/package.rs` (`RELEASES_REPO_URL`) and in `PackageUrl` / `LicenseUrl` of the locale manifest; the latter expects `LICENSE-MIT` on the `main` branch of the releases repository (see `docs/release.md`).
+The release assets live in the public source repository `Franz-89/RustTaskManager`, so `InstallerUrl` is downloadable without authentication and the manifests can be submitted to `microsoft/winget-pkgs` (for example with `wingetcreate submit` or a pull request). The repository name appears in `xtask/src/package.rs` (`RELEASES_REPO_URL`) and in `PackageUrl` / `LicenseUrl` of the locale manifest; the latter expects `LICENSE-MIT` on the `main` branch of the repository (see `docs/release.md`).
 
 The installer is a zip with a nested portable executable and the command alias `rtm` (`PortableCommandAlias: rtm`), so after `winget install Franz-89.RustTaskManager` the command `rtm` works from any terminal.
 

@@ -231,11 +231,11 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 
 - [x] Build ARM64 (compilazione incrociata sulla CI, verde; non provata su un dispositivo ARM64)
 - Firma del codice rinviata per decisione del proprietario (2026-12-16): nessuna firma per ora, il passo nel flusso di rilascio resta disattivato; al primo avvio SmartScreen mostra un avviso
-- [x] Repository pubblico solo per le release (`Franz-89/RustTaskManager-releases`, creato il 2026-12-16 con README e licenze): flusso di rilascio, controllo degli aggiornamenti e manifest winget puntano lì; il codice resta privato
-- [ ] Token `RELEASES_TOKEN` (fine-grained, solo Contents su quel repository) salvato nei secret del repository privato — lo crea il proprietario
+- [x] Le release si pubblicano nel repository sorgente `Franz-89/RustTaskManager`, reso pubblico il 2026-12-17, con il `GITHUB_TOKEN` integrato (il repository separato delle release non serve più): flusso di rilascio, controllo degli aggiornamenti e manifest winget puntano lì
+- Nessun token da creare: `RELEASES_TOKEN` non serve più, il flusso usa il `GITHUB_TOKEN` con `contents: write` solo nel job di pubblicazione
 - [ ] Prima release: `CHANGELOG.md`, versione in `Cargo.toml`, tag `vX.Y.Z`
 - [x] Pacchetto portabile `.zip` (`cargo xtask package`, flusso di rilascio sui tag `v*`) e modelli di manifest per winget; l'invio a winget richiede un repository pubblico
-- [x] Controllo degli aggiornamenti, solo se l'utente lo attiva (una volta al giorno sull'API delle release di GitHub; con il repository privato risponde 404, verificato dal vivo)
+- [x] Controllo degli aggiornamenti, solo se l'utente lo attiva (una volta al giorno sull'API delle release di GitHub; finché non esiste una release risponde 404)
 - [x] README con funzioni, requisiti e informativa sulla privacy
 
 ## Fase 7 — Aspetto ispirato al Liquid Glass

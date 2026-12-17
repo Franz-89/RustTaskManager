@@ -29,8 +29,8 @@ LICENSE-APACHE) and a .sha256 file next to it. <arch> is x64 or arm64.
   --manifests-only  Skip build and zip, only fill the winget manifests.
   --base-url <url>  Folder that will host the zips (default: the GitHub release of the tag).";
 
-/// Public repository that hosts the release assets (the source repository is private).
-const RELEASES_REPO_URL: &str = "https://github.com/Franz-89/RustTaskManager-releases";
+/// Repository that hosts the release assets (the public source repository).
+const RELEASES_REPO_URL: &str = "https://github.com/Franz-89/RustTaskManager";
 const PACKAGE_FILES: [&str; 4] = ["rtm.exe", "README.md", "LICENSE-MIT", "LICENSE-APACHE"];
 const WINGET_TEMPLATES: [&str; 3] = [
     "Franz-89.RustTaskManager.yaml",
