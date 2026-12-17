@@ -23,7 +23,7 @@ use crate::{
     settings::Settings,
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response, used_memory},
-    theme::Theme,
+    theme::{self, Theme},
     uia::{
         self, RowId, UiaAction, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaResourceItem, UiaRow,
         UiaRowSummary, UiaTree,
@@ -805,6 +805,7 @@ impl App {
         let settings = Settings {
             placement: self.placement,
             tab: self.tab,
+            theme: theme::preference(),
             mode: self.processes.state.mode,
             sort: self.processes.state.sort,
             columns: self.processes.state.columns.clone(),
@@ -1701,6 +1702,12 @@ impl App {
             Command::ToggleAlwaysOnTop => {
                 self.always_on_top = !self.always_on_top;
                 window::set_topmost(self.hwnd, self.always_on_top || self.compact_mode);
+            }
+            Command::SetTheme(preference) => {
+                theme::set_preference(preference);
+                self.on_setting_change();
+                self.schedule_save();
+                return;
             }
             Command::ToggleCompactMode => {
                 self.toggle_compact_mode();

@@ -14,7 +14,7 @@ use crate::{
     settings::{Placement, Settings},
     strings::{Key, Language, wide},
     table::{Modifiers, MouseEvent},
-    theme::Theme,
+    theme::{self, Theme},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -152,6 +152,8 @@ pub fn run() -> Result<()> {
 
     // SAFETY: The pseudo-handle refers to the current thread and is valid for SetThreadPriority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    let settings = Settings::load();
+    theme::set_preference(settings.theme);
     let theme = Theme::current();
     set_theme(theme);
     let language = Language::current();
@@ -159,7 +161,6 @@ pub fn run() -> Result<()> {
     let window = show_window(language, tray_start)?;
     theme.apply_title_bar(window.hwnd);
 
-    let settings = Settings::load();
     if !settings.compact_mode
         && let Some(placement) = settings.placement
     {

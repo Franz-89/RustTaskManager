@@ -1,4 +1,7 @@
-use crate::view_model::{Column, Mode};
+use crate::{
+    theme::ThemePreference,
+    view_model::{Column, Mode},
+};
 use rtm_core::model::ProcessKey;
 use std::time::Duration;
 
@@ -117,6 +120,7 @@ pub enum Command {
     RestartExplorer,
     RestartAsAdministrator,
     ToggleAlwaysOnTop,
+    SetTheme(ThemePreference),
     ToggleCompactMode,
     ToggleMinimizeToTray,
     ToggleReplaceTaskManager,

@@ -1,4 +1,11 @@
-use std::{mem::size_of, ptr::null_mut, sync::OnceLock};
+use std::{
+    mem::size_of,
+    ptr::null_mut,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 use windows_sys::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HWND},
@@ -81,6 +88,63 @@ pub struct Theme {
     pub graphs: [Color; 5],
 }
 
+/// The theme the user picked in the settings; `System` follows Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+static PREFERENCE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_preference(preference: ThemePreference) {
+    PREFERENCE.store(preference as u8, Ordering::Relaxed);
+}
+
+pub fn preference() -> ThemePreference {
+    match PREFERENCE.load(Ordering::Relaxed) {
+        1 => ThemePreference::Light,
+        2 => ThemePreference::Dark,
+        _ => ThemePreference::System,
+    }
+}
+
+pub fn system_prefers_dark() -> bool {
+    registry_dword(PERSONALIZE, w!("AppsUseLightTheme")) == Some(0)
+}
+
+const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+/// `RTM_THEME` wins over the user's choice, which wins over the system setting.
+fn resolve_dark(env: Option<bool>, preference: ThemePreference, system_dark: bool) -> bool {
+    env.unwrap_or(match preference {
+        ThemePreference::System => system_dark,
+        ThemePreference::Light => false,
+        ThemePreference::Dark => true,
+    })
+}
+
 impl Theme {
     pub fn current() -> Self {
         static OVERRIDES: OnceLock<(Option<bool>, bool)> = OnceLock::new();
@@ -94,17 +158,14 @@ impl Theme {
                 std::env::var("RTM_TRANSPARENCY").as_deref() == Ok("0"),
             )
         });
-        let personalize = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-        let dark = forced
-            .unwrap_or_else(|| registry_dword(personalize, w!("AppsUseLightTheme")) == Some(0));
+        let dark = resolve_dark(forced, preference(), system_prefers_dark());
         let accent = registry_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"))
             .map_or(Color::rgb(0x0067c0), |abgr| {
                 let [r, g, b, _] = abgr.to_le_bytes();
                 Color(u32::from_be_bytes([r, g, b, 255]))
             });
-        let mut theme = Self::new(dark, accent);
-        theme.transparent =
-            !opaque && registry_dword(personalize, w!("EnableTransparency")) != Some(0);
+        let transparent =
+            !opaque && registry_dword(PERSONALIZE, w!("EnableTransparency")) != Some(0);
         let mut hc = HIGHCONTRASTW {
             cbSize: size_of::<HIGHCONTRASTW>() as u32,
             ..Default::default()
@@ -115,16 +176,34 @@ impl Theme {
             SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0);
             SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut motion).cast(), 0);
         }
-        theme.motion = motion != 0;
-        if hc.dwFlags & HCF_HIGHCONTRASTON != 0 {
+        let high_contrast = (hc.dwFlags & HCF_HIGHCONTRASTON != 0).then(|| {
             let system = |index| {
                 // SAFETY: GetSysColor takes a system color index and returns a COLORREF.
                 let [r, g, b, _] = unsafe { GetSysColor(index) }.to_le_bytes();
                 Color(u32::from_be_bytes([r, g, b, 255]))
             };
-            let bg = system(COLOR_WINDOW);
-            let fg = system(COLOR_WINDOWTEXT);
-            let highlight = system(COLOR_HIGHLIGHT);
+            [
+                system(COLOR_WINDOW),
+                system(COLOR_WINDOWTEXT),
+                system(COLOR_HIGHLIGHT),
+            ]
+        });
+        Self::build(dark, accent, transparent, motion != 0, high_contrast)
+    }
+
+    /// Pure theme construction; `high_contrast` is `[window, text, highlight]` when Windows
+    /// high contrast is on, and then wins over the chosen light or dark theme.
+    fn build(
+        dark: bool,
+        accent: Color,
+        transparent: bool,
+        motion: bool,
+        high_contrast: Option<[Color; 3]>,
+    ) -> Self {
+        let mut theme = Self::new(dark, accent);
+        theme.transparent = transparent;
+        theme.motion = motion;
+        if let Some([bg, fg, highlight]) = high_contrast {
             theme = Self {
                 dark: bg.luminance() < fg.luminance(),
                 high_contrast: true,
@@ -233,4 +312,68 @@ fn registry_dword(path: PCWSTR, name: PCWSTR) -> Option<u32> {
         )
     };
     (status == ERROR_SUCCESS && size == size_of::<u32>() as u32).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ThemePreference::{Dark, Light, System};
+
+    #[test]
+    fn resolve_dark_follows_system_by_default() {
+        assert!(resolve_dark(None, System, true));
+        assert!(!resolve_dark(None, System, false));
+    }
+
+    #[test]
+    fn explicit_preference_overrides_system() {
+        assert!(resolve_dark(None, Dark, false));
+        assert!(!resolve_dark(None, Light, true));
+    }
+
+    #[test]
+    fn env_override_beats_preference() {
+        assert!(!resolve_dark(Some(false), Dark, true));
+        assert!(resolve_dark(Some(true), Light, false));
+    }
+
+    #[test]
+    fn high_contrast_wins_over_preference() {
+        let colors = [
+            Color::rgb(0x000000),
+            Color::rgb(0xffffff),
+            Color::rgb(0x1aebff),
+        ];
+        for preference in [System, Light, Dark] {
+            let dark = resolve_dark(None, preference, false);
+            let theme = Theme::build(dark, Color::rgb(0x0067c0), true, true, Some(colors));
+            assert!(theme.high_contrast);
+            assert_eq!(theme.background, colors[0]);
+            assert_eq!(theme.text, colors[1]);
+        }
+    }
+
+    #[test]
+    fn preference_ids_round_trip() {
+        for preference in [System, Light, Dark] {
+            assert_eq!(ThemePreference::from_id(preference.id()), Some(preference));
+        }
+        assert_eq!(ThemePreference::from_id("sepia"), None);
+    }
+
+    #[test]
+    fn light_and_dark_text_meet_contrast() {
+        for dark in [false, true] {
+            let theme = Theme::new(dark, Color::rgb(0x0067c0));
+            for (name, fg, bg) in [
+                ("text/surface", theme.text, theme.surface),
+                ("text/background", theme.text, theme.background),
+                ("secondary/surface", theme.secondary, theme.surface),
+                ("accent_text/surface", theme.accent_text, theme.surface),
+            ] {
+                let ratio = fg.contrast(bg);
+                assert!(ratio >= 4.5, "dark={dark} {name}: {ratio}");
+            }
+        }
+    }
 }

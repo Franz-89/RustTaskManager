@@ -1,6 +1,7 @@
 use crate::{
     commands::{Refresh, Tab},
     metrics,
+    theme::ThemePreference,
     view_model::{
         AUTO_NAME_WIDTH, Column, ColumnSetting, Mode, Sort, default_columns, normalize_width,
     },
@@ -20,6 +21,7 @@ pub struct Placement {
 pub struct Settings {
     pub placement: Option<Placement>,
     pub tab: Tab,
+    pub theme: ThemePreference,
     pub mode: Mode,
     pub sort: Sort,
     pub columns: Vec<ColumnSetting>,
@@ -47,6 +49,7 @@ impl Default for Settings {
         Self {
             placement: None,
             tab: Tab::default(),
+            theme: ThemePreference::default(),
             mode: Mode::default(),
             sort: Sort::default(),
             columns: default_columns(),
@@ -119,6 +122,9 @@ impl Settings {
                     "services" => settings.tab = Tab::Services,
                     _ => {}
                 },
+                ("view", "theme") => {
+                    settings.theme = ThemePreference::from_id(value).unwrap_or_default();
+                }
                 ("view", "mode") => {
                     if let Some(mode) = Mode::ALL.into_iter().find(|mode| mode.id() == value) {
                         settings.mode = mode;
@@ -218,7 +224,8 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            "[view]\ntab={tab}\ntheme={}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            self.theme.id(),
             self.mode.id(),
             self.sort.column.id(),
             u8::from(self.sort.descending),
@@ -310,6 +317,7 @@ mod tests {
                 maximized: true,
             }),
             tab: Tab::Diagnosis,
+            theme: ThemePreference::Dark,
             mode: Mode::List,
             sort: Sort {
                 column: Column::Memory,
@@ -336,6 +344,27 @@ mod tests {
             Settings::parse(&Settings::default().serialize()),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn theme_round_trips() {
+        for theme in [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ] {
+            let settings = Settings {
+                theme,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.serialize()).theme, theme);
+        }
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_system() {
+        let settings = Settings::parse("[view]\ntheme=sepia\n");
+        assert_eq!(settings.theme, ThemePreference::System);
     }
 
     #[test]
