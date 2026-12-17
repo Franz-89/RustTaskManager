@@ -66,7 +66,7 @@ fn encode_dib(size: u32, pixels: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Encodes an RGBA PNG using stored (uncompressed) deflate blocks, to avoid a PNG dependency.
+/// Encodes an RGBA PNG with a zlib-compressed IDAT (level 9).
 fn encode_png(size: u32, pixels: &[u32]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((size as usize * 4 + 1) * size as usize);
     for row in pixels.chunks(size as usize) {
@@ -76,15 +76,7 @@ fn encode_png(size: u32, pixels: &[u32]) -> Vec<u8> {
             raw.extend_from_slice(&[r, g, b, a]);
         }
     }
-    let mut zlib = vec![0x78, 0x01];
-    let mut blocks = raw.chunks(65535).peekable();
-    while let Some(block) = blocks.next() {
-        zlib.push(u8::from(blocks.peek().is_none()));
-        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 9);
 
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = Vec::new();
@@ -104,15 +96,6 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(data);
     let crc = crc32(&out[start..]);
     out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + u32::from(byte)) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -152,8 +135,25 @@ mod tests {
     }
 
     #[test]
-    fn checksums_match_known_vectors() {
+    fn png_idat_inflates_to_scanlines() {
+        let size = 256u32;
+        let pixels: Vec<u32> = (0..size * size).map(|i| 0xff00_0000 | i).collect();
+        let png = encode_png(size, &pixels);
+        let mut at = 8;
+        let mut idat = Vec::new();
+        while at < png.len() {
+            let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+            if &png[at + 4..at + 8] == b"IDAT" {
+                idat.extend_from_slice(&png[at + 8..at + 8 + length]);
+            }
+            at += 12 + length;
+        }
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).expect("valid zlib stream");
+        assert_eq!(raw.len(), (size * (size * 4 + 1)) as usize);
+    }
+
+    #[test]
+    fn crc32_matches_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
     }
 }
