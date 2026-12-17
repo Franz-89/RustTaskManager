@@ -920,6 +920,8 @@ impl SettingsView {
         if self.focus.is_some_and(|id| !is_enabled(id, &self.state)) {
             self.focus = None;
         }
+        // The layout depends on the state (button widths, the warning line).
+        self.relayout();
     }
 
     /// Measures the texts of the rows (as `Chrome::measure` does for the tabs), so the layout
@@ -1991,6 +1993,23 @@ mod tests {
             .unwrap();
         assert!(row.stacked);
         assert_eq!(row.control.width(), 190.0 + 32.0);
+    }
+
+    #[test]
+    fn set_state_relays_out_the_page() {
+        let mut view = view(900.0, 800.0);
+        view.texts = measured(190.0, 200.0);
+        view.relayout();
+        let before = view.row(SettingId::ReplaceTaskManager).unwrap().control;
+        let install_before = view.row(SettingId::Install).unwrap().rect.height();
+        view.set_state(SettingsState {
+            replace_tm: IntegrationState::Broken { repairable: false },
+            ..SettingsState::default()
+        });
+        let after = view.row(SettingId::ReplaceTaskManager).unwrap().control;
+        assert_ne!(before.width(), after.width());
+        assert_eq!(after.width(), 190.0 + 32.0);
+        assert!(view.row(SettingId::Install).unwrap().rect.height() > install_before);
     }
 
     #[test]
