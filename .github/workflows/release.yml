@@ -1,0 +1,221 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds both architectures, runs the tests on x64, packages
+# the portable zips and publishes a release to the separate PUBLIC releases repository
+# (this source repository stays private). A manual run (workflow_dispatch) creates a DRAFT.
+# See docs/release.md for the one-time setup (public repo, RELEASES_TOKEN secret).
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, without the leading v (for example 0.1.0). The tag v<version> is created on the selected commit.'
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The public repository that hosts the releases. Change the name here only.
+  RELEASES_REPO: Franz-89/RustTaskManager-releases
+
+jobs:
+  test:
+    name: Tests (x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Tests
+        run: cargo nextest run --workspace --profile ci
+
+  package:
+    name: Package (${{ matrix.arch }})
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            label: x64
+            triple: x86_64-pc-windows-msvc
+          - arch: aarch64
+            label: arm64
+            triple: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          target: ${{ matrix.triple }}
+          cache-key: release-${{ matrix.label }}
+
+      - name: Work out the version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME } else { $version = $env:INPUT_VERSION }
+          $version = $version -replace '^v', ''
+          if ($version -notmatch '^[0-9][0-9A-Za-z.+-]*$') { throw "invalid version '$version'" }
+          # The binary reports CARGO_PKG_VERSION (About, update check): it must match the tag.
+          $cargo = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargo) { throw 'no version found in Cargo.toml' }
+          $crateVersion = $cargo.Matches[0].Groups[1].Value
+          if ($crateVersion -ne $version) { throw "release version $version does not match Cargo.toml version $crateVersion" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Build rtm.exe (${{ matrix.triple }})
+        run: cargo build --release -p rtm --target ${{ matrix.triple }}
+
+      # ---------------------------------------------------------------------------------
+      # CODE SIGNING: DISABLED BY OWNER DECISION (no certificate for now).
+      #
+      # Both steps below carry `if: false` on purpose and never run, so the released exe is
+      # unsigned and SmartScreen may warn on first run. To enable signing later, enable
+      # exactly ONE of them by changing `if: false` to `if: true` (and delete the other). The
+      # exe is signed before it goes into the zip, so the package step uses --skip-build.
+      #
+      # Option A - Azure Trusted Signing (no certificate file, short-lived certificates):
+      #   Needs an Azure Trusted Signing account, a certificate profile and an app
+      #   registration with the "Trusted Signing Certificate Profile Signer" role.
+      #   Repository secrets: AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET.
+      #   Repository variables: the endpoint URL, account name and profile name (fill the
+      #   placeholders below).
+      #
+      # Option B - PFX certificate with signtool:
+      #   Needs a code signing certificate exported as a .pfx file.
+      #   Repository secrets: SIGNING_PFX_BASE64 (the .pfx encoded as base64) and
+      #   SIGNING_PFX_PASSWORD.
+      # ---------------------------------------------------------------------------------
+      - name: Sign rtm.exe (option A, Azure Trusted Signing) - disabled by owner decision
+        if: false
+        uses: azure/trusted-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://<region>.codesigning.azure.net/
+          trusted-signing-account-name: <account name>
+          certificate-profile-name: <certificate profile name>
+          files-folder: target/${{ matrix.triple }}/release
+          files-folder-filter: rtm.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign rtm.exe (option B, PFX and signtool) - disabled by owner decision
+        if: false
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfx /p $env:SIGNING_PFX_PASSWORD "target/${{ matrix.triple }}/release/rtm.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'signtool failed' }
+          Remove-Item $pfx
+
+      - name: Package
+        run: cargo xtask package --target ${{ matrix.arch }} --version ${{ steps.meta.outputs.version }} --skip-build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.label }}
+          path: |
+            target/package/RustTaskManager-*.zip
+            target/package/RustTaskManager-*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the releases token
+        env:
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [ -z "$RELEASES_TOKEN" ]; then
+            echo "::error title=Missing secret RELEASES_TOKEN::Create a fine-grained token limited to $RELEASES_REPO with Contents read and write, and save it as the repository secret RELEASES_TOKEN (see docs/release.md)."
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: package-*
+          merge-multiple: true
+
+      # Release notes are built here from CHANGELOG.md (the section of this version) plus a
+      # fixed template. `gh release create --generate-notes` is NOT used on purpose: it would
+      # read the private repository and publish its pull request titles and links.
+      - name: Write the release notes
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v${INPUT_VERSION#v}"; fi
+          version="${tag#v}"
+          {
+            if [ -f CHANGELOG.md ]; then
+              awk -v v="$version" '
+                /^##[[:space:]]/ {
+                  if (found) exit
+                  h = $0
+                  gsub(/[\[\]]/, "", h)
+                  if (h ~ ("^##[[:space:]]+v?" v "([[:space:]]|$)")) { found = 1; next }
+                }
+                found { print }
+              ' CHANGELOG.md
+              echo
+            fi
+            echo "## Download"
+            echo
+            echo "- \`RustTaskManager-$version-x64.zip\`: Windows 10/11 on Intel and AMD (x64)."
+            echo "- \`RustTaskManager-$version-arm64.zip\`: Windows 11 on ARM64."
+            echo "- The \`.sha256\` file next to each zip holds its SHA-256 checksum."
+            echo
+            echo "The zip is portable: unpack it and run \`rtm.exe\`. The executable is not code-signed, so Windows SmartScreen may show a warning on first run."
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+            draft=""
+          else
+            tag="v${INPUT_VERSION#v}"
+            draft="--draft"
+          fi
+          ls -l dist
+          # No --target: the commit lives in the private repository; the tag is created on the
+          # default branch of the releases repository.
+          gh release create "$tag" dist/*.zip dist/*.sha256 \
+            --repo "$RELEASES_REPO" \
+            --title "RustTaskManager ${tag#v}" \
+            --notes-file release-notes.md \
+            $draft

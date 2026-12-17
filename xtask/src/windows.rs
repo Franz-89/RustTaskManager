@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod single_instance;
+pub mod stress;
+
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -42,8 +45,8 @@ use windows_sys::{
                 ShellExecuteExW,
             },
             WindowsAndMessaging::{
-                EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-                SW_SHOWNORMAL, WM_CLOSE,
+                EnumWindows, FindWindowW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+                PostMessageW, SW_SHOWNORMAL, WM_CLOSE,
             },
         },
     },
@@ -52,7 +55,8 @@ use windows_sys::{
 
 use crate::{
     Options, Target,
-    report::{LaunchStats, Machine, ResourceStats, cpu_percent, render_markdown},
+    report::{LaunchStats, Machine, ResourceStats, WarmupStats, cpu_percent, render_markdown},
+    settings::{IsolatedSettings, SettingsMode},
 };
 
 const WINDOW_TIMEOUT_SECONDS: f64 = 10.0;
@@ -85,6 +89,10 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
         return Err(format!("expected an executable file: {}", exe.display()).into());
     }
 
+    let settings_mode = match options.target {
+        Target::TaskManager => None,
+        _ => Some(options.settings),
+    };
     let machine = read_machine()?;
     let _com = ComApartment::initialize()?;
     let clock = Clock::new()?;
@@ -92,9 +100,18 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
     let mut resources = ResourceStats::default();
 
     for run in 1..=options.runs {
+        let _isolated = settings_mode
+            .map(IsolatedSettings::create)
+            .transpose()?
+            .flatten();
         let run_result = measure_launch(&exe, &clock, |process| {
             if run == options.runs {
-                resources = sample_resources(process, options.secs, machine.logical_processors)?;
+                resources = sample_resources(
+                    process,
+                    options.warmup,
+                    options.secs,
+                    machine.logical_processors,
+                )?;
             }
             Ok(())
         });
@@ -111,6 +128,10 @@ pub fn benchmark(options: &Options) -> Result<String, Box<dyn std::error::Error>
         metadata.len(),
         &launches,
         &resources,
+        &settings_mode.map_or_else(
+            || "not applicable (Task Manager)".into(),
+            SettingsMode::describe,
+        ),
     ))
 }
 
@@ -259,6 +280,22 @@ struct WindowSearch {
 }
 
 fn find_window(pid: u32) -> io::Result<Option<HWND>> {
+    // IME overlays can be visible top-level windows of the measured process.
+    // Only the scoped main class represents the first visible frame.
+    if let Ok(scope) = env::var("RTM_INSTANCE_SCOPE")
+        && scope.starts_with("bench-")
+    {
+        let class: Vec<_> = format!("RustTaskManagerWindow.{scope}\0")
+            .encode_utf16()
+            .collect();
+        // SAFETY: class is terminated, and the handle is revalidated before use.
+        let window = unsafe { FindWindowW(class.as_ptr(), null()) };
+        // SAFETY: The visibility query accepts a potentially stale handle.
+        return Ok((!window.is_null()
+            && window_pid(window) == pid
+            && unsafe { IsWindowVisible(window) } != 0)
+            .then_some(window));
+    }
     let mut search = WindowSearch {
         pid,
         window: null_mut(),
@@ -302,7 +339,8 @@ fn close_process(handle: HANDLE, window: Option<(HWND, u32)>) -> io::Result<()> 
         return Ok(());
     }
     if let Some((window, pid)) = window {
-        if window_pid(window) == pid {
+        // SAFETY: IsWindow accepts a possibly stale HWND. Recheck ownership before posting.
+        if unsafe { IsWindow(window) } != 0 && window_pid(window) == pid {
             // SAFETY: The window still belongs to the measured process and WM_CLOSE takes no pointers.
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
         }
@@ -339,14 +377,16 @@ fn process_exited(handle: HANDLE, timeout_ms: u32) -> io::Result<bool> {
 
 fn sample_resources(
     handle: HANDLE,
+    warmup_seconds: u32,
     seconds: u32,
     logical_processors: u32,
 ) -> io::Result<ResourceStats> {
     let mut stats = ResourceStats::default();
+    let mut warmup = WarmupStats::default();
     let mut previous = process_cpu_time(handle)?;
     let mut previous_wall = Instant::now();
 
-    for _ in 0..seconds {
+    for second in 0..warmup_seconds + seconds {
         let deadline = previous_wall + Duration::from_secs(1);
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
         if process_exited(handle, 0)? {
@@ -376,11 +416,15 @@ fn sample_resources(
                 memory.cb,
             )
         })?;
-        stats.record(
-            memory.PrivateUsage as u64,
-            memory.WorkingSetSize as u64,
-            normalized_cpu,
-        );
+        let (private, working_set) = (memory.PrivateUsage as u64, memory.WorkingSetSize as u64);
+        if second < warmup_seconds {
+            warmup.record(private, working_set, normalized_cpu);
+        } else {
+            stats.record(private, working_set, normalized_cpu);
+        }
+    }
+    if warmup_seconds > 0 {
+        stats.set_warmup(warmup);
     }
     Ok(stats)
 }
