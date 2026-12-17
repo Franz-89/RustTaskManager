@@ -510,31 +510,38 @@ impl App {
                 Key::StartWithWindowsFailed,
             )
         };
-        let outcome = match std::env::current_exe() {
-            Err(error) => Err(fail(error.to_string(), Key::StartWithWindowsFailed)),
-            Ok(exe) => match autostart::ownership(&exe) {
-                Err(code) => Err(win32(code)),
-                // Ours: remove it (never a value someone else wrote).
-                Ok(autostart::Ownership::Ours) => autostart::disable(&exe).map_err(win32),
-                Ok(state) => match autostart::check_exe(&exe) {
-                    Err(reason) => Err(fail(
-                        language.get(unsafe_body(reason)).to_owned(),
-                        Key::StartWithWindowsUnsafeTitle,
-                    )),
-                    Ok(()) => match state {
-                        // Another program's value uses the name: ask before replacing it.
-                        autostart::Ownership::Foreign(existing) => {
-                            Err(StartupPrompt::ConfirmReplaceAutostart {
-                                hwnd,
-                                language,
-                                existing,
-                                exe,
-                            })
-                        }
-                        _ => autostart::enable(&exe).map_err(win32),
+        let outcome = match integration::install::integration_exe() {
+            None => Err(fail(
+                language.get(Key::InstallRequiredBody).to_owned(),
+                Key::StartWithWindowsFailed,
+            )),
+            Some(exe) => {
+                let ours = autostart::our_exes();
+                let ours: Vec<&std::path::Path> = ours.iter().map(|path| path.as_path()).collect();
+                match autostart::ownership(&ours) {
+                    Err(code) => Err(win32(code)),
+                    // Ours: remove it (never a value someone else wrote).
+                    Ok(autostart::Ownership::Ours) => autostart::disable(&ours).map_err(win32),
+                    Ok(state) => match autostart::check_exe(&exe) {
+                        Err(reason) => Err(fail(
+                            language.get(unsafe_body(reason)).to_owned(),
+                            Key::StartWithWindowsUnsafeTitle,
+                        )),
+                        Ok(()) => match state {
+                            // Another program's value uses the name: ask before replacing it.
+                            autostart::Ownership::Foreign(existing) => {
+                                Err(StartupPrompt::ConfirmReplaceAutostart {
+                                    hwnd,
+                                    language,
+                                    existing,
+                                    exe,
+                                })
+                            }
+                            _ => autostart::enable(&exe).map_err(win32),
+                        },
                     },
-                },
-            },
+                }
+            }
         };
         if let Err(prompt) = outcome {
             self.startup.prompts.push(prompt);

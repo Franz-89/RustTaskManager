@@ -94,16 +94,18 @@ fn split_command(command: &str) -> (String, String) {
     }
 }
 
-/// Decides whether the stored value is ours: its program is `exe` (compared as paths:
+/// Decides whether the stored value is ours: its program is one of `ours` (compared as paths:
 /// case-insensitive, `/` as `\`, no verbatim prefix) and its only argument is `--tray`.
-pub fn ownership_of(stored: &Stored, exe: &Path) -> Ownership {
+pub fn ownership_of(stored: &Stored, ours: &[&Path]) -> Ownership {
     match stored {
         Stored::Missing => Ownership::Absent,
         Stored::Other => Ownership::Foreign(String::new()),
         Stored::Text(text) => {
             let (path, args) = split_command(text);
-            let same_program =
-                normalize_exe_path(&path) == normalize_exe_path(&exe.display().to_string());
+            let path = normalize_exe_path(&path);
+            let same_program = ours
+                .iter()
+                .any(|exe| normalize_exe_path(&exe.display().to_string()) == path);
             if same_program && args == TRAY_ARGUMENT {
                 Ownership::Ours
             } else {
@@ -157,15 +159,24 @@ fn read_stored() -> Result<Stored, u32> {
     }
 }
 
-/// Whose the Run value is, for `exe`.
-pub fn ownership(exe: &Path) -> Result<Ownership, u32> {
-    read_stored().map(|stored| ownership_of(&stored, exe))
+/// Whose the Run value is, for the programs in `ours`.
+pub fn ownership(ours: &[&Path]) -> Result<Ownership, u32> {
+    read_stored().map(|stored| ownership_of(&stored, ours))
 }
 
-/// Whether the Run value starts this program with `--tray` (a value someone else wrote
-/// under the same name does not count).
+/// The programs whose Run value counts as ours: the installed copy and the running one.
+pub fn our_exes() -> Vec<PathBuf> {
+    let mut exes: Vec<PathBuf> = super::install::installed_exe().into_iter().collect();
+    exes.extend(env::current_exe().ok());
+    exes
+}
+
+/// Whether the Run value starts the installed or this program with `--tray` (a value
+/// someone else wrote under the same name does not count).
 pub fn is_enabled() -> bool {
-    env::current_exe().is_ok_and(|exe| ownership(&exe) == Ok(Ownership::Ours))
+    let exes = our_exes();
+    let ours: Vec<&Path> = exes.iter().map(PathBuf::as_path).collect();
+    ownership(&ours) == Ok(Ownership::Ours)
 }
 
 /// Writes the Run value for `exe`. The error is the Win32 code.
@@ -211,8 +222,8 @@ pub fn enable(exe: &Path) -> Result<(), u32> {
 
 /// Deletes the Run value, but only while it is ours; a value that is gone, or that someone
 /// else wrote, is left alone and counts as success.
-pub fn disable(exe: &Path) -> Result<(), u32> {
-    if ownership(exe)? != Ownership::Ours {
+pub fn disable(ours: &[&Path]) -> Result<(), u32> {
+    if ownership(ours)? != Ownership::Ours {
         return Ok(());
     }
     let mut hkey = null_mut();
@@ -260,18 +271,24 @@ mod tests {
     fn only_a_value_that_starts_this_exe_with_tray_is_ours() {
         let exe = Path::new(r"C:\Program Files\Rtm\rtm.exe");
         let text = |value: &str| Stored::Text(value.to_owned());
-        assert_eq!(ownership_of(&Stored::Missing, exe), Ownership::Absent);
+        assert_eq!(ownership_of(&Stored::Missing, &[exe]), Ownership::Absent);
         assert_eq!(
-            ownership_of(&text(&run_command_line(exe)), exe),
+            ownership_of(&text(&run_command_line(exe)), &[exe]),
             Ownership::Ours
         );
         // Case, slashes and a verbatim prefix do not matter; extra blanks neither.
         assert_eq!(
-            ownership_of(&text(r#"  "c:/program files/RTM/Rtm.EXE"   --tray "#), exe),
+            ownership_of(
+                &text(r#"  "c:/program files/RTM/Rtm.EXE"   --tray "#),
+                &[exe]
+            ),
             Ownership::Ours
         );
         assert_eq!(
-            ownership_of(&text(r#""\\?\C:\Program Files\Rtm\rtm.exe" --tray"#), exe),
+            ownership_of(
+                &text(r#""\\?\C:\Program Files\Rtm\rtm.exe" --tray"#),
+                &[exe]
+            ),
             Ownership::Ours
         );
         for foreign in [
@@ -284,13 +301,13 @@ mod tests {
             "",
         ] {
             assert_eq!(
-                ownership_of(&text(foreign), exe),
+                ownership_of(&text(foreign), &[exe]),
                 Ownership::Foreign(foreign.to_owned()),
                 "{foreign}"
             );
         }
         assert!(matches!(
-            ownership_of(&Stored::Other, exe),
+            ownership_of(&Stored::Other, &[exe]),
             Ownership::Foreign(_)
         ));
     }
@@ -390,18 +407,18 @@ mod tests {
     #[ignore = "writes the HKCU Run value named RustTaskManager (only when it does not exist)"]
     fn a_foreign_value_is_never_deleted_by_disable() {
         let exe = Path::new(r"C:\Tools\rtm.exe");
-        if ownership(exe) != Ok(Ownership::Absent) {
+        if ownership(&[exe]) != Ok(Ownership::Absent) {
             return;
         }
         enable(exe).unwrap();
-        assert_eq!(ownership(exe), Ok(Ownership::Ours));
-        disable(exe).unwrap();
-        assert_eq!(ownership(exe), Ok(Ownership::Absent));
+        assert_eq!(ownership(&[exe]), Ok(Ownership::Ours));
+        disable(&[exe]).unwrap();
+        assert_eq!(ownership(&[exe]), Ok(Ownership::Absent));
 
         write_foreign(r#""C:\Other\launcher.exe" --tray"#);
-        let seen = ownership(exe);
-        let result = disable(exe);
-        let after = ownership(exe);
+        let seen = ownership(&[exe]);
+        let result = disable(&[exe]);
+        let after = ownership(&[exe]);
         delete_value();
         assert!(matches!(seen, Ok(Ownership::Foreign(_))), "{seen:?}");
         assert_eq!(result, Ok(()));
@@ -409,6 +426,21 @@ mod tests {
             matches!(after, Ok(Ownership::Foreign(_))),
             "disable must leave a foreign value alone: {after:?}"
         );
-        assert_eq!(ownership(exe), Ok(Ownership::Absent));
+        assert_eq!(ownership(&[exe]), Ok(Ownership::Absent));
+    }
+
+    #[test]
+    fn autostart_owned_by_installed_path_is_ours() {
+        let installed = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let portable = Path::new(r"D:\Zip\rtm.exe");
+        let stored = Stored::Text(run_command_line(installed));
+        assert_eq!(
+            ownership_of(&stored, &[portable, installed]),
+            Ownership::Ours
+        );
+        assert!(matches!(
+            ownership_of(&stored, &[portable]),
+            Ownership::Foreign(_)
+        ));
     }
 }

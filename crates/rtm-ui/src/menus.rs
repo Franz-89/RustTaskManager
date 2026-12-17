@@ -172,7 +172,7 @@ impl Menu {
         menu.submenu(lang.get(Key::Refresh), speeds);
         let (ifeo_key, ifeo_flags) = match state.ifeo {
             IfeoStatus::EnabledByUs => (Key::ReplaceTaskManager, MF_CHECKED),
-            IfeoStatus::Disabled => (Key::ReplaceTaskManager, 0),
+            IfeoStatus::Disabled | IfeoStatus::Broken(_) => (Key::ReplaceTaskManager, 0),
             IfeoStatus::EnabledByOther(_) => (Key::ReplaceTaskManagerOther, 0),
         };
         menu.push(

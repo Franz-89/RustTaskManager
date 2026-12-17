@@ -72,6 +72,7 @@ pub(crate) enum PendingDialog {
     VirusTotal,
     Install(InstallChoice),
     Uninstall,
+    RepairIntegration,
 }
 
 #[derive(Default)]
@@ -1621,11 +1622,10 @@ impl App {
 
     /// What the Settings page shows, read from the app and, for the integrations, the registry.
     fn settings_state(&self) -> SettingsState {
-        let installed_path = ifeo::checked_exe_path().is_ok();
-        // Another program's value, or one that cannot be read, shows as off: switching it on
-        // goes through the confirmation that replaces it.
+        // Nothing installed (and no safe running copy): the toggles act on nothing.
+        let available = install::integration_exe().is_some();
         let state_of = |on: bool| {
-            if !installed_path {
+            if !available {
                 IntegrationState::Unavailable
             } else if on {
                 IntegrationState::On
@@ -1633,13 +1633,13 @@ impl App {
                 IntegrationState::Off
             }
         };
-        let replace_tm = state_of(ifeo::query_status() == ifeo::IfeoStatus::EnabledByUs);
-        let start_with_windows = state_of(
-            std::env::current_exe()
-                .ok()
-                .and_then(|exe| autostart::ownership(&exe).ok())
-                == Some(autostart::Ownership::Ours),
-        );
+        // Another program's value, or one that cannot be read, shows as off: switching it on
+        // goes through the confirmation that replaces it.
+        let replace_tm = match ifeo::query_status() {
+            ifeo::IfeoStatus::Broken(_) if available => IntegrationState::Broken,
+            status => state_of(status == ifeo::IfeoStatus::EnabledByUs),
+        };
+        let start_with_windows = state_of(autostart::is_enabled());
         SettingsState {
             refresh: self.refresh,
             confirm_end_task: !self.actions.skip_confirmation,
@@ -2006,6 +2006,10 @@ impl App {
             }
             Command::Uninstall => {
                 self.queue_dialog(PendingDialog::Uninstall);
+                return;
+            }
+            Command::RepairIntegration => {
+                self.queue_dialog(PendingDialog::RepairIntegration);
                 return;
             }
             Command::DismissInstallOffer => {

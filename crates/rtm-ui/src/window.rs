@@ -1035,6 +1035,7 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
         PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
         PendingDialog::Install(choice) => install::install_from_ui(hwnd, language, choice),
         PendingDialog::Uninstall => install::uninstall_from_ui(hwnd, language),
+        PendingDialog::RepairIntegration => ifeo::repair_from_ui(hwnd, language),
         PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
         PendingDialog::CloseHandle(key, handle) => {
             let ui = actions_ui::Ui { hwnd, language };

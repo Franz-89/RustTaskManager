@@ -79,6 +79,8 @@ pub enum IfeoStatus {
     EnabledByUs,
     /// `Debugger` points to a different executable path.
     EnabledByOther(String),
+    /// `Debugger` names an `rtm.exe` that no longer exists (a deleted or moved install).
+    Broken(String),
 }
 
 /// Reason why the current executable path is unsafe to register as the Task Manager replacement.
@@ -176,6 +178,62 @@ pub fn compare_debugger_value(value: Option<&DebuggerValue>, current_exe: &Path)
     }
 }
 
+/// The status of a `Debugger` value for the executables that count as ours (the installed
+/// copy and the running one). A value naming an `rtm.exe` that does not exist is `Broken`
+/// whoever wrote it: it is the leftover of an install, not another program.
+pub fn status_for(
+    value: Option<&DebuggerValue>,
+    ours: &[&Path],
+    exists: impl Fn(&Path) -> bool,
+) -> IfeoStatus {
+    let Some(value) = value.filter(|value| !value.raw.trim().is_empty()) else {
+        return IfeoStatus::Disabled;
+    };
+    if debugger_points_to_missing_rtm(value, exists) {
+        return IfeoStatus::Broken(value.raw.trim().to_owned());
+    }
+    let stored = normalize_exe_path(&value.expanded);
+    let is_ours = ours.iter().any(|exe| {
+        let exe = normalize_exe_path(&exe.display().to_string());
+        !exe.is_empty() && exe == stored
+    });
+    if is_ours {
+        IfeoStatus::EnabledByUs
+    } else {
+        IfeoStatus::EnabledByOther(value.raw.trim().to_owned())
+    }
+}
+
+/// The executable the integration writes: the installed copy, else the running one when it is
+/// safe. `None` means nothing can be registered.
+fn target_from(exe: Option<PathBuf>) -> Result<PathBuf, u32> {
+    exe.ok_or(ERROR_BAD_PATHNAME)
+}
+
+/// Whether `exe` may be registered as the Task Manager replacement.
+fn is_registrable(exe: &Path) -> bool {
+    drive_is_fixed(exe) && validate_exe_path(exe, &known_temp_dirs(), &protected_dirs()).is_ok()
+}
+
+/// The checked path the IFEO value must name.
+fn target_exe() -> Result<PathBuf, u32> {
+    let exe = target_from(super::install::integration_exe())?;
+    if is_registrable(&exe) {
+        Ok(exe)
+    } else {
+        Err(ERROR_BAD_PATHNAME)
+    }
+}
+
+/// The live status relative to the installed and the running copy.
+fn live_status(value: Option<&DebuggerValue>) -> Result<IfeoStatus, u32> {
+    let identity = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
+    let installed = super::install::integration_exe();
+    let mut ours = vec![identity.as_path()];
+    ours.extend(installed.as_deref());
+    Ok(status_for(value, &ours, Path::exists))
+}
+
 /// What a registry change has to do once the current value is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
@@ -190,6 +248,9 @@ fn plan_change(mode: IfeoMode, status: &IfeoStatus, force: bool) -> Result<Chang
     match (mode, status) {
         (IfeoMode::Enable, IfeoStatus::Disabled | IfeoStatus::EnabledByUs) => Ok(Change::Write),
         (IfeoMode::Enable, IfeoStatus::EnabledByOther(_)) if force => Ok(Change::Write),
+        // A file that no longer exists is replaced without a confirmation; disabling leaves it.
+        (IfeoMode::Enable, IfeoStatus::Broken(_)) => Ok(Change::Write),
+        (IfeoMode::Disable, IfeoStatus::Broken(_)) => Ok(Change::Nothing),
         (IfeoMode::Disable, IfeoStatus::EnabledByUs) => Ok(Change::Delete),
         (IfeoMode::Disable, IfeoStatus::Disabled) => Ok(Change::Nothing),
         (_, IfeoStatus::EnabledByOther(_)) => Err(ERROR_ALREADY_EXISTS),
@@ -296,6 +357,7 @@ pub fn format_dry_run_report(
         Some(IfeoStatus::Disabled) => "none".to_owned(),
         Some(IfeoStatus::EnabledByUs) => "this executable".to_owned(),
         Some(IfeoStatus::EnabledByOther(other)) => format!("another program: {other}"),
+        Some(IfeoStatus::Broken(missing)) => format!("a file that does not exist: {missing}"),
         None => "unreadable".to_owned(),
     };
     match mode {
@@ -424,11 +486,7 @@ fn identity_path() -> Option<PathBuf> {
 /// Reads the live IFEO status for `taskmgr.exe` without requiring administrator rights.
 /// A registry read error is reported as an error, never as "disabled".
 pub fn query_status_checked() -> Result<IfeoStatus, u32> {
-    let exe = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
-    Ok(compare_debugger_value(
-        read_debugger_value()?.as_ref(),
-        &exe,
-    ))
+    live_status(read_debugger_value()?.as_ref())
 }
 
 /// Status for the menu, where an unreadable value is shown as a foreign one so the
@@ -559,9 +617,14 @@ fn read_value(
 /// When `dry_run` is `true`, nothing is written to the registry; the planned operation is printed.
 pub fn run_cli_mode(mode: IfeoMode, dry_run: bool, force: bool) -> i32 {
     if dry_run {
-        let (exe, validation) = match checked_exe_path() {
+        let (exe, validation) = match target_exe() {
             Ok(path) => (path, Ok(())),
-            Err(reason) => (env::current_exe().unwrap_or_default(), Err(reason)),
+            Err(_) => (
+                env::current_exe().unwrap_or_default(),
+                Err(checked_exe_path()
+                    .err()
+                    .unwrap_or(UnsafePathReason::NotProtectedFolder)),
+            ),
         };
         let status = query_status_checked().ok();
         println!(
@@ -580,14 +643,10 @@ pub fn run_cli_mode(mode: IfeoMode, dry_run: bool, force: bool) -> i32 {
 }
 
 fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
-    let identity = identity_path().ok_or(ERROR_FILE_NOT_FOUND)?;
-    let status = compare_debugger_value(read_debugger_value()?.as_ref(), &identity);
+    let status = live_status(read_debugger_value()?.as_ref())?;
     match plan_change(mode, &status, force)? {
         Change::Nothing => Ok(()),
-        Change::Write => {
-            let exe = checked_exe_path().map_err(|_| ERROR_BAD_PATHNAME)?;
-            write_debugger(&exe)
-        }
+        Change::Write => write_debugger(&target_exe()?),
         Change::Delete => delete_debugger(),
     }
 }
@@ -609,9 +668,7 @@ fn debugger_points_to_missing_rtm(value: &DebuggerValue, exists: impl Fn(&Path) 
 /// Enables the IFEO replacement for `exe` (the installed copy), used by the elevated
 /// install helper. The path must pass the same safety checks as `--ifeo on`.
 pub(crate) fn enable_for(exe: &Path, force: bool) -> Result<(), u32> {
-    if !drive_is_fixed(exe)
-        || validate_exe_path(exe, &known_temp_dirs(), &protected_dirs()).is_err()
-    {
+    if !is_registrable(exe) {
         return Err(ERROR_BAD_PATHNAME);
     }
     let current = read_debugger_value()?;
@@ -630,7 +687,7 @@ pub(crate) fn disable_if_ours(exe: &Path) -> Result<(), u32> {
     let status = compare_debugger_value(read_debugger_value()?.as_ref(), exe);
     match status {
         IfeoStatus::EnabledByUs => delete_debugger(),
-        IfeoStatus::Disabled | IfeoStatus::EnabledByOther(_) => Ok(()),
+        IfeoStatus::Disabled | IfeoStatus::EnabledByOther(_) | IfeoStatus::Broken(_) => Ok(()),
     }
 }
 
@@ -735,8 +792,27 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
             }
             (IfeoMode::Enable, true)
         }
+        // The file is gone: switching on writes the installed copy again, with nothing to ask.
+        IfeoStatus::Broken(_) => {
+            if !ensure_target(owner, language) {
+                return;
+            }
+            (IfeoMode::Enable, true)
+        }
     };
+    run_toggle(owner, language, mode, force);
+}
 
+/// Handles `Command::RepairIntegration`: points the replacement at the installed copy again.
+pub fn repair_from_ui(owner: HWND, language: Language) {
+    if ensure_target(owner, language) {
+        run_toggle(owner, language, IfeoMode::Enable, true);
+    }
+}
+
+/// Runs the change on a worker thread (the registry write or the elevated helper).
+fn run_toggle(owner: HWND, language: Language, mode: IfeoMode, force: bool) {
+    let title = language.get(Key::ReplaceTaskManager);
     if TOGGLE_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -773,12 +849,29 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
     }
 }
 
+/// Checks that there is an installed (or otherwise safe) copy to register, and says why not.
+fn ensure_target(owner: HWND, language: Language) -> bool {
+    if target_exe().is_ok() {
+        return true;
+    }
+    if super::install::integration_exe().is_none() {
+        show_error_dialog(
+            owner,
+            language.get(Key::ReplaceTaskManager),
+            language.get(Key::IfeoUnsafeTitle),
+            language.get(Key::InstallRequiredBody),
+        );
+    } else {
+        show_unsafe_path_dialog(owner, language, UnsafePathReason::NotProtectedFolder);
+    }
+    false
+}
+
 /// Validate the location and ask the user. `other` is a foreign `Debugger` value
 /// that will be replaced.
 fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool {
     let title = language.get(Key::ReplaceTaskManager);
-    if let Err(reason) = checked_exe_path() {
-        show_unsafe_path_dialog(owner, language, reason);
+    if !ensure_target(owner, language) {
         return false;
     }
     match other {
@@ -1161,5 +1254,44 @@ mod tests {
         );
         assert!(off.contains("DELETE"));
         assert!(off.contains("Debugger"));
+    }
+
+    #[test]
+    fn stale_debugger_is_broken_not_foreign() {
+        let value = DebuggerValue::plain(r#""C:\Program Files\RustTaskManager\rtm.exe""#);
+        let other = Path::new(r"C:\Elsewhere\rtm.exe");
+        assert_eq!(
+            status_for(Some(&value), &[other], |_| false),
+            IfeoStatus::Broken(value.raw.clone())
+        );
+        // A foreign program that still exists stays foreign.
+        let tool = DebuggerValue::plain(r#""C:\Tools\procexp64.exe""#);
+        assert_eq!(
+            status_for(Some(&tool), &[other], |_| false),
+            IfeoStatus::EnabledByOther(tool.raw.clone())
+        );
+        assert_eq!(status_for(None, &[other], |_| false), IfeoStatus::Disabled);
+    }
+
+    #[test]
+    fn debugger_matching_installed_exe_is_ours_even_from_portable_copy() {
+        let installed = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let portable = Path::new(r"D:\Zip\rtm.exe");
+        let value = DebuggerValue::plain(r#""c:\program files\rusttaskmanager\RTM.EXE""#);
+        assert_eq!(
+            status_for(Some(&value), &[installed, portable], |_| true),
+            IfeoStatus::EnabledByUs
+        );
+        assert_eq!(
+            status_for(Some(&value), &[portable], |_| true),
+            IfeoStatus::EnabledByOther(value.raw.clone())
+        );
+    }
+
+    #[test]
+    fn enable_without_integration_exe_is_refused() {
+        assert_eq!(target_from(None), Err(ERROR_BAD_PATHNAME));
+        let exe = PathBuf::from(r"C:\Program Files\RustTaskManager\rtm.exe");
+        assert_eq!(target_from(Some(exe.clone())), Ok(exe));
     }
 }

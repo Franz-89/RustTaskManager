@@ -212,6 +212,9 @@ pub enum Command {
     Install(InstallChoice),
     /// Remove the copy in Program Files, after a confirmation.
     Uninstall,
+    /// Write the installed copy again into a Task Manager replacement that points at a file
+    /// which no longer exists.
+    RepairIntegration,
     /// "Not now" on the install card: hide it for this version.
     DismissInstallOffer,
 }

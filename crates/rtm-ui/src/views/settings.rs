@@ -304,15 +304,15 @@ pub enum Control {
     Status,
 }
 
-/// How an integration with Windows stands. `Unavailable` means this copy cannot offer it
-/// (not installed in a protected folder).
+/// How an integration with Windows stands. `Unavailable` means nothing is installed to point
+/// it at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IntegrationState {
     #[default]
     Unavailable,
     Off,
     On,
-    /// Set up, but pointing at something else or at a file that is gone.
+    /// Set up, but pointing at a file that is gone.
     Broken,
 }
 
@@ -360,6 +360,8 @@ pub fn install_title(status: &InstallStatus, language: Language) -> String {
 fn row_title(id: SettingId, state: &SettingsState, language: Language) -> String {
     if id == SettingId::Install {
         install_title(&state.install, language)
+    } else if id == SettingId::ReplaceTaskManager && state.replace_tm == IntegrationState::Broken {
+        language.get(Key::SettingReplaceBroken).to_owned()
     } else {
         language.get(row_keys(id).0).to_owned()
     }
@@ -388,6 +390,9 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
                 .position(|&theme| theme == state.theme)
                 .unwrap_or(0),
         ),
+        SettingId::ReplaceTaskManager if state.replace_tm == IntegrationState::Broken => {
+            Control::Button(Key::RepairButton)
+        }
         SettingId::ReplaceTaskManager => Control::Toggle(state.replace_tm == IntegrationState::On),
         SettingId::StartWithWindows => {
             Control::Toggle(state.start_with_windows == IntegrationState::On)
@@ -476,6 +481,9 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::CompactMode => Command::ToggleCompactMode,
         SettingId::MinimizeToTray => Command::ToggleMinimizeToTray,
         SettingId::CpuPerCore => Command::ToggleCpuPercentPerCore,
+        SettingId::ReplaceTaskManager if state.replace_tm == IntegrationState::Broken => {
+            Command::RepairIntegration
+        }
         SettingId::ReplaceTaskManager => Command::ToggleReplaceTaskManager,
         SettingId::StartWithWindows => Command::ToggleStartWithWindows,
         SettingId::RecordInBackground => Command::ToggleRecordInBackground,
@@ -1529,6 +1537,23 @@ mod tests {
         assert_eq!(
             click(&mut view, rect).command,
             Some(Command::ToggleReplaceTaskManager)
+        );
+    }
+
+    #[test]
+    fn broken_replacement_shows_repair_button() {
+        let mut view = view(900.0, 3000.0);
+        let mut state = view.state.clone();
+        state.replace_tm = IntegrationState::Broken;
+        view.set_state(state);
+        assert_eq!(
+            control_for(SettingId::ReplaceTaskManager, &view.state),
+            Control::Button(Key::RepairButton)
+        );
+        let rect = control_of(&view, SettingId::ReplaceTaskManager);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::RepairIntegration)
         );
     }
 

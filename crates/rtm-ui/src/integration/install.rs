@@ -191,10 +191,6 @@ pub fn is_running_installed(current: &Path, installed: Option<&Path>) -> bool {
 
 /// The exe the integration options (IFEO, autostart) must register: the installed one,
 /// else this one when it passes the IFEO safety check.
-#[expect(
-    dead_code,
-    reason = "the integration options switch to the installed path in the next task"
-)]
 pub fn integration_exe() -> Option<PathBuf> {
     installed_exe().or_else(|| ifeo::checked_exe_path().ok())
 }
@@ -909,7 +905,7 @@ fn uninstall_flow(owner_id: isize, language: Language) {
     }
     for step in user_steps(handover.map(|_| ()), &uninstall_steps()) {
         if step == Step::AutostartOffIfOurs
-            && let Err(code) = autostart::disable(&installed)
+            && let Err(code) = autostart::disable(&[installed.as_path()])
         {
             let text = language
                 .get(Key::UninstallAutostartFailed)
