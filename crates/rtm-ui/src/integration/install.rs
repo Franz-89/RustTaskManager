@@ -26,7 +26,9 @@ use windows::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+        },
         Storage::FileSystem::{DELETE, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::Registry::{
             HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE,
@@ -46,7 +48,6 @@ const UNINSTALL_SUBKEY: PCWSTR =
 const UNINSTALL_SUBKEY_DISPLAY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 /// What the user ticked on the install card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,10 +275,13 @@ fn copy_exe(src: &Path, dir: &Path) -> Result<(), u32> {
         aside = Some(target);
     }
     if let Err(error) = fs::rename(&new, &dest) {
-        if let Some(target) = &aside {
-            let _ = fs::rename(target, &dest);
+        // Keep `.new` when the old exe could not be put back: it is the only good copy.
+        let restored = aside
+            .as_ref()
+            .is_none_or(|target| fs::rename(target, &dest).is_ok());
+        if restored {
+            let _ = fs::remove_file(&new);
         }
-        let _ = fs::remove_file(&new);
         return Err(io_code(&error));
     }
     if let Some(target) = aside {
@@ -407,18 +411,42 @@ fn delete_uninstall_entry() -> Result<(), u32> {
 fn removal_command(dir: &Path) -> String {
     let dir = dir.display();
     format!(
-        "/c \"for /l %i in (1,1,10) do @(rmdir /s /q \"{dir}\" 2>nul & if not exist \"{dir}\" exit /b 0 & ping -n 2 127.0.0.1 >nul)\""
+        "/c \"for /l %i in (1,1,10) do @(rmdir /s /q \"{dir}\" 2>nul & (if not exist \"{dir}\" exit /b 0) & ping -n 2 127.0.0.1 >nul)\""
     )
 }
 
-fn schedule_removal(dir: &Path, exe: &Path) {
+/// Whether `dir` is something the removal may delete recursively.
+fn is_removable_install_dir(dir: &Path) -> bool {
+    dir.is_absolute()
+        && dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(FOLDER_NAME))
+}
+
+/// The running exe cannot be deleted, but it can be renamed: it moves to a unique name
+/// so a reinstall before the next restart is never hit by the reboot cleanup.
+fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
+    if !is_removable_install_dir(dir) {
+        return Err(ERROR_BAD_PATHNAME);
+    }
+    let aside = dir.join(format!("rtm.uninstall.{}.exe", std::process::id()));
+    let leftover = if fs::rename(exe, &aside).is_ok() {
+        aside
+    } else {
+        // Nothing to move (already gone) or not movable: leave it to the retries.
+        PathBuf::new()
+    };
     let _ = Command::new("cmd.exe")
         .raw_arg(removal_command(dir))
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
-    // Fallback if the retries lose against a locked file: remove at the next restart.
-    schedule_delete_at_reboot(exe);
+    // Fallback if the retries lose against a locked file: the renamed exe goes at the next
+    // restart, and so does the folder, which Windows only removes when it is empty.
+    if !leftover.as_os_str().is_empty() {
+        schedule_delete_at_reboot(&leftover);
+    }
     schedule_delete_at_reboot(dir);
+    Ok(())
 }
 
 fn describe(step: Step, dest: &Path, version: &str, size_kb: u32) -> String {
@@ -539,10 +567,7 @@ pub fn run_uninstall_elevated(dry_run: bool) -> i32 {
                 _ => Ok(()),
             },
             Step::RemoveUninstallEntry => delete_uninstall_entry(),
-            Step::ScheduleRemoval => {
-                schedule_removal(&dir, &dest);
-                Ok(())
-            }
+            Step::ScheduleRemoval => schedule_removal(&dir, &dest),
             _ => Ok(()),
         };
         if let Err(code) = result {
@@ -693,6 +718,23 @@ mod tests {
             1,
             "only the last step touches HKCU"
         );
+    }
+
+    #[test]
+    fn removal_only_targets_the_install_folder() {
+        assert!(is_removable_install_dir(Path::new(
+            r"C:\Program Files\RustTaskManager"
+        )));
+        assert!(!is_removable_install_dir(Path::new(r"C:\Program Files")));
+        assert!(!is_removable_install_dir(Path::new("RustTaskManager")));
+        assert!(!is_removable_install_dir(Path::new(r"C:\")));
+    }
+
+    #[test]
+    fn removal_command_waits_between_attempts() {
+        let command = removal_command(Path::new(r"C:\x\RustTaskManager"));
+        assert!(command.contains("& (if not exist"));
+        assert!(command.contains(") & ping -n 2"));
     }
 
     #[test]

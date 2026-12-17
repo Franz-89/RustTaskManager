@@ -592,6 +592,20 @@ fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
     }
 }
 
+/// Whether an existing `Debugger` value names an `rtm.exe` that no longer exists (a
+/// leftover of a deleted or moved install), which an install may safely replace.
+fn debugger_points_to_missing_rtm(value: &DebuggerValue, exists: impl Fn(&Path) -> bool) -> bool {
+    let text = value.expanded.trim();
+    let path = match text.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(""),
+        None => text,
+    };
+    let path = Path::new(path);
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("rtm.exe"))
+        && !exists(path)
+}
+
 /// Enables the IFEO replacement for `exe` (the installed copy), used by the elevated
 /// install helper. The path must pass the same safety checks as `--ifeo on`.
 pub(crate) fn enable_for(exe: &Path, force: bool) -> Result<(), u32> {
@@ -600,8 +614,12 @@ pub(crate) fn enable_for(exe: &Path, force: bool) -> Result<(), u32> {
     {
         return Err(ERROR_BAD_PATHNAME);
     }
-    let status = compare_debugger_value(read_debugger_value()?.as_ref(), exe);
-    match plan_change(IfeoMode::Enable, &status, force)? {
+    let current = read_debugger_value()?;
+    let status = compare_debugger_value(current.as_ref(), exe);
+    let stale = current
+        .as_ref()
+        .is_some_and(|value| debugger_points_to_missing_rtm(value, Path::exists));
+    match plan_change(IfeoMode::Enable, &status, force || stale)? {
         Change::Write => write_debugger(exe),
         Change::Delete | Change::Nothing => Ok(()),
     }
@@ -1065,6 +1083,31 @@ mod tests {
         assert_eq!(
             plan_change(IfeoMode::Disable, &other, true),
             Err(ERROR_ALREADY_EXISTS)
+        );
+    }
+
+    #[test]
+    fn stale_rtm_debugger_may_be_replaced_but_foreign_ones_not() {
+        let missing = |_: &Path| false;
+        let present = |_: &Path| true;
+        let ours = DebuggerValue::plain(r#""C:\Program Files\RustTaskManager\rtm.exe""#);
+        assert!(debugger_points_to_missing_rtm(&ours, missing));
+        assert!(!debugger_points_to_missing_rtm(&ours, present));
+        let foreign = DebuggerValue::plain(r#""C:\Tools\procexp.exe""#);
+        assert!(!debugger_points_to_missing_rtm(&foreign, missing));
+        // An existing exe of ours is "ours" to the normal comparison: a plain no-op/ok.
+        let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        assert_eq!(
+            compare_debugger_value(Some(&ours), exe),
+            IfeoStatus::EnabledByUs
+        );
+        assert!(
+            plan_change(
+                IfeoMode::Enable,
+                &IfeoStatus::EnabledByOther("x".into()),
+                false
+            )
+            .is_err()
         );
     }
 
