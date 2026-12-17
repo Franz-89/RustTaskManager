@@ -139,7 +139,7 @@ Un task manager per Windows 10/11 scritto in Rust: veloce quanto quello di siste
 ### 2.6 Integrazione con Windows
 
 - [x] Istanza unica: una seconda apertura porta in primo piano la finestra esistente
-- [ ] Opzione per sostituire il task manager su Ctrl+Shift+Esc tramite la chiave IFEO di `taskmgr.exe`, reversibile dalle impostazioni (implementata, provata solo in simulazione: da provare dal vivo)
+- [x] Opzione per sostituire il task manager su Ctrl+Shift+Esc tramite la chiave IFEO di `taskmgr.exe`, reversibile dalle impostazioni (provata dal vivo il 17/12/2026 con la copia installata in Programmi)
 - [x] Icona nell'area di notifica con mini-grafico della CPU
 - [x] Modalità compatta sempre in primo piano
 - [ ] "Esegui nuova attività" e "Riavvia Esplora risorse" (implementati, da provare dal vivo)

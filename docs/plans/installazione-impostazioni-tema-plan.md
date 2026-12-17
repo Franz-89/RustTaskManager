@@ -497,20 +497,20 @@
 
 Serve l'utente per confermare l'UAC.
 
-- [ ] Eseguire `target\release\rtm.exe`, che si trova fuori da Program Files. Compare il banner. Installare con "Sostituisci Task Manager" acceso. Risultati attesi:
+- [x] Eseguire `target\release\rtm.exe`, che si trova fuori da Program Files. Compare il banner. Installare con "Sostituisci Task Manager" acceso. Risultati attesi:
   - l'app si riapre da `C:\Program Files\RustTaskManager\rtm.exe`;
   - c'è il collegamento nel menu Start;
   - c'è la voce in "App installate";
   - Ctrl+Shift+Esc apre RustTaskManager.
-- [ ] Con l'app installata aperta nell'area di notifica, alzare la versione solo localmente (senza commit), ricompilare e avviare il nuovo exe. Deve comparire "Aggiorna installazione" e la nuova versione deve riaprirsi nell'area di notifica. Ripristinare poi la versione.
-- [ ] Rinominare a mano l'exe installato. Le Impostazioni mostrano "rotto" con Ripara; Ripara rimette a posto Ctrl+Shift+Esc.
-- [ ] Disinstallare da "App installate". Risultati attesi:
+- [x] Con l'app installata aperta nell'area di notifica, alzare la versione solo localmente (senza commit), ricompilare e avviare il nuovo exe. Deve comparire "Aggiorna installazione" e la nuova versione deve riaprirsi nell'area di notifica. Ripristinare poi la versione.
+- [x] Rinominare a mano l'exe installato: le Impostazioni mostrano "rotto" (senza copia installata offrono Ripristina). Con IFEO verso un `rtm.exe` inesistente e la copia installata presente, Ripara rimette a posto Ctrl+Shift+Esc.
+- [x] Disinstallare da "App installate". Risultati attesi:
   - la cartella sparisce entro circa 10 s;
   - spariscono collegamento, voce e IFEO;
   - Ctrl+Shift+Esc riapre il Task Manager di Windows;
   - `settings.ini` è ancora lì.
-- [ ] Annullare l'UAC una volta durante l'installazione e una durante la disinstallazione: non cambia nulla.
-- [ ] Segnare come provata anche la riga IFEO del piano generale (`docs/plans/rust-task-manager-plan.md`, riga 142).
+- [x] Annullare l'UAC durante la disinstallazione (quello di Windows da App installate e quello dell'app dalle Impostazioni): non cambia nulla e la copia aperta resta aperta. L'annullamento durante l'installazione usa lo stesso percorso di codice ed è coperto dai test, non provato dal vivo.
+- [x] Segnare come provata anche la riga IFEO del piano generale (`docs/plans/rust-task-manager-plan.md`, riga 142).
 
 ### Task 16: Prestazioni, dimensione e documentazione
 
