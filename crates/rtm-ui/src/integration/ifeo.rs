@@ -323,7 +323,7 @@ fn known_temp_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(super) fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut path = null_mut();
     // SAFETY: The folder ID is a static GUID and the output receives a CoTaskMem string.
     let result = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut path) };
@@ -589,6 +589,30 @@ fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
             write_debugger(&exe)
         }
         Change::Delete => delete_debugger(),
+    }
+}
+
+/// Enables the IFEO replacement for `exe` (the installed copy), used by the elevated
+/// install helper. The path must pass the same safety checks as `--ifeo on`.
+pub(crate) fn enable_for(exe: &Path, force: bool) -> Result<(), u32> {
+    if !drive_is_fixed(exe)
+        || validate_exe_path(exe, &known_temp_dirs(), &protected_dirs()).is_err()
+    {
+        return Err(ERROR_BAD_PATHNAME);
+    }
+    let status = compare_debugger_value(read_debugger_value()?.as_ref(), exe);
+    match plan_change(IfeoMode::Enable, &status, force)? {
+        Change::Write => write_debugger(exe),
+        Change::Delete | Change::Nothing => Ok(()),
+    }
+}
+
+/// Removes the IFEO replacement when it points at `exe`; any other value is left alone.
+pub(crate) fn disable_if_ours(exe: &Path) -> Result<(), u32> {
+    let status = compare_debugger_value(read_debugger_value()?.as_ref(), exe);
+    match status {
+        IfeoStatus::EnabledByUs => delete_debugger(),
+        IfeoStatus::Disabled | IfeoStatus::EnabledByOther(_) => Ok(()),
     }
 }
 

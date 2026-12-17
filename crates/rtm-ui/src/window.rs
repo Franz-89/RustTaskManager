@@ -6,7 +6,7 @@ use crate::{
     integration::{
         self, about, args,
         compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
-        ifeo, run_task,
+        ifeo, install, run_task,
         single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
         tray::{self, TrayAction},
     },
@@ -135,6 +135,19 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         std::process::exit(code);
+    }
+
+    // The elevated install/uninstall helpers run before any window or instance lock.
+    if launch_args.install_elevated {
+        let choice = install::InstallChoice {
+            replace_tm: launch_args.replace_tm,
+            autostart: false,
+            start_menu: launch_args.start_menu,
+        };
+        std::process::exit(install::run_install_elevated(choice, launch_args.dry_run));
+    }
+    if launch_args.uninstall_elevated {
+        std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
     }
 
     actions_ui::wait_for_elevation_handoff(launch_args.restart_from);
