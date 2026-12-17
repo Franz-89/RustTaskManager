@@ -1,17 +1,19 @@
 //! The Settings page: shown as the hidden `Tab::Settings`, outside the tab capsule.
 //!
-//! For now it only holds the way back; the settings themselves are added by later tasks.
+//! A navigation column (a row of capsules when narrow) and a scrolling list of cards, one per
+//! section, each holding setting rows with a toggle, a segmented choice or a button.
 
 use super::View;
 use crate::{
-    commands::{Command, Navigation},
+    commands::{Command, Navigation, Refresh},
     gfx::{Graphics, TextStyle},
-    metrics::{Dpi, Rect},
-    strings::Key,
+    metrics::{Dpi, Point, Rect},
+    strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
+    theme::ThemePreference,
 };
 use rtm_core::model::{ProcessKey, Snapshot};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use windows_core::Result;
 
 const EDGE: f32 = 12.0;
@@ -19,11 +21,524 @@ const BACK_WIDTH: f32 = 112.0;
 const BACK_HEIGHT: f32 = 32.0;
 const TITLE_GAP: f32 = 16.0;
 
+const NAV_WIDTH: f32 = 200.0;
+const NAV_ITEM_HEIGHT: f32 = 36.0;
+const NAV_ITEM_GAP: f32 = 4.0;
+const NAV_GAP: f32 = 12.0;
+/// Below this width the navigation becomes a row on top of the cards.
+const COLLAPSE_BELOW: f32 = 640.0;
+const CONTENT_MAX: f32 = 760.0;
+const ROW_MIN_HEIGHT: f32 = 56.0;
+const ROW_PAD: f32 = 12.0;
+const TEXT_LINE: f32 = 18.0;
+/// Average width of a body text character, to guess how many lines a description wraps to.
+const CHAR_WIDTH: f32 = 7.0;
+/// Space `Graphics::setting_row` keeps for the control, its gap and its padding.
+const TEXT_RESERVED: f32 = 240.0;
+/// Width `Graphics::setting_row` gives the control on the right of a row.
+const CONTROL_AREA: f32 = 200.0;
+const CARD_TITLE_HEIGHT: f32 = 36.0;
+const CARD_PAD: f32 = 8.0;
+const CARD_GAP: f32 = 16.0;
+const SEGMENT_WIDTH: f32 = 64.0;
+const SEGMENT_HEIGHT: f32 = 32.0;
+const BUTTON_WIDTH: f32 = 140.0;
+const BUTTON_HEIGHT: f32 = 32.0;
+const WHEEL_DELTA: f32 = 120.0;
+const SCROLL_STEP: f32 = 40.0;
+const TOGGLE_MS: f32 = 120.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    General,
+    Appearance,
+    Windows,
+    Monitoring,
+    Privacy,
+    About,
+}
+
+impl Section {
+    pub const ALL: [Self; 6] = [
+        Self::General,
+        Self::Appearance,
+        Self::Windows,
+        Self::Monitoring,
+        Self::Privacy,
+        Self::About,
+    ];
+
+    fn title(self) -> Key {
+        match self {
+            Self::General => Key::SettingsSectionGeneral,
+            Self::Appearance => Key::SettingsSectionAppearance,
+            Self::Windows => Key::SettingsSectionWindows,
+            Self::Monitoring => Key::SettingsSectionMonitoring,
+            Self::Privacy => Key::SettingsSectionPrivacy,
+            Self::About => Key::SettingsSectionAbout,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingId {
+    Refresh,
+    ConfirmEndTask,
+    AlwaysOnTop,
+    CompactMode,
+    MinimizeToTray,
+    CpuPerCore,
+    Theme,
+    ReplaceTaskManager,
+    StartWithWindows,
+    RecordInBackground,
+    ManageRules,
+    CheckUpdates,
+    CheckUpdatesNow,
+    VirusTotal,
+    AboutApp,
+}
+
+/// The rows, grouped by section, in the order they are shown: section, id, title, description.
+const ROWS: &[(Section, SettingId, Key, Key)] = &[
+    (
+        Section::General,
+        SettingId::Refresh,
+        Key::SettingRefreshTitle,
+        Key::SettingRefreshDesc,
+    ),
+    (
+        Section::General,
+        SettingId::ConfirmEndTask,
+        Key::SettingConfirmEndTitle,
+        Key::SettingConfirmEndDesc,
+    ),
+    (
+        Section::General,
+        SettingId::AlwaysOnTop,
+        Key::AlwaysOnTop,
+        Key::SettingAlwaysOnTopDesc,
+    ),
+    (
+        Section::General,
+        SettingId::CompactMode,
+        Key::CompactMode,
+        Key::SettingCompactDesc,
+    ),
+    (
+        Section::General,
+        SettingId::MinimizeToTray,
+        Key::MinimizeToTray,
+        Key::SettingMinimizeToTrayDesc,
+    ),
+    (
+        Section::General,
+        SettingId::CpuPerCore,
+        Key::SettingCpuPerCoreTitle,
+        Key::SettingCpuPerCoreDesc,
+    ),
+    (
+        Section::Appearance,
+        SettingId::Theme,
+        Key::SettingThemeTitle,
+        Key::SettingThemeDesc,
+    ),
+    (
+        Section::Windows,
+        SettingId::ReplaceTaskManager,
+        Key::ReplaceTaskManager,
+        Key::SettingReplaceDesc,
+    ),
+    (
+        Section::Windows,
+        SettingId::StartWithWindows,
+        Key::StartWithWindows,
+        Key::SettingStartWithWindowsDesc,
+    ),
+    (
+        Section::Monitoring,
+        SettingId::RecordInBackground,
+        Key::RecordInBackground,
+        Key::SettingRecordDesc,
+    ),
+    (
+        Section::Monitoring,
+        SettingId::ManageRules,
+        Key::SettingRulesTitle,
+        Key::SettingRulesDesc,
+    ),
+    (
+        Section::Privacy,
+        SettingId::CheckUpdates,
+        Key::UpdateCheckMenu,
+        Key::SettingUpdatesDesc,
+    ),
+    (
+        Section::Privacy,
+        SettingId::CheckUpdatesNow,
+        Key::SettingUpdatesNowTitle,
+        Key::SettingUpdatesNowDesc,
+    ),
+    (
+        Section::Privacy,
+        SettingId::VirusTotal,
+        Key::SettingVtTitle,
+        Key::SettingVtDesc,
+    ),
+    (
+        Section::About,
+        SettingId::AboutApp,
+        Key::SettingAboutTitle,
+        Key::SettingAboutDesc,
+    ),
+];
+
+const REFRESH_SEGMENTS: &[Key] = &[
+    Key::SettingRefreshHalf,
+    Key::SettingRefreshOne,
+    Key::SettingRefreshTwo,
+    Key::SettingRefreshFive,
+    Key::Pause,
+];
+const THEME_SEGMENTS: &[Key] = &[
+    Key::SettingThemeSystem,
+    Key::SettingThemeLight,
+    Key::SettingThemeDark,
+];
+const THEMES: [ThemePreference; 3] = [
+    ThemePreference::System,
+    ThemePreference::Light,
+    ThemePreference::Dark,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Toggle(bool),
+    /// The labels and the index of the chosen one.
+    Segments(&'static [Key], usize),
+    Button(Key),
+    Status,
+}
+
+/// How an integration with Windows stands. `Unavailable` means this copy cannot offer it
+/// (not installed in a protected folder).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntegrationState {
+    #[default]
+    Unavailable,
+    Off,
+    On,
+    /// Set up, but pointing at something else or at a file that is gone.
+    Broken,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsState {
+    pub refresh: Refresh,
+    pub confirm_end_task: bool,
+    pub always_on_top: bool,
+    pub compact_mode: bool,
+    pub minimize_to_tray: bool,
+    pub cpu_per_core: bool,
+    pub theme: ThemePreference,
+    pub system_dark: bool,
+    pub replace_tm: IntegrationState,
+    pub start_with_windows: IntegrationState,
+    pub record_in_background: bool,
+    pub check_updates: bool,
+    pub vt_key_saved: bool,
+}
+
+/// What the row `id` shows on its right, for `state`.
+fn control_for(id: SettingId, state: &SettingsState) -> Control {
+    match id {
+        SettingId::Refresh => Control::Segments(
+            REFRESH_SEGMENTS,
+            Refresh::ALL
+                .iter()
+                .position(|&refresh| refresh == state.refresh)
+                .unwrap_or(1),
+        ),
+        SettingId::ConfirmEndTask => Control::Toggle(state.confirm_end_task),
+        SettingId::AlwaysOnTop => Control::Toggle(state.always_on_top),
+        SettingId::CompactMode => Control::Toggle(state.compact_mode),
+        SettingId::MinimizeToTray => Control::Toggle(state.minimize_to_tray),
+        SettingId::CpuPerCore => Control::Toggle(state.cpu_per_core),
+        SettingId::Theme => Control::Segments(
+            THEME_SEGMENTS,
+            THEMES
+                .iter()
+                .position(|&theme| theme == state.theme)
+                .unwrap_or(0),
+        ),
+        SettingId::ReplaceTaskManager => Control::Toggle(state.replace_tm == IntegrationState::On),
+        SettingId::StartWithWindows => {
+            Control::Toggle(state.start_with_windows == IntegrationState::On)
+        }
+        SettingId::RecordInBackground => Control::Toggle(state.record_in_background),
+        SettingId::ManageRules => Control::Button(Key::SettingRulesButton),
+        SettingId::CheckUpdates => Control::Toggle(state.check_updates),
+        SettingId::CheckUpdatesNow => Control::Button(Key::UpdateCheckNow),
+        SettingId::VirusTotal => Control::Button(if state.vt_key_saved {
+            Key::SettingVtEdit
+        } else {
+            Key::SettingVtAdd
+        }),
+        SettingId::AboutApp => Control::Button(Key::About),
+    }
+}
+
+fn is_enabled(id: SettingId, state: &SettingsState) -> bool {
+    match id {
+        SettingId::ReplaceTaskManager => state.replace_tm != IntegrationState::Unavailable,
+        SettingId::StartWithWindows => state.start_with_windows != IntegrationState::Unavailable,
+        _ => true,
+    }
+}
+
+/// The command for using the control of `id` (`segment` is the chosen segment, if any).
+fn activation(id: SettingId, segment: Option<usize>) -> Option<Command> {
+    Some(match id {
+        SettingId::Refresh => match Refresh::ALL.get(segment?)? {
+            Refresh::Paused => Command::Pause,
+            &refresh => Command::SetRefreshInterval(refresh),
+        },
+        SettingId::Theme => Command::SetTheme(*THEMES.get(segment?)?),
+        SettingId::ConfirmEndTask => Command::ToggleEndTaskConfirmation,
+        SettingId::AlwaysOnTop => Command::ToggleAlwaysOnTop,
+        SettingId::CompactMode => Command::ToggleCompactMode,
+        SettingId::MinimizeToTray => Command::ToggleMinimizeToTray,
+        SettingId::CpuPerCore => Command::ToggleCpuPercentPerCore,
+        SettingId::ReplaceTaskManager => Command::ToggleReplaceTaskManager,
+        SettingId::StartWithWindows => Command::ToggleStartWithWindows,
+        SettingId::RecordInBackground => Command::ToggleRecordInBackground,
+        SettingId::ManageRules => Command::ShowRules,
+        SettingId::CheckUpdates => Command::ToggleCheckUpdates,
+        SettingId::CheckUpdatesNow => Command::CheckUpdatesNow,
+        SettingId::VirusTotal => Command::VirusTotalSettings,
+        SettingId::AboutApp => Command::About,
+    })
+}
+
+fn row_keys(id: SettingId) -> (Key, Key) {
+    ROWS.iter()
+        .find(|row| row.1 == id)
+        .map_or((Key::Title, Key::Title), |row| (row.2, row.3))
+}
+
+/// Size in DIPs of the control of `id`.
+fn control_size(id: SettingId) -> (f32, f32) {
+    match control_for(id, &SettingsState::default()) {
+        Control::Toggle(_) => (crate::gfx::TOGGLE_WIDTH, crate::gfx::TOGGLE_HEIGHT),
+        Control::Segments(keys, _) => (SEGMENT_WIDTH * keys.len() as f32, SEGMENT_HEIGHT),
+        Control::Button(_) => (BUTTON_WIDTH, BUTTON_HEIGHT),
+        Control::Status => (0.0, 0.0),
+    }
+}
+
+fn segment_rects(track: Rect, count: usize) -> Vec<Rect> {
+    let width = track.width() / count.max(1) as f32;
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                track.left + width * i as f32,
+                track.top,
+                track.left + width * (i + 1) as f32,
+                track.bottom,
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct RowLayout {
+    pub id: SettingId,
+    pub rect: Rect,
+    /// The rectangle the title and description are laid out in (narrower than `rect` when the
+    /// control is wider than the area `setting_row` keeps for it).
+    pub text: Rect,
+    pub control: Rect,
+}
+
+#[derive(Clone, Debug)]
+pub struct CardLayout {
+    pub section: Section,
+    pub rect: Rect,
+    pub title: Rect,
+    pub rows: Vec<RowLayout>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PageLayout {
+    pub nav_collapsed: bool,
+    pub nav: Vec<(Section, Rect)>,
+    pub viewport: Rect,
+    pub cards: Vec<CardLayout>,
+    pub content_height: f32,
+    pub max_scroll: f32,
+    /// The scroll actually used (clamped to `0..=max_scroll`).
+    pub scroll: f32,
+    /// Where each card starts inside the content, before scrolling.
+    card_offsets: Vec<f32>,
+}
+
+/// How many lines the description of `id` wraps to in `width`, whichever language it is shown in.
+fn description_lines(id: SettingId, width: f32) -> usize {
+    let (_, description) = row_keys(id);
+    let chars = [Language::English, Language::Italian]
+        .iter()
+        .map(|language| language.get(description).chars().count())
+        .max()
+        .unwrap_or(0);
+    let per_line = (width / CHAR_WIDTH).floor().max(8.0) as usize;
+    chars.div_ceil(per_line)
+}
+
+/// Where everything goes in `bounds`, scrolled by `scroll` DIPs (clamped to the content).
+pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32) -> PageLayout {
+    let header = bounds.top + EDGE + BACK_HEIGHT + EDGE;
+    let body = Rect::new(
+        bounds.left + EDGE,
+        header,
+        bounds.right - EDGE,
+        bounds.bottom - EDGE,
+    );
+    let collapsed = bounds.width() < COLLAPSE_BELOW;
+    let (nav, viewport) = if collapsed {
+        let width = body.width() / Section::ALL.len() as f32;
+        let nav = Section::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &section)| {
+                let left = body.left + width * i as f32;
+                (
+                    section,
+                    Rect::new(left, body.top, left + width, body.top + NAV_ITEM_HEIGHT),
+                )
+            })
+            .collect();
+        let viewport = Rect::new(
+            body.left,
+            body.top + NAV_ITEM_HEIGHT + NAV_GAP,
+            body.right,
+            body.bottom,
+        );
+        (nav, viewport)
+    } else {
+        let nav = Section::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, &section)| {
+                let top = body.top + (NAV_ITEM_HEIGHT + NAV_ITEM_GAP) * i as f32;
+                (
+                    section,
+                    Rect::new(body.left, top, body.left + NAV_WIDTH, top + NAV_ITEM_HEIGHT),
+                )
+            })
+            .collect();
+        let viewport = Rect::new(
+            body.left + NAV_WIDTH + NAV_GAP,
+            body.top,
+            body.right,
+            body.bottom,
+        );
+        (nav, viewport)
+    };
+    let card_width = viewport.width().min(CONTENT_MAX);
+    let mut offsets = Vec::new();
+    let mut cards = Vec::new();
+    let mut y = 0.0;
+    for section in Section::ALL {
+        let mut rows = Vec::new();
+        let mut row_top = y + CARD_TITLE_HEIGHT;
+        for &(_, id, _, _) in ROWS.iter().filter(|row| row.0 == section) {
+            let (control_width, control_height) = control_size(id);
+            let extra = (control_width - CONTROL_AREA).max(0.0);
+            let text_width = (card_width - TEXT_RESERVED - extra).max(0.0);
+            let lines = description_lines(id, text_width);
+            let height = ROW_MIN_HEIGHT.max(2.0 * ROW_PAD + TEXT_LINE * (1 + lines) as f32);
+            let left = viewport.left;
+            let rect = Rect::new(left, row_top, left + card_width, row_top + height);
+            let control_left = rect.right - ROW_PAD - control_width;
+            let control_top = rect.top + (height - control_height) / 2.0;
+            rows.push(RowLayout {
+                id,
+                rect,
+                text: Rect::new(rect.left, rect.top, rect.right - extra, rect.bottom),
+                control: Rect::new(
+                    control_left,
+                    control_top,
+                    control_left + control_width,
+                    control_top + control_height,
+                ),
+            });
+            row_top += height;
+        }
+        let bottom = row_top + CARD_PAD;
+        offsets.push(y);
+        cards.push(CardLayout {
+            section,
+            rect: Rect::new(viewport.left, y, viewport.left + card_width, bottom),
+            title: Rect::new(
+                viewport.left + ROW_PAD,
+                y,
+                viewport.left + card_width - ROW_PAD,
+                y + CARD_TITLE_HEIGHT,
+            ),
+            rows,
+        });
+        y = bottom + CARD_GAP;
+    }
+    let content_height = (y - CARD_GAP).max(0.0);
+    let max_scroll = (content_height - viewport.height()).max(0.0);
+    let scroll = scroll.clamp(0.0, max_scroll);
+    // Cards and rows were built at content coordinates: move them under the viewport.
+    let shift = viewport.top - scroll;
+    let down = |rect: Rect| Rect::new(rect.left, rect.top + shift, rect.right, rect.bottom + shift);
+    for card in &mut cards {
+        card.rect = down(card.rect);
+        card.title = down(card.title);
+        for row in &mut card.rows {
+            row.rect = down(row.rect);
+            row.text = down(row.text);
+            row.control = down(row.control);
+        }
+    }
+    PageLayout {
+        nav_collapsed: collapsed,
+        nav,
+        viewport,
+        cards,
+        content_height,
+        max_scroll,
+        scroll,
+        card_offsets: offsets,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Back,
+    Nav(Section),
+    Control(SettingId),
+    Segment(SettingId, usize),
+}
+
 #[derive(Default)]
 pub struct SettingsView {
     bounds: Rect,
+    dpi: u32,
     back: Rect,
-    hover_back: bool,
+    state: SettingsState,
+    loaded: bool,
+    page: PageLayout,
+    scroll: f32,
+    selected: Section,
+    hover: Option<Hit>,
+    focus: Option<SettingId>,
+    /// Toggles that changed lately, with the moment they did.
+    animations: Vec<(SettingId, Instant)>,
 }
 
 impl SettingsView {
@@ -35,20 +550,261 @@ impl SettingsView {
             self.back.bottom,
         )
     }
+
+    pub fn set_state(&mut self, state: SettingsState) {
+        if self.loaded {
+            for &(_, id, _, _) in ROWS {
+                if let (Control::Toggle(old), Control::Toggle(new)) =
+                    (control_for(id, &self.state), control_for(id, &state))
+                    && old != new
+                {
+                    self.animations.retain(|(other, _)| *other != id);
+                    self.animations.push((id, Instant::now()));
+                }
+            }
+        }
+        self.state = state;
+        self.loaded = true;
+        if self.focus.is_some_and(|id| !is_enabled(id, &self.state)) {
+            self.focus = None;
+        }
+    }
+
+    /// Whether a toggle is still sliding.
+    pub fn animating(&self) -> bool {
+        !self.animations.is_empty()
+    }
+
+    /// Ends finished toggle animations (all of them when `enabled` is false). Returns whether
+    /// one is still running.
+    pub fn animate(&mut self, enabled: bool) -> bool {
+        if enabled {
+            self.animations
+                .retain(|(_, start)| start.elapsed().as_secs_f32() * 1000.0 < TOGGLE_MS);
+        } else {
+            self.animations.clear();
+        }
+        self.animating()
+    }
+
+    fn progress(&self, id: SettingId, on: bool, motion: bool) -> f32 {
+        let target = if on { 1.0 } else { 0.0 };
+        let running = self.animations.iter().find(|(other, _)| *other == id);
+        let Some((_, start)) = running.filter(|_| motion) else {
+            return target;
+        };
+        let t = (start.elapsed().as_secs_f32() * 1000.0 / TOGGLE_MS).min(1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        if on { eased } else { 1.0 - eased }
+    }
+
+    fn row(&self, id: SettingId) -> Option<&RowLayout> {
+        self.page
+            .cards
+            .iter()
+            .flat_map(|card| &card.rows)
+            .find(|row| row.id == id)
+    }
+
+    /// The controls Tab visits, in order.
+    fn focusable(&self) -> Vec<SettingId> {
+        ROWS.iter()
+            .map(|row| row.1)
+            .filter(|&id| {
+                is_enabled(id, &self.state)
+                    && !matches!(control_for(id, &self.state), Control::Status)
+            })
+            .collect()
+    }
+
+    /// Moves the keyboard focus to the next (or previous) control, wrapping around.
+    pub fn focus_step(&mut self, backward: bool) -> Response {
+        let order = self.focusable();
+        if order.is_empty() {
+            return Response::default();
+        }
+        let position = self
+            .focus
+            .and_then(|id| order.iter().position(|&other| other == id));
+        let next = match (position, backward) {
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+            (Some(p), false) => (p + 1) % order.len(),
+            (Some(p), true) => (p + order.len() - 1) % order.len(),
+        };
+        self.focus = Some(order[next]);
+        self.ensure_visible(order[next]);
+        Response::changed()
+    }
+
+    fn relayout(&mut self) {
+        self.page = layout_page(self.bounds, Dpi::new(self.dpi), self.scroll);
+        self.scroll = self.page.scroll;
+    }
+
+    /// Scrolls so that the row `id` is fully inside the viewport.
+    fn ensure_visible(&mut self, id: SettingId) {
+        let Some(row) = self.row(id) else {
+            return;
+        };
+        let view = self.page.viewport;
+        if row.rect.top < view.top {
+            self.scroll -= view.top - row.rect.top;
+        } else if row.rect.bottom > view.bottom {
+            self.scroll += row.rect.bottom - view.bottom;
+        } else {
+            return;
+        }
+        self.relayout();
+        self.sync_selected();
+    }
+
+    /// The section whose card is at the top of the viewport.
+    fn sync_selected(&mut self) {
+        let scroll = self.page.scroll;
+        if let Some(index) = self
+            .page
+            .card_offsets
+            .iter()
+            .rposition(|&offset| offset <= scroll + 1.0)
+        {
+            self.selected = Section::ALL[index];
+        }
+    }
+
+    fn scroll_by(&mut self, delta: f32) -> Response {
+        let before = self.scroll;
+        self.scroll += delta;
+        self.relayout();
+        self.sync_selected();
+        if self.scroll == before {
+            Response::default()
+        } else {
+            Response::changed()
+        }
+    }
+
+    fn hit(&self, point: Point) -> Option<Hit> {
+        if self.back.contains(point) {
+            return Some(Hit::Back);
+        }
+        if let Some((section, _)) = self.page.nav.iter().find(|(_, rect)| rect.contains(point)) {
+            return Some(Hit::Nav(*section));
+        }
+        if !self.page.viewport.contains(point) {
+            return None;
+        }
+        for row in self.page.cards.iter().flat_map(|card| &card.rows) {
+            if !row.control.contains(point) || !is_enabled(row.id, &self.state) {
+                continue;
+            }
+            return match control_for(row.id, &self.state) {
+                Control::Segments(keys, _) => segment_rects(row.control, keys.len())
+                    .iter()
+                    .position(|rect| rect.contains(point))
+                    .map(|index| Hit::Segment(row.id, index)),
+                Control::Status => None,
+                _ => Some(Hit::Control(row.id)),
+            };
+        }
+        None
+    }
+
+    fn command(command: Option<Command>) -> Response {
+        Response {
+            command,
+            ..Response::changed()
+        }
+    }
+
+    fn set_hover(&mut self, hover: Option<Hit>) -> Response {
+        if hover == self.hover {
+            return Response::default();
+        }
+        self.hover = hover;
+        Response::changed()
+    }
+
+    fn paint_row(
+        &self,
+        gfx: &mut Graphics,
+        context: &PaintContext<'_>,
+        row: &RowLayout,
+    ) -> Result<()> {
+        let theme = context.theme;
+        let (title, description) = row_keys(row.id);
+        let enabled = is_enabled(row.id, &self.state);
+        let wide = row.text.right < row.rect.right;
+        let hover_row = !wide
+            && matches!(
+                self.hover,
+                Some(Hit::Control(id) | Hit::Segment(id, _)) if id == row.id
+            );
+        gfx.setting_row(
+            row.text,
+            context.language.get(title),
+            Some(context.language.get(description)),
+            hover_row,
+        )?;
+        let ring = match control_for(row.id, &self.state) {
+            Control::Toggle(on) => {
+                let hover = self.hover == Some(Hit::Control(row.id));
+                let progress = self.progress(row.id, on, theme.motion);
+                gfx.toggle(row.control, on, progress, hover, enabled);
+                row.control.height() / 2.0
+            }
+            Control::Segments(keys, active) => {
+                gfx.segmented(row.control);
+                for (index, (rect, key)) in segment_rects(row.control, keys.len())
+                    .into_iter()
+                    .zip(keys)
+                    .enumerate()
+                {
+                    let hover = self.hover == Some(Hit::Segment(row.id, index));
+                    gfx.segment(rect, index == active, hover);
+                    gfx.text(
+                        context.language.get(*key),
+                        rect,
+                        TextStyle::Center,
+                        theme.text,
+                    )?;
+                }
+                row.control.height() / 2.0
+            }
+            Control::Button(key) => {
+                gfx.button(row.control, self.hover == Some(Hit::Control(row.id)));
+                gfx.text(
+                    context.language.get(key),
+                    row.control,
+                    TextStyle::Center,
+                    theme.text,
+                )?;
+                8.0
+            }
+            Control::Status => return Ok(()),
+        };
+        if gfx.keyboard_focus && self.focus == Some(row.id) {
+            gfx.focus_ring(row.control, ring);
+        }
+        Ok(())
+    }
 }
 
 impl View for SettingsView {
-    fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
+    fn layout(&mut self, bounds: Rect, dpi: Dpi) {
         self.bounds = bounds;
+        self.dpi = dpi.value();
         let top = bounds.top + EDGE;
         let left = bounds.left + EDGE;
         self.back = Rect::new(left, top, left + BACK_WIDTH, top + BACK_HEIGHT);
+        self.relayout();
+        self.sync_selected();
     }
 
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
         let theme = context.theme;
         gfx.card(self.back);
-        if self.hover_back {
+        if self.hover == Some(Hit::Back) {
             gfx.highlight(self.back, false, false);
         }
         let label = format!("← {}", context.language.get(Key::Back));
@@ -58,23 +814,105 @@ impl View for SettingsView {
             self.title_rect(),
             TextStyle::Large,
             theme.text,
-        )
+        )?;
+        for &(section, rect) in &self.page.nav {
+            gfx.nav_item(
+                rect,
+                context.language.get(section.title()),
+                self.selected == section,
+                self.hover == Some(Hit::Nav(section)),
+            )?;
+        }
+        let viewport = self.page.viewport;
+        gfx.clip(viewport, |gfx| {
+            for card in &self.page.cards {
+                if card.rect.bottom < viewport.top || card.rect.top > viewport.bottom {
+                    continue;
+                }
+                gfx.card(card.rect);
+                gfx.text(
+                    context.language.get(card.section.title()),
+                    card.title,
+                    TextStyle::Section,
+                    theme.text,
+                )?;
+                for row in &card.rows {
+                    self.paint_row(gfx, context, row)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn mouse(&mut self, event: MouseEvent) -> Response {
         match event {
-            MouseEvent::Down(point, _) if self.back.contains(point) => Response {
-                command: Some(Command::CloseSettings),
-                ..Response::default()
+            MouseEvent::Down(point, _) => match self.hit(point) {
+                Some(Hit::Back) => Self::command(Some(Command::CloseSettings)),
+                Some(Hit::Nav(section)) => {
+                    let index = Section::ALL.iter().position(|&s| s == section).unwrap_or(0);
+                    self.scroll = self.page.card_offsets.get(index).copied().unwrap_or(0.0);
+                    self.relayout();
+                    self.selected = section;
+                    Response::changed()
+                }
+                Some(Hit::Control(id)) => {
+                    self.focus = Some(id);
+                    Self::command(activation(id, None))
+                }
+                Some(Hit::Segment(id, index)) => {
+                    self.focus = Some(id);
+                    Self::command(activation(id, Some(index)))
+                }
+                None => Response::default(),
             },
-            MouseEvent::Move(point) => self.set_hover(self.back.contains(point)),
-            MouseEvent::Leave => self.set_hover(false),
+            MouseEvent::Move(point) => {
+                let hit = self.hit(point);
+                self.set_hover(hit)
+            }
+            MouseEvent::Leave => self.set_hover(None),
+            MouseEvent::Wheel {
+                delta,
+                horizontal: false,
+                ..
+            } => self.scroll_by(-(f32::from(delta) / WHEEL_DELTA) * SCROLL_STEP),
             _ => Response::default(),
         }
     }
 
-    fn key(&mut self, _key: Navigation, _modifiers: Modifiers) -> Response {
-        Response::default()
+    fn key(&mut self, key: Navigation, _modifiers: Modifiers) -> Response {
+        let page = self.page.viewport.height();
+        match key {
+            Navigation::Toggle => match self.focus {
+                Some(id) if !matches!(control_for(id, &self.state), Control::Segments(..)) => {
+                    Self::command(activation(id, None))
+                }
+                _ => Response::default(),
+            },
+            Navigation::Up => self.focus_step(true),
+            Navigation::Down => self.focus_step(false),
+            Navigation::Left | Navigation::Right => {
+                let Some(id) = self.focus else {
+                    return Response::default();
+                };
+                let Control::Segments(keys, active) = control_for(id, &self.state) else {
+                    return Response::default();
+                };
+                let next = if key == Navigation::Left {
+                    active.saturating_sub(1)
+                } else {
+                    (active + 1).min(keys.len() - 1)
+                };
+                if next == active {
+                    Response::default()
+                } else {
+                    Self::command(activation(id, Some(next)))
+                }
+            }
+            Navigation::PageUp => self.scroll_by(-page),
+            Navigation::PageDown => self.scroll_by(page),
+            Navigation::Home => self.scroll_by(-self.scroll),
+            Navigation::End => self.scroll_by(self.page.max_scroll),
+        }
     }
 
     fn on_snapshot(&mut self, _snapshot: Arc<Snapshot>) {}
@@ -84,12 +922,177 @@ impl View for SettingsView {
     }
 }
 
-impl SettingsView {
-    fn set_hover(&mut self, hover: bool) -> Response {
-        if hover == self.hover_back {
-            return Response::default();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{commands::Refresh, strings::Language, theme::ThemePreference};
+
+    fn view(width: f32, height: f32) -> SettingsView {
+        let mut view = SettingsView::default();
+        view.set_state(SettingsState {
+            refresh: Refresh::OneSecond,
+            ..SettingsState::default()
+        });
+        view.layout(Rect::new(0.0, 0.0, width, height), Dpi::new(96));
+        view
+    }
+
+    fn click(view: &mut SettingsView, at: Rect) -> Response {
+        let point = Point {
+            x: (at.left + at.right) / 2.0,
+            y: (at.top + at.bottom) / 2.0,
+        };
+        view.mouse(MouseEvent::Down(point, Modifiers::default()))
+    }
+
+    fn control_of(view: &SettingsView, id: SettingId) -> Rect {
+        view.row(id).expect("row exists").control
+    }
+
+    fn segment_of(view: &SettingsView, id: SettingId, index: usize) -> Rect {
+        let Control::Segments(keys, _) = control_for(id, &view.state) else {
+            panic!("not a segmented row");
+        };
+        segment_rects(control_of(view, id), keys.len())[index]
+    }
+
+    #[test]
+    fn every_row_has_title_and_description() {
+        for (_, _, title, description) in ROWS {
+            for language in [Language::English, Language::Italian] {
+                assert!(!language.get(*title).trim().is_empty());
+                assert!(!language.get(*description).trim().is_empty());
+            }
         }
-        self.hover_back = hover;
-        Response::changed()
+    }
+
+    #[test]
+    fn nav_collapses_below_640_dip() {
+        let wide = layout_page(Rect::new(0.0, 0.0, 640.0, 800.0), Dpi::new(96), 0.0);
+        assert!(!wide.nav_collapsed);
+        assert_eq!(wide.nav[0].1.width(), 200.0);
+        assert!(wide.nav[1].1.top > wide.nav[0].1.top);
+        let narrow = layout_page(Rect::new(0.0, 0.0, 639.0, 800.0), Dpi::new(96), 0.0);
+        assert!(narrow.nav_collapsed);
+        assert!(narrow.nav.iter().all(|(_, r)| r.top == narrow.nav[0].1.top));
+        assert!(narrow.viewport.top >= narrow.nav[0].1.bottom);
+        assert!(
+            wide.cards
+                .iter()
+                .flat_map(|c| &c.rows)
+                .all(|r| r.rect.height() >= 56.0)
+        );
+    }
+
+    #[test]
+    fn scroll_is_clamped_to_content() {
+        let bounds = Rect::new(0.0, 0.0, 900.0, 400.0);
+        let top = layout_page(bounds, Dpi::new(96), -50.0);
+        assert_eq!(top.scroll, 0.0);
+        assert!(top.max_scroll > 0.0);
+        let end = layout_page(bounds, Dpi::new(96), 1.0e9);
+        assert_eq!(end.scroll, end.max_scroll);
+        assert!((end.content_height - end.viewport.height() - end.max_scroll).abs() < 0.01);
+        let tall = layout_page(Rect::new(0.0, 0.0, 900.0, 5000.0), Dpi::new(96), 300.0);
+        assert_eq!((tall.max_scroll, tall.scroll), (0.0, 0.0));
+    }
+
+    #[test]
+    fn clicking_section_scrolls_to_its_card() {
+        let mut view = view(900.0, 400.0);
+        let nav = view
+            .page
+            .nav
+            .iter()
+            .find(|(section, _)| *section == Section::Privacy)
+            .expect("nav item")
+            .1;
+        let response = click(&mut view, nav);
+        assert!(response.changed);
+        assert!(view.page.scroll > 0.0);
+        let card = view
+            .page
+            .cards
+            .iter()
+            .find(|card| card.section == Section::Privacy)
+            .expect("card");
+        let at_top = (card.rect.top - view.page.viewport.top).abs() < 0.5;
+        assert!(at_top || view.page.scroll == view.page.max_scroll);
+        assert_eq!(view.selected, Section::Privacy);
+    }
+
+    #[test]
+    fn toggle_row_emits_its_command() {
+        let mut view = view(900.0, 3000.0);
+        let rect = control_of(&view, SettingId::AlwaysOnTop);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::ToggleAlwaysOnTop)
+        );
+    }
+
+    #[test]
+    fn theme_segment_emits_set_theme() {
+        let mut view = view(900.0, 3000.0);
+        let dark = segment_of(&view, SettingId::Theme, 2);
+        assert_eq!(
+            click(&mut view, dark).command,
+            Some(Command::SetTheme(ThemePreference::Dark))
+        );
+    }
+
+    #[test]
+    fn refresh_segment_emits_interval() {
+        let mut view = view(900.0, 3000.0);
+        let two = segment_of(&view, SettingId::Refresh, 2);
+        assert_eq!(
+            click(&mut view, two).command,
+            Some(Command::SetRefreshInterval(
+                Refresh::from_millis(2000).unwrap()
+            ))
+        );
+        let paused = segment_of(&view, SettingId::Refresh, 4);
+        assert_eq!(click(&mut view, paused).command, Some(Command::Pause));
+    }
+
+    #[test]
+    fn unavailable_integration_toggle_is_disabled_and_inert() {
+        let mut view = view(900.0, 3000.0);
+        assert_eq!(view.state.replace_tm, IntegrationState::Unavailable);
+        let rect = control_of(&view, SettingId::ReplaceTaskManager);
+        assert_eq!(click(&mut view, rect).command, None);
+        assert!(!view.focusable().contains(&SettingId::ReplaceTaskManager));
+        let mut state = view.state.clone();
+        state.replace_tm = IntegrationState::Off;
+        view.set_state(state);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::ToggleReplaceTaskManager)
+        );
+    }
+
+    #[test]
+    fn focus_cycles_through_controls_in_order() {
+        let mut view = view(900.0, 3000.0);
+        let order = view.focusable();
+        assert_eq!(order[0], SettingId::Refresh);
+        for expected in &order {
+            assert!(view.focus_step(false).changed);
+            assert_eq!(view.focus, Some(*expected));
+        }
+        view.focus_step(false);
+        assert_eq!(view.focus, Some(order[0]));
+        view.focus_step(true);
+        assert_eq!(view.focus, order.last().copied());
+    }
+
+    #[test]
+    fn space_on_focused_toggle_emits_command() {
+        let mut view = view(900.0, 3000.0);
+        while view.focus != Some(SettingId::AlwaysOnTop) {
+            view.focus_step(false);
+        }
+        let response = view.key(Navigation::Toggle, Modifiers::default());
+        assert_eq!(response.command, Some(Command::ToggleAlwaysOnTop));
     }
 }

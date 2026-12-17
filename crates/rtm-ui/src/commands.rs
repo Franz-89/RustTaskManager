@@ -124,6 +124,8 @@ pub enum Command {
     RestartExplorer,
     RestartAsAdministrator,
     ToggleAlwaysOnTop,
+    /// Turn the "are you sure?" prompt before ending a task on or off.
+    ToggleEndTaskConfirmation,
     SetTheme(ThemePreference),
     ToggleCompactMode,
     ToggleMinimizeToTray,

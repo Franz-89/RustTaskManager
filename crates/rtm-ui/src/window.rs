@@ -393,11 +393,16 @@ fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
             Command::FocusSearch
         }
         VK_S if ctrl && !shift => Command::ExportSnapshot,
+        VK_RETURN if !searching && app.on_settings_tab() => Command::Navigate(Navigation::Toggle),
         VK_RETURN if !searching && app.on_processes_tab() => Command::ShowDetails,
         VK_ESCAPE if !ctrl && !shift && app.on_settings_tab() => Command::CloseSettings,
         VK_ESCAPE if !ctrl && !shift => Command::ClearSearch,
         VK_TAB if ctrl => {
             app.switch_tab();
+            return true;
+        }
+        VK_TAB if app.on_settings_tab() => {
+            app.settings_focus_step(shift);
             return true;
         }
         VK_1..=VK_5 if ctrl && !shift => {
@@ -733,6 +738,8 @@ extern "system" fn window_proc(
                 for prompt in prompts {
                     prompt.show();
                 }
+                // A prompt may have changed the autostart entry.
+                with_app(hwnd, App::refresh_settings);
             }
             return 0;
         }
@@ -1002,6 +1009,9 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
             }
         }
     }
+    // A dialog may have changed what the Settings page shows (a cancelled UAC changes nothing,
+    // so the switch goes back to what the registry says).
+    app.borrow_mut().refresh_settings();
 }
 
 fn background_color() -> u32 {

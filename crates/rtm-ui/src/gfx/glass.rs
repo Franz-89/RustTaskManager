@@ -897,10 +897,8 @@ pub fn knob_x(rect: Rect, progress: f32) -> f32 {
     rect.left + radius + travel * progress.clamp(0.0, 1.0)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
-const TOGGLE_WIDTH: f32 = 40.0;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the Settings page"))]
-const TOGGLE_HEIGHT: f32 = 20.0;
+pub(crate) const TOGGLE_WIDTH: f32 = 40.0;
+pub(crate) const TOGGLE_HEIGHT: f32 = 20.0;
 const KNOB_INSET: f32 = 2.0;
 const DISABLED_ALPHA: f32 = 0.4;
 /// Width reserved for the control on the right of a setting row.

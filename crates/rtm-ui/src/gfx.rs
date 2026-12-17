@@ -3,7 +3,7 @@ use crate::{
     theme::{Color, Theme},
 };
 mod glass;
-pub(crate) use glass::{Glass, wrap_lines};
+pub(crate) use glass::{Glass, TOGGLE_HEIGHT, TOGGLE_WIDTH, wrap_lines};
 use rtm_core::model::Icon;
 use std::{
     collections::HashMap,

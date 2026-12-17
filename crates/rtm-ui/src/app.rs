@@ -31,8 +31,11 @@ use crate::{
     },
     view_model::{Column, Mode, RowKind, Section, ViewState},
     views::{
-        View, diagnosis::DiagnosisView, performance::PerformanceView, processes::ProcessView,
-        settings::SettingsView,
+        View,
+        diagnosis::DiagnosisView,
+        performance::PerformanceView,
+        processes::ProcessView,
+        settings::{IntegrationState, SettingsState, SettingsView},
     },
     who::{self, WhoQuery, WhoState},
     window::{self, SearchEdit},
@@ -389,6 +392,7 @@ impl App {
 
     pub fn animate(&mut self) {
         let enabled = self.theme.motion && !self.geometry.minimized && !self.hidden_to_tray;
+        let settings_running = self.tab == Tab::Settings && self.settings_view.animate(enabled);
         let m = &mut self.motion;
         if m.lens.is_some() {
             let t = ease(&mut m.lens, 180.0, enabled);
@@ -418,7 +422,7 @@ impl App {
         }
         window::animation_timer(
             self.hwnd,
-            m.lens.is_some() || m.sheet.is_some() || m.pane.is_some(),
+            m.lens.is_some() || m.sheet.is_some() || m.pane.is_some() || settings_running,
         );
         if pane {
             self.p5_place_filter();
@@ -1552,6 +1556,75 @@ impl App {
     }
 
     pub fn execute(&mut self, command: Command) {
+        self.run_command(command);
+        if self.tab == Tab::Settings {
+            self.refresh_settings();
+        }
+    }
+
+    /// What the Settings page shows, read from the app and, for the integrations, the registry.
+    fn settings_state(&self) -> SettingsState {
+        let installed_path = ifeo::checked_exe_path().is_ok();
+        let state_of = |off_on_broken: Option<IntegrationState>| {
+            if installed_path {
+                off_on_broken.unwrap_or(IntegrationState::Off)
+            } else {
+                IntegrationState::Unavailable
+            }
+        };
+        let replace_tm = state_of(Some(match ifeo::query_status() {
+            ifeo::IfeoStatus::Disabled => IntegrationState::Off,
+            ifeo::IfeoStatus::EnabledByUs => IntegrationState::On,
+            ifeo::IfeoStatus::EnabledByOther(_) => IntegrationState::Broken,
+        }));
+        let start_with_windows = state_of(
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| autostart::ownership(&exe).ok())
+                .map(|ownership| match ownership {
+                    autostart::Ownership::Absent => IntegrationState::Off,
+                    autostart::Ownership::Ours => IntegrationState::On,
+                    autostart::Ownership::Foreign(_) => IntegrationState::Broken,
+                }),
+        );
+        SettingsState {
+            refresh: self.refresh,
+            confirm_end_task: !self.actions.skip_confirmation,
+            always_on_top: self.always_on_top,
+            compact_mode: self.compact_mode,
+            minimize_to_tray: self.minimize_to_tray,
+            cpu_per_core: self.processes.state.cpu_per_core,
+            theme: theme::preference(),
+            system_dark: theme::system_prefers_dark(),
+            replace_tm,
+            start_with_windows,
+            record_in_background: self.record_in_background,
+            check_updates: self.p5.check_updates(),
+            vt_key_saved: phase5a::vt_key_path().is_some_and(|path| path.exists()),
+        }
+    }
+
+    /// Reads the settings again into the Settings page and redraws it.
+    pub(crate) fn refresh_settings(&mut self) {
+        if self.tab != Tab::Settings {
+            return;
+        }
+        let state = self.settings_state();
+        self.settings_view.set_state(state);
+        if self.settings_view.animating() {
+            self.animate();
+        }
+        self.request_paint();
+        self.sync_uia(false);
+    }
+
+    /// Tab / Shift+Tab on the Settings page.
+    pub fn settings_focus_step(&mut self, backward: bool) {
+        let response = self.settings_view.focus_step(backward);
+        self.apply_response(response);
+    }
+
+    fn run_command(&mut self, command: Command) {
         match command {
             Command::OpenSettings => {
                 if self.compact_mode {
@@ -1830,6 +1903,9 @@ impl App {
             Command::RestartExplorer => {
                 explorer::restart_explorer();
                 return;
+            }
+            Command::ToggleEndTaskConfirmation => {
+                self.actions.skip_confirmation = !self.actions.skip_confirmation;
             }
             Command::ToggleAlwaysOnTop => {
                 self.always_on_top = !self.always_on_top;
