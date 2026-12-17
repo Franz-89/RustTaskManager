@@ -80,7 +80,7 @@ Il lavoro è fallito, anche se funziona, se:
 1. Il processo normale avvia l'helper elevato `rtm.exe --install [--replace-tm] [--start-menu]` e aspetta il risultato, con lo stesso timeout di 60 s di IFEO.
 2. L'helper elevato:
    - crea la cartella;
-   - copia l'exe in modo atomico (copia in un file temporaneo nella cartella di destinazione, poi rinomina). Se la copia installata è in esecuzione (succede spesso, per esempio nell'area di notifica con "Avvia con Windows"), si usa la **rinomina a lato**: `rtm.exe` diventa `rtm.old.exe`, che Windows permette di rinominare anche mentre è in esecuzione, e il nuovo exe prende il suo posto. `rtm.old.exe` si cancella al primo avvio successivo. *(Scelta del designer.)*
+   - copia l'exe in modo atomico (copia in un file temporaneo nella cartella di destinazione, poi rinomina). Se la copia installata è in esecuzione (succede spesso, per esempio nell'area di notifica con "Avvia con Windows"), si usa la **rinomina a lato**: `rtm.exe` diventa `rtm.old.exe`, che Windows permette di rinominare anche mentre è in esecuzione, e il nuovo exe prende il suo posto. `rtm.old.exe` viene cancellato al riavvio: l'helper elevato lo programma con `MoveFileExW(DELAY_UNTIL_REBOOT)`, perché una copia non elevata non può cancellare file in Program Files. *(Scelta del designer.)*
    - se richiesto, crea il collegamento in `%ProgramData%\Microsoft\Windows\Start Menu\Programs\RustTaskManager.lnk` (IShellLink);
    - scrive la voce di disinstallazione `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager`: DisplayName, DisplayVersion, Publisher, DisplayIcon, InstallLocation, `UninstallString = "<dest>\rtm.exe" --uninstall`, EstimatedSize, NoModify=1, NoRepair=1;
    - se richiesto, imposta IFEO sul percorso **installato**, riusando `ifeo.rs`, con `force` se c'era un valore vecchio che punta a un nostro exe inesistente.
@@ -204,7 +204,7 @@ Le voci attuali del menu "⋯" restano tutte, per chi le usa già.
 - **Etichette nelle schede** (Prestazioni, Diagnosi, Dettagli): un piccolo **ⓘ** accanto all'etichetta, con lo stesso tooltip.
 - **Tooltip:**
   - disegnato a vetro, larghezza massima circa 320 DIP, termine in grassetto più il testo;
-  - compare dopo circa 500 ms di hover, oppure subito quando ⓘ riceve il fuoco da tastiera;
+  - compare dopo circa 500 ms di hover. Da tastiera non si usa il fuoco sulla ⓘ: chi usa l'Assistente vocale riceve lo stesso testo come `HelpText` *(modifica decisa durante il piano)*;
   - sparisce quando il mouse esce, con lo scorrimento o con un tasto;
   - usa un solo timer, quindi nessun ridisegno quando l'app è inattiva.
 - **UIA:** lo stesso testo va in `HelpText` dell'intestazione o dell'etichetta, così lo legge anche l'Assistente vocale.
