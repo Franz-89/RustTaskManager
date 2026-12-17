@@ -359,7 +359,12 @@ pub fn install_title(status: &InstallStatus, language: Language) -> String {
 /// The title of the row `id` (only the install row's depends on the state).
 fn row_title(id: SettingId, state: &SettingsState, language: Language) -> String {
     if id == SettingId::Install {
-        install_title(&state.install, language)
+        let title = install_title(&state.install, language);
+        if state.replace_tm == IntegrationState::Broken {
+            format!("{title} - {}", language.get(Key::SettingReplaceBroken))
+        } else {
+            title
+        }
     } else if id == SettingId::ReplaceTaskManager && state.replace_tm == IntegrationState::Broken {
         language.get(Key::SettingReplaceBroken).to_owned()
     } else {
@@ -1555,6 +1560,35 @@ mod tests {
             click(&mut view, rect).command,
             Some(Command::RepairIntegration)
         );
+    }
+
+    #[test]
+    fn broken_replacement_is_exposed_to_uia_and_install_row_warns() {
+        let mut view = view(900.0, 3000.0);
+        let mut state = view.state.clone();
+        state.replace_tm = IntegrationState::Broken;
+        view.set_state(state);
+        let uia = view.uia(Language::English);
+        let row = uia
+            .rows
+            .iter()
+            .find(|row| row.id == SettingId::ReplaceTaskManager)
+            .unwrap();
+        assert_eq!(row.kind, UiaSettingKind::Button);
+        assert!(row.enabled);
+        assert!(!row.help.is_empty());
+        assert!(row.name.contains("no longer exists"));
+        assert!(view.focusable().contains(&SettingId::ReplaceTaskManager));
+        assert_eq!(
+            view.command_for(SettingId::ReplaceTaskManager, None),
+            Some(Command::RepairIntegration)
+        );
+        let install = uia
+            .rows
+            .iter()
+            .find(|row| row.id == SettingId::Install)
+            .unwrap();
+        assert!(install.name.contains("no longer exists"));
     }
 
     #[test]

@@ -797,7 +797,7 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
             if !ensure_target(owner, language) {
                 return;
             }
-            (IfeoMode::Enable, true)
+            (IfeoMode::Enable, false)
         }
     };
     run_toggle(owner, language, mode, force);
@@ -805,9 +805,19 @@ pub fn toggle_from_ui(owner: HWND, language: Language) {
 
 /// Handles `Command::RepairIntegration`: points the replacement at the installed copy again.
 pub fn repair_from_ui(owner: HWND, language: Language) {
-    if ensure_target(owner, language) {
-        run_toggle(owner, language, IfeoMode::Enable, true);
+    // The page may be stale: only a value that is still broken is repaired, and never forced.
+    if !repair_allowed(&query_status()) {
+        super::post_settings_refresh(owner as isize);
+        return;
     }
+    if ensure_target(owner, language) {
+        run_toggle(owner, language, IfeoMode::Enable, false);
+    }
+}
+
+/// Whether Repair may start the helper for `status`.
+fn repair_allowed(status: &IfeoStatus) -> bool {
+    matches!(status, IfeoStatus::Broken(_))
 }
 
 /// Runs the change on a worker thread (the registry write or the elevated helper).
@@ -858,7 +868,7 @@ fn ensure_target(owner: HWND, language: Language) -> bool {
         show_error_dialog(
             owner,
             language.get(Key::ReplaceTaskManager),
-            language.get(Key::IfeoUnsafeTitle),
+            language.get(Key::InstallRequiredTitle),
             language.get(Key::InstallRequiredBody),
         );
     } else {
@@ -1293,5 +1303,13 @@ mod tests {
         assert_eq!(target_from(None), Err(ERROR_BAD_PATHNAME));
         let exe = PathBuf::from(r"C:\Program Files\RustTaskManager\rtm.exe");
         assert_eq!(target_from(Some(exe.clone())), Ok(exe));
+    }
+
+    #[test]
+    fn repair_only_runs_for_a_broken_value() {
+        assert!(repair_allowed(&IfeoStatus::Broken("x".into())));
+        assert!(!repair_allowed(&IfeoStatus::EnabledByOther("x".into())));
+        assert!(!repair_allowed(&IfeoStatus::EnabledByUs));
+        assert!(!repair_allowed(&IfeoStatus::Disabled));
     }
 }

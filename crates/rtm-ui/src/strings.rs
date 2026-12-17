@@ -446,6 +446,7 @@ strings! {
     SettingInstallInstalled => ("Installed in {path}", "Installato in {path}"),
     RepairButton => ("Repair", "Ripara"),
     SettingReplaceBroken => ("Ctrl+Shift+Esc points to a file that no longer exists", "Ctrl+Shift+Esc punta a un file che non esiste più"),
+    InstallRequiredTitle => ("Installation required", "Installazione richiesta"),
     InstallRequiredBody => ("Install RustTaskManager to use this option.", "Installa RustTaskManager per usare questa opzione."),
     SettingInstallDesc => ("A copy in Program Files is required to replace Task Manager and start with Windows.", "Una copia in Programmi serve per sostituire Gestione attività e per avviarsi con Windows."),
     InstallFailedTitle => ("Couldn't install RustTaskManager", "Impossibile installare RustTaskManager"),
