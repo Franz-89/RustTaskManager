@@ -64,7 +64,7 @@ impl Default for Settings {
             services_non_microsoft: false,
             cpu_per_core: false,
             details_height: 0,
-            check_updates: false,
+            check_updates: true,
             last_update_check: 0,
             install_prompt_dismissed: None,
         }

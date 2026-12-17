@@ -2631,7 +2631,7 @@ mod tests {
         );
         assert!(tree.help_text(install).is_some_and(|help| !help.is_empty()));
         assert_eq!(tree.toggle_state(SettingId::OfferStartMenu), Some(true));
-        assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(false));
+        assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(true));
         // The switches are Toggle controls and the buttons Invoke controls (providers key on this).
         assert!(matches!(
             tree.setting_kind(SettingId::OfferStartMenu),
@@ -2639,7 +2639,7 @@ mod tests {
         ));
         assert!(matches!(
             tree.setting_kind(SettingId::OfferReplaceTm),
-            Some(UiaSettingKind::Toggle(false))
+            Some(UiaSettingKind::Toggle(true))
         ));
         assert_eq!(
             tree.setting_kind(SettingId::OfferInstall),
