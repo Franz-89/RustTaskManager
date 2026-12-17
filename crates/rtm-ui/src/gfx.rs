@@ -525,13 +525,17 @@ impl Px {
     }
 }
 
+/// Extra pixels around the ink: horizontally for the ClearType spread and glyph snapping,
+/// vertically for antialiasing.
+const INK_MARGIN_X: i32 = 2;
+
 /// Pixels a text draw can touch: the layout box at (`left`, `top`) DIPs, sized `width` x `height`,
-/// grown by its ink `overhang` and one antialias pixel, scaled to pixels.
+/// grown by its ink `overhang` and a small antialias margin, scaled to pixels.
 fn ink_reach(left: f32, top: f32, width: f32, height: f32, overhang: Overhang, scale: f32) -> Px {
     Px {
-        left: ((left - overhang.left) * scale).floor() as i32 - 1,
+        left: ((left - overhang.left) * scale).floor() as i32 - INK_MARGIN_X,
         top: ((top - overhang.top) * scale).floor() as i32 - 1,
-        right: ((left + width + overhang.right) * scale).ceil() as i32 + 1,
+        right: ((left + width + overhang.right) * scale).ceil() as i32 + INK_MARGIN_X,
         bottom: ((top + height + overhang.bottom) * scale).ceil() as i32 + 1,
     }
 }
@@ -1472,16 +1476,13 @@ impl Graphics {
         // The GDI clip of the memory DC does not stop glyphs from being blended, so the pixels of
         // the strips of the text's real ink outside the clip are saved before drawing and put
         // back after. Text whose ink stays inside the clip pays nothing.
-        let overhang = self
-            .text
-            .layout(text, rect.width(), rect.height(), style)?
-            .overhang;
+        let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
         let reach = ink_reach(
             rect.left,
             rect.top - self.dpi.dips(self.origin),
             rect.width(),
             rect.height(),
-            overhang,
+            entry.overhang,
             self.dpi.scale(),
         )
         .intersect(self.surface.bounds());
@@ -1491,7 +1492,14 @@ impl Graphics {
         for strip in strips.iter().filter(|strip| !strip.is_empty()) {
             self.surface.copy_out(*strip, &mut saved);
         }
-        let result = self.draw_runs(text, rect, style, color);
+        let result = Self::draw_runs(
+            &self.target,
+            &self.params,
+            &entry.recording,
+            rect,
+            self.dpi.dips(self.origin),
+            color,
+        );
         let mut at = 0;
         for strip in strips.iter().filter(|strip| !strip.is_empty()) {
             at += self.surface.copy_back(*strip, &saved[at..]);
@@ -1500,9 +1508,14 @@ impl Graphics {
         result
     }
 
-    fn draw_runs(&mut self, text: &str, rect: Rect, style: TextStyle, color: Color) -> Result<()> {
-        let entry = self.text.layout(text, rect.width(), rect.height(), style)?;
-        let recording = &entry.recording;
+    fn draw_runs(
+        target: &IDWriteBitmapRenderTarget,
+        params: &IDWriteRenderingParams,
+        recording: &Recording,
+        rect: Rect,
+        origin_dips: f32,
+        color: Color,
+    ) -> Result<()> {
         let color = COLORREF(color.colorref());
         for run in &recording.runs {
             // SAFETY: The arrays hold `count` entries from `first` (and the offsets from their own
@@ -1523,12 +1536,12 @@ impl Graphics {
                     isSideways: run.sideways,
                     bidiLevel: run.bidi_level,
                 };
-                self.target.DrawGlyphRun(
+                target.DrawGlyphRun(
                     rect.left + run.x,
-                    rect.top + run.y - self.dpi.dips(self.origin),
+                    rect.top + run.y - origin_dips,
                     run.mode,
                     &glyph_run,
-                    &self.params,
+                    params,
                     color,
                     None,
                 )?;
@@ -1870,9 +1883,9 @@ mod tests {
         assert_eq!(
             reach,
             Px {
-                left: 17,
+                left: 16,
                 top: 35,
-                right: 82,
+                right: 83,
                 bottom: 57,
             }
         );
@@ -1881,9 +1894,9 @@ mod tests {
         assert_eq!(
             plain,
             Px {
-                left: 9,
+                left: 8,
                 top: 19,
-                right: 41,
+                right: 42,
                 bottom: 29,
             }
         );
@@ -1906,6 +1919,90 @@ mod tests {
                 .iter()
                 .any(|s| !s.is_empty())
         );
+    }
+
+    /// Draws text of several shapes through a clip and checks nothing outside the clip changes.
+    #[test]
+    fn text_never_changes_pixels_outside_the_clip() {
+        const SENTINEL: u32 = 0x0012_3456;
+        let mut g = Graphics::new(HWND::default(), (240, 80), Dpi::new(96)).unwrap();
+        let long = "A very long process name that cannot possibly fit inside its box";
+        let cases = [
+            // Ellipsis trimming wider than the box, rect inside the clip.
+            (
+                long,
+                TextStyle::Body,
+                (30.0, 12.0, 120.0, 30.0),
+                (20.0, 5.0, 130.0, 40.0),
+            ),
+            // Same, rect crossing the clip on every side.
+            (
+                long,
+                TextStyle::Body,
+                (10.0, 2.0, 150.0, 45.0),
+                (40.0, 10.0, 110.0, 35.0),
+            ),
+            // Centered and right-aligned, rect crossing the clip.
+            (
+                "Centered text",
+                TextStyle::Center,
+                (10.0, 5.0, 150.0, 40.0),
+                (50.0, 12.0, 100.0, 30.0),
+            ),
+            (
+                "123,456 KB",
+                TextStyle::Numeric,
+                (10.0, 5.0, 150.0, 40.0),
+                (50.0, 12.0, 100.0, 30.0),
+            ),
+            // Rect shorter than the line height.
+            (
+                "Tiny box",
+                TextStyle::Center,
+                (40.0, 20.0, 110.0, 24.0),
+                (45.0, 21.0, 105.0, 23.0),
+            ),
+            (
+                "Large",
+                TextStyle::Large,
+                (40.0, 15.0, 150.0, 25.0),
+                (60.0, 18.0, 120.0, 22.0),
+            ),
+        ];
+        for (index, (text, style, r, c)) in cases.into_iter().enumerate() {
+            let rect = Rect {
+                left: r.0,
+                top: r.1,
+                right: r.2,
+                bottom: r.3,
+            };
+            let clip = Rect {
+                left: c.0,
+                top: c.1,
+                right: c.2,
+                bottom: c.3,
+            };
+            g.surface.fill(SENTINEL);
+            g.clip(clip, |g| g.text(text, rect, style, Color::rgb(0xff_ff_ff)))
+                .unwrap();
+            let inside = g.to_pixels(clip);
+            let mut changed_inside = 0;
+            for y in 0..g.surface.height {
+                for x in 0..g.surface.width {
+                    let value = g.surface.row(y)[x as usize];
+                    let in_clip = x >= inside.left
+                        && x < inside.right
+                        && y >= inside.top
+                        && y < inside.bottom;
+                    if in_clip {
+                        changed_inside += usize::from(value != SENTINEL);
+                    } else {
+                        assert_eq!(value, SENTINEL, "case {index}: pixel ({x}, {y}) changed");
+                    }
+                }
+            }
+            assert!(changed_inside > 0, "case {index}: nothing was drawn inside");
+        }
     }
 
     #[test]
