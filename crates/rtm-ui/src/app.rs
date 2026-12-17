@@ -24,6 +24,7 @@ use crate::{
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response, used_memory},
     theme::{self, Theme},
+    tooltip::{self, HelpTarget, Tooltip, TooltipAction},
     uia::{
         self, RowId, UiaAction, UiaCell, UiaCpuToggleItem, UiaHeaderItem, UiaResourceItem, UiaRow,
         UiaRowSummary, UiaTree,
@@ -118,6 +119,7 @@ pub(crate) struct App {
     dirty: bool,
     presented: bool,
     hover_overflow: bool,
+    tooltip: Tooltip,
     pending_menu: Option<PendingMenu>,
     pending_dialog: Option<PendingDialog>,
     actions: actions_ui::State,
@@ -256,6 +258,7 @@ impl App {
             dirty: true,
             presented: false,
             hover_overflow: false,
+            tooltip: Tooltip::default(),
             pending_menu: None,
             pending_dialog: None,
             actions,
@@ -553,6 +556,16 @@ impl App {
                 }
                 if let Some(palette) = &self.palette {
                     palette.paint(graphics, &context)?;
+                }
+                if let Some(target) = self.tooltip.visible() {
+                    let dpi = self.geometry.dpi;
+                    let bounds = Rect::new(
+                        0.0,
+                        0.0,
+                        dpi.dips(self.geometry.size.0 as i32),
+                        dpi.dips(self.geometry.size.1 as i32),
+                    );
+                    tooltip::paint_tooltip(graphics, &context, target, bounds)?;
                 }
                 Ok(())
             })?;
@@ -1096,10 +1109,64 @@ impl App {
         false
     }
 
+    /// What the current view (or the details pane under the pointer) explains at `point`.
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        if self.palette.is_some() || self.compact_mode {
+            return None;
+        }
+        if self.tab == Tab::Processes && self.processes.pane.contains(point) {
+            return self.processes.pane.help_at(point);
+        }
+        let view: &dyn View = match self.tab {
+            Tab::Processes => &self.processes,
+            Tab::Performance => &self.performance,
+            Tab::Diagnosis => &self.diagnosis,
+            Tab::Services => &self.p4.services,
+            Tab::Startup => &self.startup.view,
+        };
+        view.help_at(point)
+    }
+
+    /// Drops a pending or visible tooltip.
+    pub(crate) fn hide_tooltip(&mut self) {
+        window::tooltip_timer(self.hwnd, false);
+        if self.tooltip.hide() {
+            self.request_paint();
+        }
+    }
+
+    /// The hover delay elapsed.
+    pub(crate) fn fire_tooltip(&mut self) {
+        window::tooltip_timer(self.hwnd, false);
+        if self.tooltip.fire() {
+            self.request_paint();
+        }
+    }
+
+    fn track_tooltip(&mut self, event: MouseEvent) {
+        let MouseEvent::Move(point) = event else {
+            self.hide_tooltip();
+            return;
+        };
+        let target = self.help_at(point);
+        let was_visible = self.tooltip.visible().is_some();
+        match self.tooltip.hover(target) {
+            TooltipAction::None => {}
+            TooltipAction::StartTimer => {
+                window::tooltip_timer(self.hwnd, true);
+                if was_visible {
+                    self.request_paint();
+                }
+            }
+            TooltipAction::Hide => self.hide_tooltip(),
+        }
+    }
+
     pub fn mouse(&mut self, event: MouseEvent) {
         if self.actions.picking {
             return;
         }
+        self.track_tooltip(event);
         if matches!(event, MouseEvent::Down(..)) && self.keyboard_focus {
             self.keyboard_focus = false;
             self.request_paint();

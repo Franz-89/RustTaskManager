@@ -26,6 +26,7 @@ mod startup_impact;
 pub mod strings;
 pub mod table;
 pub mod theme;
+mod tooltip;
 pub(crate) mod uia;
 mod users;
 pub mod view_model;

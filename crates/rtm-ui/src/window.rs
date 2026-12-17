@@ -311,6 +311,7 @@ fn message_loop(hwnd: HWND, app: &RefCell<App>) -> Result<()> {
 fn keydown(message: &MSG, cell: &RefCell<App>) -> bool {
     let mut app = cell.borrow_mut();
     app.keyboard_focus = true;
+    app.hide_tooltip();
     let searching = app.search_has_focus();
     let Modifiers { ctrl, shift } = modifiers();
     let key = message.wParam as u16;
@@ -638,6 +639,10 @@ extern "system" fn window_proc(
             with_app(hwnd, App::animate);
             return 0;
         }
+        WM_TIMER if wparam == crate::tooltip::TOOLTIP_TIMER => {
+            with_app(hwnd, App::fire_tooltip);
+            return 0;
+        }
         WM_TIMER if wparam == SAVE_TIMER => {
             // SAFETY: Killing a timer with this ID on its owning window is valid.
             unsafe { KillTimer(hwnd, SAVE_TIMER) };
@@ -789,6 +794,23 @@ extern "system" fn window_proc(
     }
     // SAFETY: All arguments are provided by Windows for this callback.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// Arms or cancels the one-shot hover delay of the tooltip.
+pub fn tooltip_timer(hwnd: HWND, start: bool) {
+    // SAFETY: This UI thread owns hwnd and the timer uses WM_TIMER, no callback.
+    unsafe {
+        if start {
+            SetTimer(
+                hwnd,
+                crate::tooltip::TOOLTIP_TIMER,
+                crate::tooltip::TOOLTIP_DELAY_MS,
+                None,
+            );
+        } else {
+            KillTimer(hwnd, crate::tooltip::TOOLTIP_TIMER);
+        }
+    }
 }
 
 pub fn animation_timer(hwnd: HWND, active: bool) {

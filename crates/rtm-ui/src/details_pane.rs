@@ -13,6 +13,7 @@ use crate::{
     metrics::{self as m, Point, Rect},
     strings::{Key, Language},
     table::{Capture, MouseEvent, PaintContext, Response},
+    tooltip::HelpTarget,
     uia::{UiaPane, UiaPaneItem, UiaPaneList, UiaPaneTab, clip_rect},
 };
 use rtm_core::model::ProcessKey;
@@ -189,6 +190,11 @@ impl DetailsPane {
     /// Whether the point is on the open pane (the splitter included).
     pub fn contains(&self, point: Point) -> bool {
         self.open && self.bounds.contains(point)
+    }
+
+    /// The explanation for what is under `point`. The pane has none yet.
+    pub fn help_at(&self, _point: Point) -> Option<HelpTarget> {
+        None
     }
 
     /// Restores the saved height (DIPs); 0 or too small means the default.

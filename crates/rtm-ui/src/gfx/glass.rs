@@ -969,7 +969,7 @@ fn paint_toggle(
 }
 
 /// Greedy word wrap of `text` into lines no wider than `width`, using `measure` for widths.
-fn wrap_lines(
+pub(crate) fn wrap_lines(
     text: &str,
     width: f32,
     mut measure: impl FnMut(&str) -> Result<f32>,
