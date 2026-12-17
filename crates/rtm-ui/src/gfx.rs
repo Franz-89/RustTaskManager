@@ -31,6 +31,10 @@ use windows::{
 const LAYOUT_CAPACITY: usize = 32;
 const VARIABLE_FONT: PCWSTR = w!("Segoe UI Variable Text");
 const STANDARD_FONT: PCWSTR = w!("Segoe UI");
+/// Symbol fonts, newest first: Windows 11 ships the first, Windows 10 the second.
+const ICON_FONTS: [PCWSTR; 2] = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")];
+/// Size of a glyph of the icon font, in DIPs.
+const ICON_SIZE: f32 = 16.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -44,10 +48,12 @@ pub enum TextStyle {
     Center,
     Large,
     Section,
+    /// A glyph of the system icon font (`Graphics::has_icon_font` tells whether there is one).
+    Icon,
 }
 
 impl TextStyle {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Body,
         Self::Numeric,
         Self::Header,
@@ -57,6 +63,7 @@ impl TextStyle {
         Self::Center,
         Self::Large,
         Self::Section,
+        Self::Icon,
     ];
 
     fn numeric(self) -> bool {
@@ -262,6 +269,7 @@ impl IDWriteTextRenderer_Impl for RunRecorder_Impl {
 struct Text {
     factory: IDWriteFactory,
     family: PCWSTR,
+    icon_family: Option<PCWSTR>,
     formats: Vec<IDWriteTextFormat>,
     tabular: IDWriteTypography,
     layouts: HashMap<LayoutShape, HashMap<String, CachedLayout>>,
@@ -275,12 +283,12 @@ impl Text {
     fn new(pixels_per_dip: f32) -> Result<Self> {
         // SAFETY: DirectWrite creates and owns its factory, collection, and typography
         // objects. The font family is a static NUL-terminated string.
-        let (factory, family, tabular) = unsafe {
+        let (factory, family, icon_family, tabular) = unsafe {
             let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut fonts = None;
             factory.GetSystemFontCollection(&mut fonts, false)?;
             let mut found = Default::default();
-            if let Some(fonts) = fonts {
+            if let Some(fonts) = &fonts {
                 fonts.FindFamilyName(VARIABLE_FONT, &mut 0, &mut found)?;
             }
             let family = if found.as_bool() {
@@ -288,16 +296,28 @@ impl Text {
             } else {
                 STANDARD_FONT
             };
+            let mut icon_family = None;
+            if let Some(fonts) = &fonts {
+                for name in ICON_FONTS {
+                    let mut present = Default::default();
+                    if fonts.FindFamilyName(name, &mut 0, &mut present).is_ok() && present.as_bool()
+                    {
+                        icon_family = Some(name);
+                        break;
+                    }
+                }
+            }
             let tabular = factory.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE {
                 nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
                 parameter: 1,
             })?;
-            (factory, family, tabular)
+            (factory, family, icon_family, tabular)
         };
         let mut text = Self {
             factory,
             family,
+            icon_family,
             tabular,
             formats: Vec::new(),
             layouts: HashMap::new(),
@@ -321,11 +341,12 @@ impl Text {
                     TextStyle::Large => (metrics::LARGE_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                     TextStyle::Tab => (metrics::TAB_TEXT, DWRITE_FONT_WEIGHT_SEMI_BOLD),
                     TextStyle::Section => (15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
+                    TextStyle::Icon => (ICON_SIZE, DWRITE_FONT_WEIGHT_NORMAL),
                     _ => (metrics::BODY_TEXT, DWRITE_FONT_WEIGHT_NORMAL),
                 };
                 let alignment = if matches!(style, TextStyle::Numeric | TextStyle::NumericHeader) {
                     DWRITE_TEXT_ALIGNMENT_TRAILING
-                } else if style == TextStyle::Center {
+                } else if matches!(style, TextStyle::Center | TextStyle::Icon) {
                     DWRITE_TEXT_ALIGNMENT_CENTER
                 } else {
                     DWRITE_TEXT_ALIGNMENT_LEADING
@@ -333,8 +354,12 @@ impl Text {
                 // SAFETY: Both strings are static and NUL terminated, and the trimming structure
                 // and its sign are valid for the duration of their calls.
                 unsafe {
+                    let family = match (style, self.icon_family) {
+                        (TextStyle::Icon, Some(icons)) => icons,
+                        _ => self.family,
+                    };
                     let format = self.factory.CreateTextFormat(
-                        self.family,
+                        family,
                         None,
                         weight,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -1010,6 +1035,11 @@ impl Graphics {
             style,
             self.dpi,
         );
+    }
+
+    /// Whether the system has a symbol font for `TextStyle::Icon`.
+    pub(crate) fn has_icon_font(&self) -> bool {
+        self.text.icon_family.is_some()
     }
 
     pub(crate) fn variable_font(&self) -> bool {

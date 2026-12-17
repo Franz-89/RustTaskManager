@@ -269,29 +269,34 @@ impl Chrome {
                 (self.gear.left + self.gear.right) / 2.0,
                 (self.gear.top + self.gear.bottom) / 2.0,
             );
-            // A cog: a ring with a hole and eight short, wide teeth.
-            for ring in [5.2, 4.2] {
-                gfx.outline(
-                    Rect::new(gx - ring, gy - ring, gx + ring, gy + ring),
-                    ring,
-                    theme.text,
-                );
-            }
-            for step in 0..8 {
-                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = angle.sin_cos();
-                gfx.line(
-                    Point {
-                        x: gx + cos * 5.6,
-                        y: gy + sin * 5.6,
-                    },
-                    Point {
-                        x: gx + cos * 8.2,
-                        y: gy + sin * 8.2,
-                    },
-                    3.0,
-                    theme.text,
-                )?;
+            if gfx.has_icon_font() {
+                // The Windows settings glyph.
+                gfx.text("\u{E713}", self.gear, TextStyle::Icon, theme.text)?;
+            } else {
+                // A cog: a ring with a hole and eight short, wide teeth.
+                for ring in [5.2, 4.2] {
+                    gfx.outline(
+                        Rect::new(gx - ring, gy - ring, gx + ring, gy + ring),
+                        ring,
+                        theme.text,
+                    );
+                }
+                for step in 0..8 {
+                    let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                    let (sin, cos) = angle.sin_cos();
+                    gfx.line(
+                        Point {
+                            x: gx + cos * 5.6,
+                            y: gy + sin * 5.6,
+                        },
+                        Point {
+                            x: gx + cos * 8.2,
+                            y: gy + sin * 8.2,
+                        },
+                        3.0,
+                        theme.text,
+                    )?;
+                }
             }
             gfx.glass(self.overflow, r, Glass::Floating);
             if status.hover_overflow {
