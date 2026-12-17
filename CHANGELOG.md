@@ -4,6 +4,8 @@ The section of each version becomes the notes of its release on GitHub.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
 ### Changed
 - The install card now has all three options switched on: replace Task Manager, start with Windows and Start menu shortcut. Switch off the ones you don't want before pressing Install.
 - The daily update check is on by default for new settings. It only asks GitHub for the latest release and never downloads anything; turn it off in Settings › Privacy and network. Existing settings keep your current choice.
