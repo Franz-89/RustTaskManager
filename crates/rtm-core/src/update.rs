@@ -3,24 +3,23 @@
 //! The request goes to `api.github.com` only, with a generic `User-Agent`
 //! (`RustTaskManager/<version>`) and no other identifying data. Nothing is downloaded or
 //! installed: the answer is compared with the running version, and the caller shows a link to
-//! the release page. The source repository is private: releases are published to a separate
-//! public repository that holds release assets only. While that repository has no release,
-//! GitHub answers 404, reported as [`UpdateError::NotAvailable`].
+//! the release page. Releases are published in this (public) source repository. While it has no
+//! release, GitHub answers 404, reported as [`UpdateError::NotAvailable`].
 
 use std::{fmt, io};
 
 use crate::{net::http_get, security::json::Json};
 
-/// The public repository that hosts the releases. Change the name here only.
+/// The repository that hosts the releases. Change the name here only.
 macro_rules! releases_repo {
     () => {
-        "Franz-89/RustTaskManager-releases"
+        "Franz-89/RustTaskManager"
     };
 }
 
 /// The API host.
 pub const HOST: &str = "api.github.com";
-/// The "latest release" endpoint of the public releases repository.
+/// The "latest release" endpoint of the releases repository.
 pub const PATH: &str = concat!("/repos/", releases_repo!(), "/releases/latest");
 /// The daily check is repeated at most this often (seconds).
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
@@ -155,8 +154,8 @@ pub fn is_due(last_check_secs: u64, now_secs: u64) -> bool {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = r#"{"url":"https://api.github.com/repos/Franz-89/RustTaskManager-releases/releases/1",
-        "html_url":"https://github.com/Franz-89/RustTaskManager-releases/releases/tag/v1.2.0",
+    const SAMPLE: &str = r#"{"url":"https://api.github.com/repos/Franz-89/RustTaskManager/releases/1",
+        "html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0",
         "tag_name":"v1.2.0","name":"1.2.0","draft":false,"prerelease":false,
         "assets":[{"name":"RustTaskManager-1.2.0-x64.zip","size":123}]}"#;
 
@@ -189,7 +188,7 @@ mod tests {
         assert_eq!(release.version, "1.2.0");
         assert_eq!(
             release.url,
-            "https://github.com/Franz-89/RustTaskManager-releases/releases/tag/v1.2.0"
+            "https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0"
         );
     }
 
@@ -198,30 +197,28 @@ mod tests {
         assert!(parse_release("[]").is_err());
         assert!(parse_release(r#"{"tag_name":"v1"}"#).is_err());
         assert!(
-            parse_release(
-                r#"{"html_url":"https://github.com/Franz-89/RustTaskManager-releases/x"}"#
-            )
-            .is_err()
+            parse_release(r#"{"html_url":"https://github.com/Franz-89/RustTaskManager/x"}"#)
+                .is_err()
         );
         assert!(
             parse_release(r#"{"tag_name":"v1.0","html_url":"https://evil.example/x"}"#).is_err()
         );
         assert!(
             parse_release(
-                r#"{"tag_name":"latest","html_url":"https://github.com/Franz-89/RustTaskManager-releases/x"}"#
+                r#"{"tag_name":"latest","html_url":"https://github.com/Franz-89/RustTaskManager/x"}"#
             )
             .is_err()
         );
-        // The private source repository and look-alike prefixes are not accepted link targets.
+        // The old releases repository and look-alike prefixes are not accepted link targets.
         assert!(
             parse_release(
-                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.0"}"#
+                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager-releases/releases/tag/v1.0"}"#
             )
             .is_err()
         );
         assert!(
             parse_release(
-                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager-releases-evil/x"}"#
+                r#"{"tag_name":"v1.0","html_url":"https://github.com/Franz-89/RustTaskManager-evil/x"}"#
             )
             .is_err()
         );

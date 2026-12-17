@@ -24,7 +24,7 @@ winget install --manifest target\package\winget\<version>
 
 ## Submission to the community repository
 
-The release assets live in the public repository `Franz-89/RustTaskManager-releases` (the source repository is private), so `InstallerUrl` is downloadable without authentication and the manifests can be submitted to `microsoft/winget-pkgs` (for example with `wingetcreate submit` or a pull request). The repository name appears in `xtask/src/package.rs` (`RELEASES_REPO_URL`) and in `PackageUrl` / `LicenseUrl` of the locale manifest; the latter expects `LICENSE-MIT` on the `main` branch of the releases repository (see `docs/release.md`).
+The release assets live in the public source repository `Franz-89/RustTaskManager`, so `InstallerUrl` is downloadable without authentication and the manifests can be submitted to `microsoft/winget-pkgs` (for example with `wingetcreate submit` or a pull request). The repository name appears in `xtask/src/package.rs` (`RELEASES_REPO_URL`) and in `PackageUrl` / `LicenseUrl` of the locale manifest; the latter expects `LICENSE-MIT` on the `main` branch of the repository (see `docs/release.md`).
 
 The installer is a zip with a nested portable executable and the command alias `rtm` (`PortableCommandAlias: rtm`), so after `winget install Franz-89.RustTaskManager` the command `rtm` works from any terminal.
 
