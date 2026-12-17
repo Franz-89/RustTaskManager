@@ -15,6 +15,7 @@ use crate::{
     strings::{Key, Language},
     table::{Capture, Modifiers, MouseEvent, PaintContext, Response},
     theme::{Color, Theme},
+    tooltip::{Badges, HelpTarget},
     who::{WhoRow, WhoState},
 };
 use rtm_core::{
@@ -373,7 +374,7 @@ struct Widths {
 impl Default for Widths {
     fn default() -> Self {
         Self {
-            who_label: 80.0,
+            who_label: 98.0,
             handles: 96.0,
             browse: 84.0,
             port_label: 32.0,
@@ -414,6 +415,7 @@ pub struct DiagnosisView {
     dragging: bool,
     findings_scroll: f32,
     details_scroll: f32,
+    badges: Badges,
 }
 
 impl DiagnosisView {
@@ -440,12 +442,14 @@ impl DiagnosisView {
             dragging: false,
             findings_scroll: 0.0,
             details_scroll: 0.0,
+            badges: Badges::default(),
         }
     }
 
     pub fn measure_controls(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
         let pad = 24.0;
-        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)? + 8.0;
+        // Room after the text for its info badge (4 DIP gap and 14 DIP circle).
+        let who_label = gfx.measure(language.get(Key::WhoUses), TextStyle::Header)? + 8.0 + 18.0;
         let port_label = gfx.measure(language.get(Key::WhoPort), TextStyle::Body)?;
         let mut button =
             |key| -> Result<f32> { Ok(gfx.measure(language.get(key), TextStyle::Body)? + pad) };
@@ -926,9 +930,15 @@ impl DiagnosisView {
                 let copy =
                     diagnosis_text::finding_copy(finding, now, context.language, context.numbers);
                 let rect = crate::uia::clip_rect(self.card_rect(index), body);
+                let help = match diagnosis_text::finding_title_help(&finding.kind) {
+                    Some((_, explanation)) => {
+                        format!("{} {}", copy.help, context.language.get(explanation))
+                    }
+                    None => copy.help,
+                };
                 UiaDiagItem {
                     name: copy.title,
-                    help: copy.help,
+                    help,
                     offscreen: rect.height() <= 0.0,
                     rect,
                     selected: self.selected == Some(finding.id),
@@ -1181,6 +1191,14 @@ impl DiagnosisView {
             )
         );
         gfx.text(&title, l.title, TextStyle::Section, theme.text)?;
+        self.badges.paint(
+            gfx,
+            context,
+            l.title,
+            &title,
+            TextStyle::Section,
+            (Key::DiagTimeline, Key::HelpDiagTimeline),
+        )?;
         let Some((axis, seq)) = axis.zip(seq) else {
             return gfx.text(
                 lang.get(Key::DiagWaiting),
@@ -1427,14 +1445,15 @@ impl DiagnosisView {
                     &[("time", &local_clock(time, false))],
                 );
                 let since_width = 120.0;
+                let title_rect = Rect::new(
+                    card.left + CARD_TEXT_LEFT,
+                    card.top + 6.0,
+                    card.right - since_width - PAD - 4.0,
+                    card.top + 26.0,
+                );
                 gfx.text(
                     &title,
-                    Rect::new(
-                        card.left + CARD_TEXT_LEFT,
-                        card.top + 6.0,
-                        card.right - since_width - PAD - 4.0,
-                        card.top + 26.0,
-                    ),
+                    title_rect,
                     TextStyle::Header,
                     if resolved {
                         theme.secondary
@@ -1442,6 +1461,16 @@ impl DiagnosisView {
                         theme.text
                     },
                 )?;
+                if let Some(explained) = diagnosis_text::finding_title_help(&finding.kind) {
+                    self.badges.paint(
+                        gfx,
+                        context,
+                        title_rect,
+                        &title,
+                        TextStyle::Header,
+                        explained,
+                    )?;
+                }
                 gfx.text(
                     &since,
                     Rect::new(
@@ -1819,6 +1848,14 @@ impl DiagnosisView {
             TextStyle::Header,
             theme.text,
         )?;
+        self.badges.paint(
+            gfx,
+            context,
+            l.who_label,
+            lang.get(Key::WhoUses),
+            TextStyle::Header,
+            (Key::WhoUses, Key::HelpDiagWhoBar),
+        )?;
         gfx.button(l.drop_zone, false);
         let hint = if matches!(self.who, Some(WhoState::Searching { .. })) {
             lang.get(Key::WhoSearching)
@@ -1984,7 +2021,12 @@ impl View for DiagnosisView {
         self.clamp_scrolls();
     }
 
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        self.badges.target_at(point)
+    }
+
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+        self.badges.begin();
         gfx.card(self.timeline_rect());
         gfx.card(self.details_rect());
         let history = self.history.borrow();
@@ -2007,14 +2049,18 @@ impl View for DiagnosisView {
                     };
                 }
                 let hit = self.hit(point);
+                let badge = self.badges.track(Some(point));
                 if hit != self.hover {
                     self.hover = hit;
+                    return Response::changed();
+                }
+                if badge {
                     return Response::changed();
                 }
             }
             MouseEvent::Leave => {
                 self.pointer = None;
-                if self.hover != Hit::None {
+                if self.badges.track(None) || self.hover != Hit::None {
                     self.hover = Hit::None;
                     return Response::changed();
                 }

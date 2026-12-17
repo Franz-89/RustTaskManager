@@ -8,6 +8,7 @@ use crate::{
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response, used_memory},
     theme::{Color, Theme},
+    tooltip::{Badges, HelpTarget},
 };
 use rtm_core::model::{
     DiskStats, GpuStats, MemoryStats, NetworkStats, ProcessKey, Snapshot, SystemStats,
@@ -82,6 +83,7 @@ pub struct PerformanceView {
     hovered_item: Option<usize>,
     hovered_toggle: Option<bool>,
     toggle_widths: [f32; 2],
+    badges: Badges,
 }
 
 impl Default for PerformanceView {
@@ -99,6 +101,7 @@ impl Default for PerformanceView {
             hovered_item: None,
             hovered_toggle: None,
             toggle_widths: [72.0, 128.0],
+            badges: Badges::default(),
         }
     }
 }
@@ -227,29 +230,34 @@ impl PerformanceView {
     pub(crate) fn detail_figures(
         &self,
         context: &PaintContext<'_>,
-    ) -> (String, Vec<(String, Rect)>) {
+    ) -> (String, Vec<(String, Rect)>, Vec<Option<Key>>) {
         let detail = self.detail_rect();
         let lang = context.language;
         let fmt = context.numbers;
         let Some(snapshot) = &self.latest else {
-            return (lang.get(Key::Performance).to_owned(), Vec::new());
+            return (
+                lang.get(Key::Performance).to_owned(),
+                Vec::new(),
+                Vec::new(),
+            );
         };
         let system = &snapshot.system;
         let mut figures = Vec::new();
-        let push_row = |figures: &mut Vec<(String, Rect)>, area: Rect, items: &[(&str, &str)]| {
+        let mut helps = Vec::new();
+        let push_row = |figures: &mut Vec<(String, Rect)>,
+                        helps: &mut Vec<Option<Key>>,
+                        area: Rect,
+                        items: &[(Key, &str)]| {
             if items.is_empty() || area.width() <= 0.0 {
                 return;
             }
-            let gap = 12.0;
-            let count = items.len();
-            let col_w = ((area.width() - gap * (count - 1) as f32) / count as f32).max(20.0);
-            for (index, &(label, value)) in items.iter().enumerate() {
-                let left = area.left + index as f32 * (col_w + gap);
-                let right = (left + col_w).min(area.right);
+            for (&(key, value), (left, right)) in items.iter().zip(metric_cells(area, items.len()))
+            {
                 figures.push((
-                    format!("{label}: {value}"),
+                    format!("{}: {value}", lang.get(key)),
                     Rect::new(left, area.top, right, area.bottom),
                 ));
+                helps.push(label_help(key));
             }
         };
 
@@ -272,12 +280,13 @@ impl PerformanceView {
                 let max_str = format_mhz(cpu.max_mhz, context);
                 push_row(
                     &mut figures,
+                    &mut helps,
                     row0,
                     &[
-                        (lang.get(Key::Utilization), &util_str),
-                        (lang.get(Key::KernelTime), &kernel_str),
-                        (lang.get(Key::Speed), &speed_str),
-                        (lang.get(Key::MaxSpeed), &max_str),
+                        (Key::Utilization, &util_str),
+                        (Key::KernelTime, &kernel_str),
+                        (Key::Speed, &speed_str),
+                        (Key::MaxSpeed, &max_str),
                     ],
                 );
                 let row1 = Rect::new(
@@ -292,12 +301,13 @@ impl PerformanceView {
                 let uptime = format_uptime(system.uptime);
                 push_row(
                     &mut figures,
+                    &mut helps,
                     row1,
                     &[
-                        (lang.get(Key::Processes), &procs),
-                        (lang.get(Key::Threads), &threads),
-                        (lang.get(Key::Handles), &handles),
-                        (lang.get(Key::Uptime), &uptime),
+                        (Key::Processes, &procs),
+                        (Key::Threads, &threads),
+                        (Key::Handles, &handles),
+                        (Key::Uptime, &uptime),
                     ],
                 );
                 lang.get(Key::Cpu).to_owned()
@@ -324,12 +334,13 @@ impl PerformanceView {
                 );
                 push_row(
                     &mut figures,
+                    &mut helps,
                     row0,
                     &[
-                        (lang.get(Key::InUse), &in_use),
-                        (lang.get(Key::Available), &avail),
-                        (lang.get(Key::Committed), &committed),
-                        (lang.get(Key::Standby), &standby),
+                        (Key::InUse, &in_use),
+                        (Key::Available, &avail),
+                        (Key::Committed, &committed),
+                        (Key::Standby, &standby),
                     ],
                 );
                 let modified = format_opt_memory(mem.modified, context);
@@ -344,12 +355,13 @@ impl PerformanceView {
                 );
                 push_row(
                     &mut figures,
+                    &mut helps,
                     row1,
                     &[
-                        (lang.get(Key::Modified), &modified),
-                        (lang.get(Key::PagedPool), &paged),
-                        (lang.get(Key::NonPagedPool), &nonpaged),
-                        (lang.get(Key::Compressed), &compressed),
+                        (Key::Modified, &modified),
+                        (Key::PagedPool, &paged),
+                        (Key::NonPagedPool, &nonpaged),
+                        (Key::Compressed, &compressed),
                     ],
                 );
                 format!("{}: {total_ram}", lang.get(Key::Memory))
@@ -371,11 +383,12 @@ impl PerformanceView {
                     let write = format_rate_auto(disk.write_bytes_per_sec, context);
                     push_row(
                         &mut figures,
+                        &mut helps,
                         row,
                         &[
-                            (lang.get(Key::ActiveTime), &active),
-                            (lang.get(Key::ReadRate), &read),
-                            (lang.get(Key::WriteRate), &write),
+                            (Key::ActiveTime, &active),
+                            (Key::ReadRate, &read),
+                            (Key::WriteRate, &write),
                         ],
                     );
                     format!("{} {}", lang.get(Key::Disk), disk.name)
@@ -400,11 +413,12 @@ impl PerformanceView {
                     let link = format_link_speed(iface.link_speed_bits_per_sec, context);
                     push_row(
                         &mut figures,
+                        &mut helps,
                         row,
                         &[
-                            (lang.get(Key::Received), &recv_str),
-                            (lang.get(Key::Sent), &sent_str),
-                            (lang.get(Key::LinkSpeed), &link),
+                            (Key::Received, &recv_str),
+                            (Key::Sent, &sent_str),
+                            (Key::LinkSpeed, &link),
                         ],
                     );
                     iface.name.to_string()
@@ -443,12 +457,13 @@ impl PerformanceView {
                     let temp = format_temperature(gpu.temperature_celsius, context);
                     push_row(
                         &mut figures,
+                        &mut helps,
                         row,
                         &[
-                            (lang.get(Key::Utilization), &util),
-                            (lang.get(Key::DedicatedMemory), &dedicated),
-                            (lang.get(Key::SharedMemory), &shared),
-                            (lang.get(Key::Temperature), &temp),
+                            (Key::Utilization, &util),
+                            (Key::DedicatedMemory, &dedicated),
+                            (Key::SharedMemory, &shared),
+                            (Key::Temperature, &temp),
                         ],
                     );
                     if engine_count > 0 {
@@ -467,6 +482,7 @@ impl PerformanceView {
                                 format!("{}: {pct_text}", engine.name),
                                 Rect::new(x, y, x + col_w, y + 26.0),
                             ));
+                            helps.push(None);
                         }
                     }
                     format!("{} {gpu_index}: {}", lang.get(Key::Gpu), gpu.name)
@@ -475,7 +491,7 @@ impl PerformanceView {
                 }
             }
         };
-        (title, figures)
+        (title, figures, helps)
     }
 
     fn sidebar_rect(&self) -> Rect {
@@ -810,8 +826,9 @@ impl PerformanceView {
         let plot = paint_graph_chrome(
             gfx,
             context,
+            &self.badges,
             graph_section,
-            lang.get(Key::CpuUtilization),
+            Key::CpuUtilization,
             &y_max_label,
         )?;
 
@@ -863,12 +880,13 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row0,
             &[
-                (lang.get(Key::Utilization), &util_str),
-                (lang.get(Key::KernelTime), &kernel_str),
-                (lang.get(Key::Speed), &speed_str),
-                (lang.get(Key::MaxSpeed), &max_str),
+                (Key::Utilization, &util_str),
+                (Key::KernelTime, &kernel_str),
+                (Key::Speed, &speed_str),
+                (Key::MaxSpeed, &max_str),
             ],
             true,
         )?;
@@ -886,12 +904,13 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row1,
             &[
-                (lang.get(Key::Processes), &procs),
-                (lang.get(Key::Threads), &threads),
-                (lang.get(Key::Handles), &handles),
-                (lang.get(Key::Uptime), &uptime),
+                (Key::Processes, &procs),
+                (Key::Threads, &threads),
+                (Key::Handles, &handles),
+                (Key::Uptime, &uptime),
             ],
             false,
         )
@@ -1017,8 +1036,9 @@ impl PerformanceView {
         let plot = paint_graph_chrome(
             gfx,
             context,
+            &self.badges,
             graph_section,
-            lang.get(Key::MemoryUsage),
+            Key::MemoryUsage,
             &total_ram,
         )?;
 
@@ -1073,12 +1093,13 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row0,
             &[
-                (lang.get(Key::InUse), &in_use),
-                (lang.get(Key::Available), &avail),
-                (lang.get(Key::Committed), &committed),
-                (lang.get(Key::Standby), &standby),
+                (Key::InUse, &in_use),
+                (Key::Available, &avail),
+                (Key::Committed, &committed),
+                (Key::Standby, &standby),
             ],
             true,
         )?;
@@ -1097,13 +1118,14 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row1,
             &[
-                (lang.get(Key::PagingFile), &pagefile),
-                (lang.get(Key::Modified), &modified),
-                (lang.get(Key::PagedPool), &paged),
-                (lang.get(Key::NonPagedPool), &nonpaged),
-                (lang.get(Key::Compressed), &compressed),
+                (Key::PagingFile, &pagefile),
+                (Key::Modified, &modified),
+                (Key::PagedPool, &paged),
+                (Key::NonPagedPool, &nonpaged),
+                (Key::Compressed, &compressed),
             ],
             false,
         )
@@ -1144,8 +1166,9 @@ impl PerformanceView {
             let plot1 = paint_graph_chrome(
                 gfx,
                 context,
+                &self.badges,
                 active_section,
-                lang.get(Key::ActiveTime),
+                Key::ActiveTime,
                 &max_pct,
             )?;
             let range = self.history.borrow().disk(&disk.name).map_or(0..0, |d| {
@@ -1192,8 +1215,9 @@ impl PerformanceView {
             let plot2 = paint_graph_chrome(
                 gfx,
                 context,
+                &self.badges,
                 rate_section,
-                lang.get(Key::TransferRate),
+                Key::TransferRate,
                 &ceiling_label,
             )?;
             paint_single_graph(
@@ -1209,8 +1233,14 @@ impl PerformanceView {
             )?;
         } else {
             let section = Rect::new(detail.left, graph_top, detail.right, graph_bottom);
-            let plot =
-                paint_graph_chrome(gfx, context, section, lang.get(Key::ActiveTime), &max_pct)?;
+            let plot = paint_graph_chrome(
+                gfx,
+                context,
+                &self.badges,
+                section,
+                Key::ActiveTime,
+                &max_pct,
+            )?;
             let range = self.history.borrow().disk(&disk.name).map_or(0..0, |d| {
                 d.active_percent
                     .fill_window(total, &mut values[..slots], from_centi_percent)
@@ -1241,11 +1271,12 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row,
             &[
-                (lang.get(Key::ActiveTime), &active),
-                (lang.get(Key::ReadRate), &read),
-                (lang.get(Key::WriteRate), &write),
+                (Key::ActiveTime, &active),
+                (Key::ReadRate, &read),
+                (Key::WriteRate, &write),
             ],
             true,
         )
@@ -1258,7 +1289,6 @@ impl PerformanceView {
         detail: Rect,
         iface: &NetworkStats,
     ) -> Result<()> {
-        let lang = context.language;
         let theme = context.theme;
         let color = theme.graphs[3];
 
@@ -1296,8 +1326,9 @@ impl PerformanceView {
         let plot = paint_graph_chrome(
             gfx,
             context,
+            &self.badges,
             section,
-            lang.get(Key::Throughput),
+            Key::Throughput,
             &ceiling_label,
         )?;
         paint_single_graph(
@@ -1324,11 +1355,12 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row,
             &[
-                (lang.get(Key::Received), &recv_str),
-                (lang.get(Key::Sent), &sent_str),
-                (lang.get(Key::LinkSpeed), &link),
+                (Key::Received, &recv_str),
+                (Key::Sent, &sent_str),
+                (Key::LinkSpeed, &link),
             ],
             true,
         )
@@ -1363,7 +1395,14 @@ impl PerformanceView {
         let section = Rect::new(detail.left, graph_top, detail.right, graph_bottom);
 
         let max_pct = fmt.total_percent(100.0);
-        let plot = paint_graph_chrome(gfx, context, section, lang.get(Key::Utilization), &max_pct)?;
+        let plot = paint_graph_chrome(
+            gfx,
+            context,
+            &self.badges,
+            section,
+            Key::Utilization,
+            &max_pct,
+        )?;
 
         let slots = self.window_samples.clamp(2, MAX_WINDOW);
         let total = self.history.borrow().total_samples();
@@ -1399,28 +1438,38 @@ impl PerformanceView {
         paint_metric_row(
             gfx,
             context,
+            &self.badges,
             row,
             &[
-                (lang.get(Key::Utilization), &util),
-                (lang.get(Key::DedicatedMemory), &dedicated),
-                (lang.get(Key::SharedMemory), &shared),
-                (lang.get(Key::Temperature), &temp),
+                (Key::Utilization, &util),
+                (Key::DedicatedMemory, &dedicated),
+                (Key::SharedMemory, &shared),
+                (Key::Temperature, &temp),
             ],
             true,
         )?;
 
         if engine_count > 0 {
             let label_top = row.bottom + 10.0;
+            let engines_label = Rect::new(
+                detail.left,
+                label_top,
+                detail.right,
+                label_top + GRAPH_LABEL_HEIGHT,
+            );
             gfx.text(
                 lang.get(Key::Engines),
-                Rect::new(
-                    detail.left,
-                    label_top,
-                    detail.right,
-                    label_top + GRAPH_LABEL_HEIGHT,
-                ),
+                engines_label,
                 TextStyle::Body,
                 theme.secondary,
+            )?;
+            self.badges.paint(
+                gfx,
+                context,
+                engines_label,
+                lang.get(Key::Engines),
+                TextStyle::Body,
+                (Key::Engines, Key::HelpEngines),
             )?;
             let grid_top = label_top + GRAPH_LABEL_HEIGHT + 4.0;
             let cols = 4_usize;
@@ -1467,7 +1516,12 @@ impl View for PerformanceView {
         self.clamp_scroll();
     }
 
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        self.badges.target_at(point)
+    }
+
     fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+        self.badges.begin();
         let Some(snapshot) = &self.latest else {
             return gfx.text(
                 context.language.get(Key::Performance),
@@ -1487,14 +1541,19 @@ impl View for PerformanceView {
             MouseEvent::Move(point) => {
                 let hovered_item = self.item_at(point);
                 let hovered_toggle = self.toggle_at(point);
+                let badge = self.badges.track(Some(point));
                 if hovered_item != self.hovered_item || hovered_toggle != self.hovered_toggle {
                     self.hovered_item = hovered_item;
                     self.hovered_toggle = hovered_toggle;
                     return Response::changed();
                 }
+                if badge {
+                    return Response::changed();
+                }
             }
             MouseEvent::Leave => {
-                if self.hovered_item.is_some() || self.hovered_toggle.is_some() {
+                let badge = self.badges.track(None);
+                if badge || self.hovered_item.is_some() || self.hovered_toggle.is_some() {
                     self.hovered_item = None;
                     self.hovered_toggle = None;
                     return Response::changed();
@@ -1609,23 +1668,31 @@ fn paint_detail_header(
 fn paint_graph_chrome(
     gfx: &mut Graphics,
     context: &PaintContext<'_>,
+    badges: &Badges,
     section: Rect,
-    left_label: &str,
+    left_key: Key,
     max_label: &str,
 ) -> Result<Rect> {
     let theme = context.theme;
     let mid = section.left + section.width() * 0.6;
-    gfx.text(
-        left_label,
-        Rect::new(
-            section.left,
-            section.top,
-            mid,
-            section.top + GRAPH_LABEL_HEIGHT,
-        ),
-        TextStyle::Body,
-        theme.secondary,
-    )?;
+    let left_label = context.language.get(left_key);
+    let label_rect = Rect::new(
+        section.left,
+        section.top,
+        mid,
+        section.top + GRAPH_LABEL_HEIGHT,
+    );
+    gfx.text(left_label, label_rect, TextStyle::Body, theme.secondary)?;
+    if let Some(body) = label_help(left_key) {
+        badges.paint(
+            gfx,
+            context,
+            label_rect,
+            left_label,
+            TextStyle::Body,
+            (left_key, body),
+        )?;
+    }
     gfx.text(
         max_label,
         Rect::new(
@@ -1698,38 +1765,105 @@ fn paint_single_graph(
     Ok(())
 }
 
+/// The cell of each of `count` equal columns in a metric row.
+fn metric_cells(area: Rect, count: usize) -> impl Iterator<Item = (f32, f32)> {
+    let gap = 12.0;
+    let col_w =
+        ((area.width() - gap * count.saturating_sub(1) as f32) / count.max(1) as f32).max(20.0);
+    (0..count).map(move |index| {
+        let left = area.left + index as f32 * (col_w + gap);
+        (left, (left + col_w).min(area.right))
+    })
+}
+
+const METRIC_LABEL_HEIGHT: f32 = 16.0;
+
+/// Registers the info badge of every label of a metric row that has an explanation.
+/// `labels` pairs each label with its measured text width; the result follows its order.
+fn register_metric_labels(
+    badges: &Badges,
+    area: Rect,
+    labels: &[(Key, f32)],
+    dpi: Dpi,
+) -> Vec<Option<Rect>> {
+    metric_cells(area, labels.len())
+        .zip(labels)
+        .map(|((left, right), &(key, width))| {
+            let body = label_help(key)?;
+            let cell = Rect::new(left, area.top, right, area.top + METRIC_LABEL_HEIGHT);
+            badges.add(cell, width, dpi, key, body)
+        })
+        .collect()
+}
+
+/// The explanation of a performance label, when it has one.
+fn label_help(key: Key) -> Option<Key> {
+    Some(match key {
+        Key::Speed => Key::HelpSpeed,
+        Key::MaxSpeed => Key::HelpMaxSpeed,
+        Key::LogicalProcessors => Key::HelpLogicalProcessors,
+        Key::KernelTime => Key::HelpKernelTime,
+        Key::PagingFile => Key::HelpPagingFile,
+        Key::Committed => Key::HelpCommitted,
+        Key::Standby => Key::HelpStandby,
+        Key::Modified => Key::HelpModified,
+        Key::PagedPool => Key::HelpPagedPool,
+        Key::NonPagedPool => Key::HelpNonPagedPool,
+        Key::Compressed => Key::HelpCompressed,
+        Key::ActiveTime => Key::HelpActiveTime,
+        Key::LinkSpeed => Key::HelpLinkSpeed,
+        Key::Throughput => Key::HelpThroughput,
+        Key::DedicatedMemory => Key::HelpDedicatedMemory,
+        Key::SharedMemory => Key::HelpSharedMemory,
+        Key::Engines => Key::HelpEngines,
+        Key::Threads => Key::HelpThreads,
+        Key::Handles => Key::HelpHandles,
+        _ => return None,
+    })
+}
+
 fn paint_metric_row(
     gfx: &mut Graphics,
     context: &PaintContext<'_>,
+    badges: &Badges,
     area: Rect,
-    items: &[(&str, &str)],
+    items: &[(Key, &str)],
     large: bool,
 ) -> Result<()> {
     if items.is_empty() || area.width() <= 0.0 {
         return Ok(());
     }
     let theme = context.theme;
-    let gap = 12.0;
-    let count = items.len();
-    let col_w = ((area.width() - gap * (count - 1) as f32) / count as f32).max(20.0);
     let value_style = if large {
         TextStyle::Large
     } else {
         TextStyle::Header
     };
-    let label_h = 16.0;
-    for (index, &(label, value)) in items.iter().enumerate() {
-        let left = area.left + index as f32 * (col_w + gap);
-        let right = (left + col_w).min(area.right);
+    let mut widths = Vec::with_capacity(items.len());
+    for &(key, _) in items {
+        let width = if label_help(key).is_some() {
+            gfx.measure(context.language.get(key), TextStyle::Body)?
+        } else {
+            0.0
+        };
+        widths.push((key, width));
+    }
+    let marks = register_metric_labels(badges, area, &widths, context.dpi);
+    for ((&(key, value), (left, right)), mark) in
+        items.iter().zip(metric_cells(area, items.len())).zip(marks)
+    {
         gfx.text(
-            label,
-            Rect::new(left, area.top, right, area.top + label_h),
+            context.language.get(key),
+            Rect::new(left, area.top, right, area.top + METRIC_LABEL_HEIGHT),
             TextStyle::Body,
             theme.secondary,
         )?;
+        if let Some(badge) = mark {
+            gfx.info_badge(badge, badges.is_hovered(badge))?;
+        }
         gfx.text(
             value,
-            Rect::new(left, area.top + label_h, right, area.bottom),
+            Rect::new(left, area.top + METRIC_LABEL_HEIGHT, right, area.bottom),
             value_style,
             theme.text,
         )?;
@@ -2424,5 +2558,32 @@ mod tests {
         assert_eq!(view.window_samples, 30);
         view.set_refresh(Refresh::Paused);
         assert_eq!(view.window_samples, 30);
+    }
+
+    #[test]
+    fn performance_help_at_finds_commit_label() {
+        let mut view = PerformanceView::default();
+        view.layout(Rect::new(0.0, 0.0, 1100.0, 650.0), Dpi::new(96));
+        let row = Rect::new(256.0, 580.0, 1056.0, 614.0);
+        let labels = [
+            (Key::InUse, 40.0),
+            (Key::Available, 50.0),
+            (Key::Committed, 60.0),
+            (Key::Standby, 45.0),
+        ];
+        let badges = register_metric_labels(&view.badges, row, &labels, Dpi::new(96));
+        assert_eq!(badges.len(), 4);
+        let badge = badges[2].expect("the label cell has room for the badge");
+        let centre = Point {
+            x: (badge.left + badge.right) / 2.0,
+            y: (badge.top + badge.bottom) / 2.0,
+        };
+        let target = view.help_at(centre).expect("a badge is under the point");
+        assert_eq!(target.title, Key::Committed);
+        assert_eq!(target.body, Key::HelpCommitted);
+        assert_eq!(target.anchor, badge);
+        // Labels without an explanation get no badge.
+        assert_eq!(badges[0], None);
+        assert_eq!(view.help_at(Point { x: 1.0, y: 1.0 }), None);
     }
 }

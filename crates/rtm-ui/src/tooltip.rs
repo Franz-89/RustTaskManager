@@ -1,11 +1,12 @@
 //! Glass tooltips: a one-shot delay timer, then a floating card next to the hovered target.
 
 use crate::{
-    gfx::{Glass, Graphics, TextStyle, wrap_lines},
-    metrics::Rect,
+    gfx::{Glass, Graphics, TextStyle, info_badge_rect, wrap_lines},
+    metrics::{Dpi, Point, Rect},
     strings::Key,
     table::PaintContext,
 };
+use std::cell::{Cell, RefCell};
 use windows_core::Result;
 
 /// Timer id of the one-shot hover delay; killed as soon as it fires.
@@ -79,6 +80,90 @@ impl Tooltip {
 
     pub fn visible(&self) -> Option<HelpTarget> {
         self.shown
+    }
+}
+
+/// How far past the drawn circle a badge still counts as hovered, in DIPs.
+const BADGE_SLOP: f32 = 2.0;
+
+/// The info badges a view painted last, so `help_at` can find them again, and the pointer
+/// that decides which one is drawn highlighted.
+#[derive(Default)]
+pub struct Badges {
+    slots: RefCell<Vec<(Rect, HelpTarget)>>,
+    pointer: Cell<Option<Point>>,
+}
+
+impl Badges {
+    /// Forgets the badges of the previous paint. Call it first thing in `paint`.
+    pub fn begin(&self) {
+        self.slots.borrow_mut().clear();
+    }
+
+    /// Registers the badge of a label whose text is `text_width` wide and returns its rectangle.
+    /// `None` when the label cell has no room for it.
+    pub fn add(
+        &self,
+        label: Rect,
+        text_width: f32,
+        dpi: Dpi,
+        title: Key,
+        body: Key,
+    ) -> Option<Rect> {
+        let badge = info_badge_rect(label, text_width, dpi);
+        if badge.right > label.right {
+            return None;
+        }
+        self.slots.borrow_mut().push((
+            badge,
+            HelpTarget {
+                title,
+                body,
+                anchor: badge,
+            },
+        ));
+        Some(badge)
+    }
+
+    /// Measures `text`, registers the badge after it and draws it.
+    pub fn paint(
+        &self,
+        gfx: &mut Graphics,
+        context: &PaintContext<'_>,
+        label: Rect,
+        text: &str,
+        style: TextStyle,
+        (title, body): (Key, Key),
+    ) -> Result<()> {
+        let width = gfx.measure(text, style)?;
+        if let Some(badge) = self.add(label, width, context.dpi, title, body) {
+            gfx.info_badge(badge, self.is_hovered(badge))?;
+        }
+        Ok(())
+    }
+
+    /// Whether the pointer is over `badge`.
+    pub fn is_hovered(&self, badge: Rect) -> bool {
+        self.pointer
+            .get()
+            .is_some_and(|point| badge.expand(BADGE_SLOP).contains(point))
+    }
+
+    /// The explanation of the badge under `point`.
+    pub fn target_at(&self, point: Point) -> Option<HelpTarget> {
+        self.slots
+            .borrow()
+            .iter()
+            .find(|(badge, _)| badge.expand(BADGE_SLOP).contains(point))
+            .map(|&(_, target)| target)
+    }
+
+    /// Follows the pointer. True when another badge (or none) is highlighted now.
+    pub fn track(&self, point: Option<Point>) -> bool {
+        let over = |point: Option<Point>| point.and_then(|p| self.target_at(p));
+        let changed = over(self.pointer.get()) != over(point);
+        self.pointer.set(point);
+        changed
     }
 }
 
@@ -199,6 +284,29 @@ mod tests {
         assert!(tip.fire());
         assert_eq!(tip.visible(), Some(target(0.0)));
         assert!(tip.hide());
+    }
+
+    #[test]
+    fn badges_are_found_by_point_and_track_the_pointer() {
+        let badges = Badges::default();
+        let label = Rect::new(0.0, 0.0, 100.0, 16.0);
+        let dpi = Dpi::new(96);
+        let badge = badges
+            .add(label, 40.0, dpi, Key::Title, Key::Title)
+            .expect("fits");
+        let centre = Point {
+            x: (badge.left + badge.right) / 2.0,
+            y: (badge.top + badge.bottom) / 2.0,
+        };
+        assert_eq!(badges.target_at(centre).map(|t| t.anchor), Some(badge));
+        assert_eq!(badges.target_at(Point { x: 5.0, y: 8.0 }), None);
+        assert!(badges.track(Some(centre)));
+        assert!(!badges.track(Some(centre)));
+        assert!(badges.track(None));
+        // No room after a long label.
+        assert_eq!(badges.add(label, 95.0, dpi, Key::Title, Key::Title), None);
+        badges.begin();
+        assert_eq!(badges.target_at(centre), None);
     }
 
     #[test]

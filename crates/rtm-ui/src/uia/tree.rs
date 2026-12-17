@@ -202,6 +202,8 @@ pub(crate) struct UiaPaneItem {
     pub(crate) rect: Rect,
     pub(crate) offscreen: bool,
     pub(crate) selected: bool,
+    /// The explanation of the label, shown as the element's help text.
+    pub(crate) help: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +300,8 @@ pub(crate) struct UiaTree {
     pub(crate) perf_detail_title: String,
     pub(crate) cpu_toggle: Option<[UiaCpuToggleItem; 2]>,
     pub(crate) perf_figures: Vec<(String, Rect)>,
+    /// The explanation of each figure's label, when it has one; parallel to `perf_figures`.
+    pub(crate) perf_figure_help: Vec<Option<String>>,
     // Compact view
     pub(crate) compact_texts: Vec<(String, Rect)>,
     pub(crate) compact_list_rect: Rect,
@@ -359,6 +363,7 @@ impl Default for UiaTree {
             perf_detail_title: String::new(),
             cpu_toggle: None,
             perf_figures: Vec::new(),
+            perf_figure_help: Vec::new(),
             compact_texts: Vec::new(),
             compact_list_rect: Rect::default(),
             compact_items: Vec::new(),
@@ -1217,6 +1222,10 @@ impl UiaTree {
             NodeId::ListRow(index) => self.list_rows.get(index).map(|row| row.help.clone()),
             NodeId::SettingsControl(id) => self.setting_row(id).map(|row| row.help.clone()),
             NodeId::HeaderItem(col) => self.header_by_column(col)?.help.clone(),
+            NodeId::PerfFigure(index) => self.perf_figure_help.get(index)?.clone(),
+            NodeId::PaneField(index) => self.pane.as_ref()?.fields.get(index)?.help.clone(),
+            NodeId::DiagTimeline => Some(self.language.get(Key::HelpDiagTimeline).to_owned()),
+            NodeId::DiagFind => Some(self.language.get(Key::HelpDiagWhoBar).to_owned()),
             _ => None,
         }
     }
@@ -2346,6 +2355,7 @@ mod tests {
             rect: Rect::new(0.0, top, 1100.0, top + 22.0),
             offscreen: false,
             selected: false,
+            help: None,
         };
         UiaPane {
             name: "rtm.exe (PID 1)".to_owned(),
@@ -2427,6 +2437,7 @@ mod tests {
                 rect: Rect::new(0.0, 520.0, 1100.0, 542.0),
                 offscreen: false,
                 selected: true,
+                help: None,
             }],
         });
         tree.pane = Some(pane);
@@ -2649,5 +2660,27 @@ mod tests {
             tree.hit_test(centre(tree.dip_rect(toggle))),
             HitResult::Node(toggle)
         );
+    }
+
+    #[test]
+    fn figures_and_pane_fields_expose_help_text() {
+        let mut tree = UiaTree {
+            perf_figures: vec![
+                ("Speed: 3 GHz".to_owned(), Rect::default()),
+                ("Utilization: 1%".to_owned(), Rect::default()),
+            ],
+            perf_figure_help: vec![Some("Explained".to_owned()), None],
+            language: Language::English,
+            ..UiaTree::default()
+        };
+        assert_eq!(
+            tree.help_text(NodeId::PerfFigure(0)).as_deref(),
+            Some("Explained")
+        );
+        assert_eq!(tree.help_text(NodeId::PerfFigure(1)), None);
+        assert_eq!(tree.help_text(NodeId::PerfFigure(5)), None);
+        assert!(tree.help_text(NodeId::DiagTimeline).is_some());
+        tree.pane = Some(sample_pane());
+        assert_eq!(tree.help_text(NodeId::PaneField(0)), None);
     }
 }

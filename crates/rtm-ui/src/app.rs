@@ -2551,9 +2551,13 @@ impl App {
                             },
                         ]
                     });
-                let (title, figures) = self.performance.detail_figures(&context);
+                let (title, figures, helps) = self.performance.detail_figures(&context);
                 tree.perf_detail_title = title;
                 tree.perf_figures = figures;
+                tree.perf_figure_help = helps
+                    .into_iter()
+                    .map(|key| key.map(|key| context.language.get(key).to_owned()))
+                    .collect();
             }
             Tab::Startup => {
                 tree.list_title = context.language.get(Key::StartupTabList).to_owned();

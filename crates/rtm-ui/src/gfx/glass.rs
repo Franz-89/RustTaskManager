@@ -1095,6 +1095,19 @@ impl Graphics {
         self.outline(rect, CARD_RADIUS, t.border);
     }
 
+    /// The round "i" next to a technical label that has an explanation. Drawn, so it needs
+    /// no icon font.
+    pub fn info_badge(&mut self, rect: Rect, hover: bool) -> Result<()> {
+        let t = self.material.theme();
+        let (edge, ink) = if hover {
+            (t.accent, t.accent_text)
+        } else {
+            (t.secondary, t.secondary)
+        };
+        self.outline(rect, rect.width() / 2.0, edge);
+        self.text("i", rect, TextStyle::Center, ink)
+    }
+
     pub fn button(&mut self, rect: Rect, hover: bool) {
         let t = self.material.theme();
         let fill = if hover {
@@ -1356,6 +1369,19 @@ impl Graphics {
     }
 }
 
+/// Diameter of the info badge, in DIPs.
+pub const INFO_BADGE_SIZE: f32 = 14.0;
+const INFO_BADGE_GAP: f32 = 4.0;
+
+/// Where the info badge of a label goes: `INFO_BADGE_GAP` after its text, centred vertically
+/// in `label`, with its edges on whole device pixels.
+pub fn info_badge_rect(label: Rect, label_width: f32, dpi: Dpi) -> Rect {
+    let snap = |dips: f32| dpi.dips(dpi.pixels(dips));
+    let left = snap(label.left + label_width + INFO_BADGE_GAP);
+    let top = snap((label.top + label.bottom - INFO_BADGE_SIZE) / 2.0);
+    Rect::new(left, top, left + INFO_BADGE_SIZE, top + INFO_BADGE_SIZE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1374,6 +1400,20 @@ mod tests {
             height,
             bottom_up: false,
         }
+    }
+
+    #[test]
+    fn info_badge_follows_label_text() {
+        let dpi = Dpi::new(96);
+        let label = Rect::new(10.0, 20.0, 200.0, 36.0);
+        let short = info_badge_rect(label, 40.0, dpi);
+        let long = info_badge_rect(label, 70.0, dpi);
+        assert_eq!(short.left, 54.0);
+        assert_eq!(long.left - short.left, 30.0);
+        assert_eq!((short.width(), short.height()), (14.0, 14.0));
+        assert_eq!(short.top + short.bottom, label.top + label.bottom);
+        let scaled = info_badge_rect(label, 40.0, Dpi::new(144));
+        assert_eq!(Dpi::new(144).pixels(scaled.width()), 21);
     }
 
     #[test]
