@@ -499,14 +499,15 @@ fn is_genuine_instance(hwnd: HWND) -> bool {
         return false;
     }
     let install_dir = super::install::install_dir();
-    let genuine = process_image(process)
-        .zip(std::env::current_exe().ok())
-        .is_some_and(|(image, ours)| {
-            is_genuine_image(&image, &ours.to_string_lossy(), install_dir.as_deref())
-                || has_rtm_identity(&image)
-        })
-        && same_user(process)
-        && same_session(pid);
+    // The cheap checks first: the version resource needs a file read.
+    let genuine = same_user(process)
+        && same_session(pid)
+        && process_image(process)
+            .zip(std::env::current_exe().ok())
+            .is_some_and(|(image, ours)| {
+                is_genuine_image(&image, &ours.to_string_lossy(), install_dir.as_deref())
+                    || has_rtm_identity(&image)
+            });
     // SAFETY: The handle was opened above and is owned here.
     unsafe { CloseHandle(process) };
     genuine

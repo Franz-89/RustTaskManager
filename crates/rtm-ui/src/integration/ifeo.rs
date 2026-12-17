@@ -1069,6 +1069,14 @@ pub(super) fn ask_replace_other(
     let mut pressed = 0i32;
     // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
     let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    if hr < 0 {
+        // The dialog could not be shown: the previous behaviour, no replacement.
+        return if allow_skip {
+            ReplaceAnswer::Skip
+        } else {
+            ReplaceAnswer::Cancel
+        };
+    }
     match pressed {
         REPLACE_ID if hr >= 0 => ReplaceAnswer::Replace,
         SKIP_ID if hr >= 0 && allow_skip => ReplaceAnswer::Skip,

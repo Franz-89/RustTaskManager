@@ -40,8 +40,9 @@ use windows_sys::{
         Storage::FileSystem::{DELETE, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::Registry::{
             HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE,
-            KEY_WOW64_64KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-            RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
+            KEY_WOW64_64KEY, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW,
+            RegQueryValueExW, RegSetValueExW,
         },
         UI::{
             Controls::{
@@ -238,8 +239,18 @@ pub fn peer_decision(
     }
 }
 
+/// The installed copy under its own name or `rtm.old*.exe`; an `rtm.uninstall.*` image means
+/// nothing is installed any more, so there is nothing to update.
 fn peer_is_installed_copy(peer: &Path, dir: Option<&Path>) -> bool {
-    dir.is_some_and(|dir| single_instance::is_install_dir_image(&peer.display().to_string(), dir))
+    let uninstalling = peer.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("rtm.uninstall.")
+    });
+    !uninstalling
+        && dir.is_some_and(|dir| {
+            single_instance::is_install_dir_image(&peer.display().to_string(), dir)
+        })
 }
 
 /// What the install row of the Settings page offers. An installed copy whose version cannot
@@ -419,12 +430,142 @@ fn schedule_delete_at_reboot(path: &Path) {
     unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
 }
 
+const SESSION_MANAGER_SUBKEY: PCWSTR = w!(r"SYSTEM\CurrentControlSet\Control\Session Manager");
+const PENDING_VALUE: PCWSTR = w!("PendingFileRenameOperations");
+
+/// Splits a `REG_MULTI_SZ` buffer into its strings.
+fn parse_multi_sz(units: &[u16]) -> Vec<String> {
+    units
+        .split(|&unit| unit == 0)
+        .map(String::from_utf16_lossy)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip_while(String::is_empty)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// Joins strings into a `REG_MULTI_SZ` buffer (each NUL-terminated, plus the final NUL).
+fn encode_multi_sz(entries: &[String]) -> Vec<u16> {
+    let mut units: Vec<u16> = entries
+        .iter()
+        .flat_map(|entry| entry.encode_utf16().chain([0]))
+        .collect();
+    units.push(0);
+    units
+}
+
+/// `PendingFileRenameOperations` holds (source, destination) pairs; the source of a delete
+/// has an empty destination. Drops every pair whose source is one of `paths` (an NT path
+/// such as `\??\C:\...` or a plain one, case-insensitively) and returns the remaining
+/// entries, or `None` when nothing matched.
+fn without_pending_deletes(entries: &[String], paths: &[&Path]) -> Option<Vec<String>> {
+    let wanted: Vec<String> = paths
+        .iter()
+        .map(|path| ifeo::normalize_exe_path(&path.display().to_string()))
+        .collect();
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for pair in entries.chunks(2) {
+        let source = pair[0].trim_start_matches('!');
+        let source = source.strip_prefix(r"\??\").unwrap_or(source);
+        if wanted.contains(
+            &ifeo::normalize_exe_path(source)
+                .trim_end_matches('\\')
+                .to_owned(),
+        ) {
+            changed = true;
+        } else {
+            kept.extend(pair.iter().cloned());
+        }
+    }
+    changed.then_some(kept)
+}
+
+/// Cancels the delete-at-reboot entries of `paths` (the installed exe and folder), which an
+/// uninstall may have left: after a reinstall the reboot would delete the new files. Best
+/// effort; a failure leaves the entries as they are.
+fn clear_pending_deletes(paths: &[&Path]) {
+    let mut hkey = null_mut();
+    // SAFETY: Static NUL-terminated subkey; `hkey` receives the opened handle.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            SESSION_MANAGER_SUBKEY,
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return;
+    }
+    let mut kind = 0u32;
+    let mut size = 0u32;
+    // SAFETY: `hkey` is live; a null buffer asks for the size.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PENDING_VALUE,
+            null(),
+            &mut kind,
+            null_mut(),
+            &mut size,
+        )
+    };
+    if status == ERROR_SUCCESS && kind == REG_MULTI_SZ && size >= 2 {
+        let mut units = vec![0u16; (size as usize).div_ceil(2)];
+        let mut bytes = (units.len() * 2) as u32;
+        // SAFETY: `units` is writable for `bytes` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PENDING_VALUE,
+                null(),
+                &mut kind,
+                units.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            units.truncate(bytes as usize / 2);
+            if let Some(rest) = without_pending_deletes(&parse_multi_sz(&units), paths) {
+                if rest.is_empty() {
+                    // SAFETY: `hkey` is live.
+                    unsafe { RegDeleteValueW(hkey, PENDING_VALUE) };
+                } else {
+                    let data = encode_multi_sz(&rest);
+                    // SAFETY: `data` is a valid multi-string of the stated byte length.
+                    unsafe {
+                        RegSetValueExW(
+                            hkey,
+                            PENDING_VALUE,
+                            0,
+                            REG_MULTI_SZ,
+                            data.as_ptr().cast(),
+                            (data.len() * 2) as u32,
+                        )
+                    };
+                }
+            }
+        }
+    }
+    // SAFETY: `hkey` was opened above.
+    unsafe { RegCloseKey(hkey) };
+}
+
 /// Copies `src` over `dest` without ever leaving a half-written exe: the copy goes to
 /// `rtm.exe.new`, the current `rtm.exe` (possibly running) is renamed to `rtm.old.exe`,
 /// then the new file takes its place and the old one is scheduled for deletion.
 fn copy_exe(src: &Path, dir: &Path) -> Result<(), u32> {
     fs::create_dir_all(dir).map_err(|e| io_code(&e))?;
     let dest = dir.join(EXE_NAME);
+    // An uninstall that could not move the exe aside left it (and the folder) scheduled for
+    // deletion at reboot, which would hit the new files.
+    clear_pending_deletes(&[dest.as_path(), dir]);
     let new = dir.join("rtm.exe.new");
     let old = dir.join("rtm.old.exe");
     let _ = fs::remove_file(&new);
@@ -621,8 +762,9 @@ fn removal_leftover(renamed: bool, exe: &Path, aside: PathBuf) -> PathBuf {
     }
 }
 
-/// The running exe cannot be deleted, but it can be renamed: it moves to a unique name
-/// so a reinstall before the next restart is never hit by the reboot cleanup.
+/// The running exe cannot be deleted, but it can be renamed: it moves to a unique name.
+/// When even that fails, the exe itself is scheduled for deletion at reboot; a reinstall
+/// before then cancels that entry again (see [`clear_pending_deletes`]).
 fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
     if !is_removable_install_dir(dir) {
         return Err(ERROR_BAD_PATHNAME);
@@ -918,7 +1060,8 @@ fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
 /// installed copy still running to quit, start the installed exe and close this window.
 /// A cancelled UAC prompt or a failed helper shows an error and changes nothing.
 /// When "Replace Task Manager" is ticked and another program already replaces it, the same
-/// question as the switch's comes first: No installs without the replacement.
+/// question as the switch's comes first: Replace anyway overwrites it, "Install without
+/// replacing" installs without the replacement, and Cancel (or Esc) calls the install off.
 pub fn install_from_ui(owner: HWND, language: Language, choice: InstallChoice) {
     let Some(work) = ElevatedWork::try_begin() else {
         return;
@@ -1515,6 +1658,44 @@ mod tests {
                 .as_os_str()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn peer_decision_does_not_offer_an_update_to_an_uninstalling_copy() {
+        let gone = install_dir()
+            .expect("Program Files")
+            .join("rtm.uninstall.7.exe");
+        assert_eq!(
+            peer_decision("0.2.0", Some(&gone), Some("0.1.0.0")),
+            PeerDecision::Forward
+        );
+    }
+
+    #[test]
+    fn pending_deletes_of_our_paths_are_dropped() {
+        let dir = Path::new(r"C:\Program Files\RustTaskManager");
+        let exe = dir.join("rtm.exe");
+        let entries: Vec<String> = [
+            r"\??\C:\Program Files\RUSTTASKMANAGER\rtm.exe",
+            "",
+            r"\??\C:\Other\x.tmp",
+            "",
+            "\\??\\C:\\Program Files\\RustTaskManager\\",
+            "",
+            r"\??\C:\Old\a",
+            r"\??\C:\New\a",
+        ]
+        .map(String::from)
+        .to_vec();
+        let kept = without_pending_deletes(&entries, &[exe.as_path(), dir]).unwrap();
+        assert_eq!(
+            kept,
+            [r"\??\C:\Other\x.tmp", "", r"\??\C:\Old\a", r"\??\C:\New\a"]
+        );
+        assert_eq!(without_pending_deletes(&kept, &[exe.as_path(), dir]), None);
+        let units = encode_multi_sz(&kept);
+        assert_eq!(parse_multi_sz(&units), kept);
+        assert_eq!(parse_multi_sz(&[0]), Vec::<String>::new());
     }
 
     #[test]
