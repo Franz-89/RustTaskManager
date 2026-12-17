@@ -320,6 +320,8 @@ pub(crate) struct UiaTree {
     pub(crate) pane: Option<UiaPane>,
     // Settings page
     pub(crate) settings: UiaSettings,
+    /// The controls of the install card above the view (empty when it is not shown).
+    pub(crate) banner: Vec<UiaSettingRow>,
 }
 
 impl Default for UiaTree {
@@ -374,6 +376,7 @@ impl Default for UiaTree {
             list_buttons: Vec::new(),
             pane: None,
             settings: UiaSettings::default(),
+            banner: Vec::new(),
         }
     }
 }
@@ -420,6 +423,23 @@ pub(crate) struct TreeDiff {
 
 impl UiaTree {
     pub(crate) fn root_children(&self) -> Vec<NodeId> {
+        let mut children = self.view_root_children();
+        // The install card sits between the top bar and the view.
+        if let Some(index) = children
+            .iter()
+            .position(|&node| node == NodeId::OverflowButton)
+        {
+            children.splice(
+                index + 1..index + 1,
+                self.banner
+                    .iter()
+                    .map(|row| NodeId::SettingsControl(row.id)),
+            );
+        }
+        children
+    }
+
+    fn view_root_children(&self) -> Vec<NodeId> {
         if self.compact_mode {
             let mut children: Vec<NodeId> = (0..self.compact_texts.len())
                 .map(NodeId::CompactText)
@@ -755,7 +775,11 @@ impl UiaTree {
     }
 
     fn setting_row(&self, id: SettingId) -> Option<&UiaSettingRow> {
-        self.settings.rows.iter().find(|row| row.id == id)
+        self.settings
+            .rows
+            .iter()
+            .chain(&self.banner)
+            .find(|row| row.id == id)
     }
 
     /// The state of a toggle row (`None` for any other kind of row).
@@ -807,6 +831,11 @@ impl UiaTree {
         }
         if self.status_rect.contains(point) {
             return HitResult::Node(NodeId::StatusBar);
+        }
+        for row in &self.banner {
+            if row.rect.contains(point) {
+                return HitResult::Node(NodeId::SettingsControl(row.id));
+            }
         }
 
         match self.tab {
@@ -1726,7 +1755,10 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
 pub(crate) fn diff_trees(old: &UiaTree, new: &UiaTree, main_window_focused: bool) -> TreeDiff {
     let mut diff = TreeDiff::default();
 
-    if old.compact_mode != new.compact_mode || old.tab != new.tab {
+    if old.compact_mode != new.compact_mode
+        || old.tab != new.tab
+        || old.banner.len() != new.banner.len()
+    {
         diff.root_structure_changed = true;
     }
     if !new.compact_mode && old.tab != new.tab {
@@ -2482,6 +2514,43 @@ mod tests {
         assert_eq!(tree.toggle_state(SettingId::Theme), None);
         assert!(tree.root_children().contains(&NodeId::SettingsBack));
         assert!(tree.root_children().contains(&node));
+    }
+
+    #[test]
+    fn install_card_controls_sit_after_the_top_bar() {
+        use crate::{install_banner::InstallBanner, integration::install::Offer};
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(Rect::new(0.0, 60.0, 900.0, 700.0), Dpi::new(96));
+        let mut tree = UiaTree {
+            language: Language::English,
+            banner: banner.uia(Language::English),
+            ..UiaTree::default()
+        };
+        let install = NodeId::SettingsControl(SettingId::OfferInstall);
+        let children = tree.root_children();
+        let overflow = children
+            .iter()
+            .position(|&node| node == NodeId::OverflowButton)
+            .unwrap();
+        assert_eq!(
+            children[overflow + 1],
+            NodeId::SettingsControl(SettingId::OfferReplaceTm)
+        );
+        assert!(children.contains(&install));
+        assert_eq!(
+            tree.name(install),
+            Language::English.get(Key::InstallButton)
+        );
+        assert!(tree.help_text(install).is_some_and(|help| !help.is_empty()));
+        assert_eq!(tree.toggle_state(SettingId::OfferStartMenu), Some(true));
+        assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(false));
+        assert!(tree.is_keyboard_focusable(install));
+        // Gone with the card.
+        let old = tree.clone();
+        tree.banner.clear();
+        assert!(!tree.root_children().contains(&install));
+        assert!(diff_trees(&old, &tree, true).root_structure_changed);
     }
 
     #[test]

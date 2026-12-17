@@ -20,6 +20,7 @@ use crate::strings::wide;
 use rtm_core::model::ProcessKey;
 use std::{
     mem::size_of,
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::OnceLock,
     thread,
@@ -29,7 +30,7 @@ use windows_sys::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
-            LPARAM, LocalFree, WPARAM,
+            LPARAM, LRESULT, LocalFree, WPARAM,
         },
         Security::{
             Authorization::{
@@ -45,7 +46,7 @@ use windows_sys::{
             Threading::{
                 CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
                 OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-                QueryFullProcessImageNameW,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::{
@@ -65,8 +66,17 @@ const SCOPE_VARIABLE: &str = "RTM_INSTANCE_SCOPE";
 const ACTIVATE_MESSAGE_NAME: PCWSTR = w!("RustTaskManager.Activate");
 const COPYDATA_SELECT_PROCESS: usize = 0x5254_4D03;
 const COPYDATA_REQUESTED_TAB: usize = 0x5254_4D02;
+/// Asks the running instance to exit for good, because an update replaces its exe.
+const COPYDATA_QUIT_FOR_UPDATE: usize = 0x5254_4D04;
 const SELECT_PAYLOAD_LEN: usize = 12;
 const TAB_PAYLOAD_LEN: usize = 1;
+const QUIT_PAYLOAD_LEN: usize = 0;
+/// The reply to [`COPYDATA_QUIT_FOR_UPDATE`] of an instance hidden in the notification area.
+const REPLY_WAS_IN_TRAY: LRESULT = 1;
+/// The reply of an instance whose window was showing.
+const REPLY_WAS_VISIBLE: LRESULT = 2;
+/// How long a launch waits for an instance it asked to quit to exit.
+const PEER_EXIT_TIMEOUT_MS: u32 = 5_000;
 const FORWARD_TIMEOUT_MS: u32 = 2_000;
 const POLL_DELAY: Duration = Duration::from_millis(40);
 /// How long a launch waits for the mutex owner to show its window. A cold start under
@@ -111,6 +121,33 @@ pub enum AcquireResult {
 pub enum CopyDataEvent {
     SelectProcess(ProcessKey),
     RequestedTab(RequestedTab),
+    /// Exit for good (the path of "Exit" in the notification area menu): an update is about
+    /// to start the new exe.
+    QuitForUpdate,
+}
+
+/// Where the instance asked to quit for an update was, so that the new one starts the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerQuit {
+    WasInTray,
+    WasVisible,
+}
+
+/// What the instance answers to [`CopyDataEvent::QuitForUpdate`] before it exits.
+pub fn quit_reply(hidden_in_tray: bool) -> LRESULT {
+    if hidden_in_tray {
+        REPLY_WAS_IN_TRAY
+    } else {
+        REPLY_WAS_VISIBLE
+    }
+}
+
+fn peer_quit_from_reply(reply: LRESULT) -> Option<PeerQuit> {
+    match reply {
+        REPLY_WAS_IN_TRAY => Some(PeerQuit::WasInTray),
+        REPLY_WAS_VISIBLE => Some(PeerQuit::WasVisible),
+        _ => None,
+    }
 }
 
 /// Returns the system-wide registered message ID used to activate the existing instance.
@@ -374,6 +411,13 @@ struct WindowSearch {
     unverified: bool,
 }
 
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: The window handle is validated by the call and `pid` is writable.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
 unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
     // SAFETY: EnumWindows passes the writable context supplied by find_peer_window.
     let search = unsafe { &mut *(context as *mut WindowSearch) };
@@ -381,7 +425,8 @@ unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
     // SAFETY: The buffer is writable for its stated length.
     let len =
         unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
-    if class[..len] == search.class[..] {
+    // SAFETY: GetCurrentProcessId has no preconditions.
+    if class[..len] == search.class[..] && window_pid(hwnd) != unsafe { GetCurrentProcessId() } {
         if is_genuine_instance(hwnd) {
             search.found = hwnd;
             return 0;
@@ -392,8 +437,8 @@ unsafe extern "system" fn match_window(hwnd: HWND, context: LPARAM) -> i32 {
 }
 
 /// Looks for a top-level window (visible or hidden) of our class that belongs to a
-/// genuine RustTaskManager process, and reports whether any other window of the class
-/// exists.
+/// genuine RustTaskManager process other than this one, and reports whether any other
+/// window of the class exists.
 fn find_peer_window(class_name: PCWSTR) -> (Probe, HWND) {
     // SAFETY: `class_name` is a static NUL-terminated class name.
     let class = unsafe {
@@ -524,7 +569,8 @@ pub fn allow_forwarded_messages(hwnd: HWND) {
     }
 }
 
-fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) {
+/// Sends one tagged payload; returns the receiver's reply, or `None` if it was not delivered.
+fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) -> Option<LRESULT> {
     let cds = COPYDATASTRUCT {
         dwData: tag,
         cbData: bytes.len() as u32,
@@ -545,14 +591,61 @@ fn send_copy_data(target: HWND, sender: HWND, tag: usize, bytes: &[u8]) {
                 &mut result,
             )
         };
+        if sent != 0 {
+            return Some(result as LRESULT);
+        }
         // Only a UIPI refusal (an elevated primary that has not opened its message filter
         // yet) is worth another try.
         // SAFETY: GetLastError reads the error of the call above.
-        if sent != 0 || unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
+        if unsafe { GetLastError() } != ERROR_ACCESS_DENIED {
             break;
         }
         thread::sleep(POLL_DELAY);
     }
+    None
+}
+
+/// The exe of the running instance (another process of this user and session), if any.
+pub fn peer_exe() -> Option<PathBuf> {
+    let (probe, target) = find_peer_window(window_class());
+    if probe != Probe::Genuine {
+        return None;
+    }
+    // SAFETY: OpenProcess accepts any PID; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, window_pid(target)) };
+    if process.is_null() {
+        return None;
+    }
+    let image = process_image(process);
+    // SAFETY: The handle was opened above and is owned here.
+    unsafe { CloseHandle(process) };
+    image.filter(|image| !image.is_empty()).map(PathBuf::from)
+}
+
+/// Asks the running instance (another process) to exit for good, as "Exit" in its notification
+/// area menu does, and waits up to 5 s for it to end. `None` when there is no such instance or
+/// it did not answer.
+pub fn request_peer_quit() -> Option<PeerQuit> {
+    let (probe, target) = find_peer_window(window_class());
+    if probe != Probe::Genuine {
+        return None;
+    }
+    // SAFETY: OpenProcess accepts any PID; a null handle only skips the wait below.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, window_pid(target)) };
+    let sender = SenderWindow::create();
+    let sender_hwnd = sender.as_ref().map_or(null_mut(), |sender| sender.0);
+    let reply = send_copy_data(target, sender_hwnd, COPYDATA_QUIT_FOR_UPDATE, &[]);
+    let quit = reply.and_then(peer_quit_from_reply);
+    if !process.is_null() {
+        // SAFETY: The handle was opened above with SYNCHRONIZE and is closed right after.
+        unsafe {
+            if quit.is_some() {
+                WaitForSingleObject(process, PEER_EXIT_TIMEOUT_MS);
+            }
+            CloseHandle(process);
+        }
+    }
+    quit
 }
 
 /// The payload size a tag carries, or `None` for an unknown tag.
@@ -560,6 +653,7 @@ fn payload_len(tag: usize) -> Option<usize> {
     match tag {
         COPYDATA_SELECT_PROCESS => Some(SELECT_PAYLOAD_LEN),
         COPYDATA_REQUESTED_TAB => Some(TAB_PAYLOAD_LEN),
+        COPYDATA_QUIT_FOR_UPDATE => Some(QUIT_PAYLOAD_LEN),
         _ => None,
     }
 }
@@ -572,7 +666,8 @@ fn payload_len(tag: usize) -> Option<usize> {
 /// or zero. Windows then guarantees it points to a `COPYDATASTRUCT` whose `lpData`
 /// is readable for `cbData` bytes for the duration of the call. The tag and size are
 /// validated before the payload is read, so a malformed structure from another
-/// process is rejected rather than trusted.
+/// process is rejected rather than trusted. An empty payload is never read, so its
+/// pointer may be null.
 pub unsafe fn decode_copy_data(lparam: LPARAM) -> Option<CopyDataEvent> {
     if lparam == 0 {
         return None;
@@ -580,7 +675,13 @@ pub unsafe fn decode_copy_data(lparam: LPARAM) -> Option<CopyDataEvent> {
     // SAFETY: Guaranteed by the caller's contract.
     let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
     let expected = payload_len(cds.dwData)?;
-    if cds.cbData as usize != expected || cds.lpData.is_null() {
+    if cds.cbData as usize != expected {
+        return None;
+    }
+    if expected == 0 {
+        return decode_payload(cds.dwData, &[]);
+    }
+    if cds.lpData.is_null() {
         return None;
     }
     // SAFETY: The payload is non-null and `cbData` equals the small fixed size above.
@@ -614,6 +715,7 @@ fn decode_payload(tag: usize, payload: &[u8]) -> Option<CopyDataEvent> {
             };
             RequestedTab::from_wire(code).map(CopyDataEvent::RequestedTab)
         }
+        COPYDATA_QUIT_FOR_UPDATE => payload.is_empty().then_some(CopyDataEvent::QuitForUpdate),
         _ => None,
     }
 }
@@ -731,6 +833,35 @@ mod tests {
             Some(CopyDataEvent::RequestedTab(RequestedTab::Startup))
         );
         assert_eq!(decode_payload(0xdeadbeef, &bytes), None);
+    }
+
+    #[test]
+    fn quit_for_update_payload_round_trips() {
+        assert_eq!(payload_len(COPYDATA_QUIT_FOR_UPDATE), Some(0));
+        assert_eq!(
+            decode_payload(COPYDATA_QUIT_FOR_UPDATE, &[]),
+            Some(CopyDataEvent::QuitForUpdate)
+        );
+        assert_eq!(decode_payload(COPYDATA_QUIT_FOR_UPDATE, &[0]), None);
+        // An empty payload may arrive with a null pointer: that is the whole message.
+        let cds = COPYDATASTRUCT {
+            dwData: COPYDATA_QUIT_FOR_UPDATE,
+            cbData: 0,
+            lpData: null_mut(),
+        };
+        // SAFETY: The structure is live for the call.
+        let decoded = unsafe { decode_copy_data(&cds as *const COPYDATASTRUCT as LPARAM) };
+        assert_eq!(decoded, Some(CopyDataEvent::QuitForUpdate));
+        let wrong_size = COPYDATASTRUCT { cbData: 1, ..cds };
+        // SAFETY: The structure is live; a wrong size is rejected before any read.
+        let decoded = unsafe { decode_copy_data(&wrong_size as *const COPYDATASTRUCT as LPARAM) };
+        assert_eq!(decoded, None);
+        // The reply says where the peer was.
+        assert_eq!(quit_reply(true), 1);
+        assert_eq!(quit_reply(false), 2);
+        assert_eq!(peer_quit_from_reply(1), Some(PeerQuit::WasInTray));
+        assert_eq!(peer_quit_from_reply(2), Some(PeerQuit::WasVisible));
+        assert_eq!(peer_quit_from_reply(0), None);
     }
 
     #[test]

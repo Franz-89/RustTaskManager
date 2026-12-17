@@ -1,0 +1,476 @@
+//! The install card: a glass card on top of the current view that offers to install (or
+//! update) RustTaskManager in Program Files, with the three integration toggles of
+//! `InstallChoice` and the Install and Not now buttons. The view gives up its height.
+
+use crate::{
+    commands::Command,
+    gfx::{Graphics, TOGGLE_HEIGHT, TOGGLE_WIDTH, TextStyle},
+    integration::{
+        about::APP_VERSION,
+        install::{InstallChoice, Offer},
+    },
+    metrics::{Dpi, Point, Rect},
+    strings::{Key, Language},
+    table::{MouseEvent, PaintContext, Response},
+    uia::{UiaSettingKind, UiaSettingRow},
+    views::settings::SettingId,
+};
+use windows_core::Result;
+
+const EDGE: f32 = 12.0;
+const PAD: f32 = 16.0;
+const CARD_MAX: f32 = 760.0;
+const TITLE_HEIGHT: f32 = 28.0;
+const BODY_HEIGHT: f32 = 20.0;
+const GAP: f32 = 8.0;
+const ROW_HEIGHT: f32 = 32.0;
+const LABEL_GAP: f32 = 12.0;
+const BUTTON_WIDTH: f32 = 120.0;
+const BUTTON_HEIGHT: f32 = 32.0;
+
+/// One of the three integration switches of the card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BannerToggle {
+    ReplaceTm,
+    Autostart,
+    StartMenu,
+}
+
+impl BannerToggle {
+    pub const ALL: [Self; 3] = [Self::ReplaceTm, Self::Autostart, Self::StartMenu];
+
+    fn label(self) -> Key {
+        match self {
+            Self::ReplaceTm => Key::ReplaceTaskManager,
+            Self::Autostart => Key::StartWithWindows,
+            Self::StartMenu => Key::InstallStartMenu,
+        }
+    }
+
+    fn help(self) -> Option<Key> {
+        match self {
+            Self::ReplaceTm => Some(Key::SettingReplaceDesc),
+            Self::Autostart => Some(Key::SettingStartWithWindowsDesc),
+            Self::StartMenu => None,
+        }
+    }
+
+    fn id(self) -> SettingId {
+        match self {
+            Self::ReplaceTm => SettingId::OfferReplaceTm,
+            Self::Autostart => SettingId::OfferAutostart,
+            Self::StartMenu => SettingId::OfferStartMenu,
+        }
+    }
+
+    fn get(self, choice: InstallChoice) -> bool {
+        match self {
+            Self::ReplaceTm => choice.replace_tm,
+            Self::Autostart => choice.autostart,
+            Self::StartMenu => choice.start_menu,
+        }
+    }
+
+    fn flip(self, choice: &mut InstallChoice) {
+        match self {
+            Self::ReplaceTm => choice.replace_tm = !choice.replace_tm,
+            Self::Autostart => choice.autostart = !choice.autostart,
+            Self::StartMenu => choice.start_menu = !choice.start_menu,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Toggle(BannerToggle),
+    Install,
+    Dismiss,
+}
+
+#[derive(Debug)]
+pub struct InstallBanner {
+    offer: Offer,
+    choice: InstallChoice,
+    rect: Rect,
+    title: Rect,
+    body: Rect,
+    /// Each switch with the rectangle of its label and of the switch itself.
+    toggles: [(BannerToggle, Rect, Rect); 3],
+    install: Rect,
+    dismiss: Rect,
+    hover: Option<Hit>,
+}
+
+impl Default for InstallBanner {
+    fn default() -> Self {
+        Self {
+            offer: Offer::None,
+            choice: InstallChoice::default(),
+            rect: Rect::default(),
+            title: Rect::default(),
+            body: Rect::default(),
+            toggles: BannerToggle::ALL.map(|toggle| (toggle, Rect::default(), Rect::default())),
+            install: Rect::default(),
+            dismiss: Rect::default(),
+            hover: None,
+        }
+    }
+}
+
+impl InstallBanner {
+    pub fn set_offer(&mut self, offer: Offer) {
+        self.offer = offer;
+        self.hover = None;
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.offer != Offer::None
+    }
+
+    /// The card itself (empty when it is not shown).
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    #[cfg(test)]
+    pub fn choice(&self) -> InstallChoice {
+        self.choice
+    }
+
+    #[cfg(test)]
+    pub fn install_rect(&self) -> Rect {
+        self.install
+    }
+
+    #[cfg(test)]
+    pub fn dismiss_rect(&self) -> Rect {
+        self.dismiss
+    }
+
+    #[cfg(test)]
+    pub fn toggle_rect(&self, toggle: BannerToggle) -> Rect {
+        self.toggles
+            .iter()
+            .find(|(other, _, _)| *other == toggle)
+            .map_or_else(Rect::default, |(_, _, rect)| *rect)
+    }
+
+    /// "Not now": hides the card and returns the version to save, so that it stays hidden for
+    /// this version only.
+    pub fn dismiss(&mut self) -> String {
+        self.set_offer(Offer::None);
+        APP_VERSION.to_owned()
+    }
+
+    /// Places the card at the top of `bounds`; returns the height the view has to give up
+    /// (0 without an offer).
+    pub fn layout(&mut self, bounds: Rect, _dpi: Dpi) -> f32 {
+        if !self.is_shown() {
+            *self = Self {
+                offer: self.offer,
+                choice: self.choice,
+                ..Self::default()
+            };
+            return 0.0;
+        }
+        let left = bounds.left + EDGE;
+        let right = (left + CARD_MAX).min(bounds.right - EDGE).max(left);
+        let top = bounds.top + EDGE;
+        let inner_left = left + PAD;
+        let inner_right = (right - PAD).max(inner_left);
+        let mut y = top + PAD;
+        self.title = Rect::new(inner_left, y, inner_right, y + TITLE_HEIGHT);
+        y += TITLE_HEIGHT;
+        self.body = Rect::new(inner_left, y, inner_right, y + BODY_HEIGHT);
+        y += BODY_HEIGHT + GAP;
+        for (_, label, switch) in &mut self.toggles {
+            let switch_top = y + (ROW_HEIGHT - TOGGLE_HEIGHT) / 2.0;
+            let switch_left = (inner_right - TOGGLE_WIDTH).max(inner_left);
+            *switch = Rect::new(
+                switch_left,
+                switch_top,
+                switch_left + TOGGLE_WIDTH,
+                switch_top + TOGGLE_HEIGHT,
+            );
+            *label = Rect::new(
+                inner_left,
+                y,
+                (switch_left - LABEL_GAP).max(inner_left),
+                y + ROW_HEIGHT,
+            );
+            y += ROW_HEIGHT;
+        }
+        y += GAP;
+        let install_left = (inner_right - BUTTON_WIDTH).max(inner_left);
+        self.install = Rect::new(install_left, y, inner_right, y + BUTTON_HEIGHT);
+        let dismiss_left = (install_left - GAP - BUTTON_WIDTH).max(inner_left);
+        self.dismiss = Rect::new(
+            dismiss_left,
+            y,
+            (install_left - GAP).max(dismiss_left),
+            y + BUTTON_HEIGHT,
+        );
+        y += BUTTON_HEIGHT + PAD;
+        self.rect = Rect::new(left, top, right, y);
+        y - bounds.top
+    }
+
+    fn hit(&self, point: Point) -> Option<Hit> {
+        if !self.is_shown() || !self.rect.contains(point) {
+            return None;
+        }
+        if self.install.contains(point) {
+            return Some(Hit::Install);
+        }
+        if self.dismiss.contains(point) {
+            return Some(Hit::Dismiss);
+        }
+        // The whole row of a switch (label included) flips it.
+        self.toggles
+            .iter()
+            .find(|(_, label, switch)| switch.contains(point) || label.contains(point))
+            .map(|(toggle, _, _)| Hit::Toggle(*toggle))
+    }
+
+    fn activate(&mut self, hit: Hit) -> Response {
+        match hit {
+            Hit::Toggle(toggle) => {
+                toggle.flip(&mut self.choice);
+                Response::changed()
+            }
+            Hit::Install => Response {
+                command: Some(Command::Install(self.choice)),
+                ..Response::default()
+            },
+            Hit::Dismiss => Response {
+                command: Some(Command::DismissInstallOffer),
+                ..Response::default()
+            },
+        }
+    }
+
+    /// Uses the control `id` (from UI Automation).
+    pub fn activate_id(&mut self, id: SettingId) -> Response {
+        let hit = match id {
+            SettingId::OfferInstall => Hit::Install,
+            SettingId::OfferDismiss => Hit::Dismiss,
+            other => match BannerToggle::ALL.into_iter().find(|t| t.id() == other) {
+                Some(toggle) => Hit::Toggle(toggle),
+                None => return Response::default(),
+            },
+        };
+        if !self.is_shown() {
+            return Response::default();
+        }
+        self.activate(hit)
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) -> Response {
+        match event {
+            MouseEvent::Down(point, _) => self
+                .hit(point)
+                .map_or_else(Response::default, |hit| self.activate(hit)),
+            MouseEvent::Move(point) => self.set_hover(self.hit(point)),
+            MouseEvent::Leave | MouseEvent::CaptureLost => self.set_hover(None),
+            _ => Response::default(),
+        }
+    }
+
+    /// Whether the mouse is over one of the controls (so a move elsewhere must clear it).
+    pub fn has_hover(&self) -> bool {
+        self.hover.is_some()
+    }
+
+    fn set_hover(&mut self, hover: Option<Hit>) -> Response {
+        if hover == self.hover {
+            return Response::default();
+        }
+        self.hover = hover;
+        Response::changed()
+    }
+
+    fn title_key(&self) -> (Key, Key) {
+        if self.offer == Offer::Update {
+            (Key::UpdateOfferTitle, Key::UpdateOfferBody)
+        } else {
+            (Key::InstallOfferTitle, Key::InstallOfferBody)
+        }
+    }
+
+    pub fn paint(&self, gfx: &mut Graphics, context: &PaintContext<'_>) -> Result<()> {
+        if !self.is_shown() {
+            return Ok(());
+        }
+        let theme = context.theme;
+        let language = context.language;
+        let (title, body) = self.title_key();
+        gfx.card(self.rect);
+        gfx.text(
+            language.get(title),
+            self.title,
+            TextStyle::Section,
+            theme.text,
+        )?;
+        gfx.text(
+            language.get(body),
+            self.body,
+            TextStyle::Body,
+            theme.secondary,
+        )?;
+        for &(toggle, label, switch) in &self.toggles {
+            let on = toggle.get(self.choice);
+            gfx.text(
+                language.get(toggle.label()),
+                label,
+                TextStyle::Body,
+                theme.text,
+            )?;
+            let hover = self.hover == Some(Hit::Toggle(toggle));
+            gfx.toggle(switch, on, if on { 1.0 } else { 0.0 }, hover, true);
+        }
+        for (hit, rect, key) in [
+            (Hit::Dismiss, self.dismiss, Key::InstallNotNow),
+            (Hit::Install, self.install, Key::InstallButton),
+        ] {
+            gfx.button(rect, self.hover == Some(hit));
+            gfx.text(language.get(key), rect, TextStyle::Center, theme.text)?;
+        }
+        Ok(())
+    }
+
+    /// The card's controls for UI Automation (empty when it is not shown).
+    pub(crate) fn uia(&self, language: Language) -> Vec<UiaSettingRow> {
+        if !self.is_shown() {
+            return Vec::new();
+        }
+        let (_, body) = self.title_key();
+        let row = |id, name: &str, help: &str, kind, rect| UiaSettingRow {
+            id,
+            name: name.to_owned(),
+            help: help.to_owned(),
+            kind,
+            rect,
+            enabled: true,
+            focused: false,
+        };
+        let mut rows: Vec<UiaSettingRow> = self
+            .toggles
+            .iter()
+            .map(|&(toggle, _, switch)| {
+                row(
+                    toggle.id(),
+                    language.get(toggle.label()),
+                    toggle.help().map_or("", |key| language.get(key)),
+                    UiaSettingKind::Toggle(toggle.get(self.choice)),
+                    switch,
+                )
+            })
+            .collect();
+        rows.push(row(
+            SettingId::OfferInstall,
+            language.get(Key::InstallButton),
+            language.get(body),
+            UiaSettingKind::Button,
+            self.install,
+        ));
+        rows.push(row(
+            SettingId::OfferDismiss,
+            language.get(Key::InstallNotNow),
+            "",
+            UiaSettingKind::Button,
+            self.dismiss,
+        ));
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        commands::Command,
+        integration::install::{InstallChoice, Offer, offer},
+        metrics::{Dpi, Point, Rect},
+        table::{Modifiers, MouseEvent},
+    };
+
+    fn bounds() -> Rect {
+        Rect::new(0.0, 60.0, 900.0, 700.0)
+    }
+
+    fn click(banner: &mut InstallBanner, at: Rect) -> Option<Command> {
+        let point = Point {
+            x: (at.left + at.right) / 2.0,
+            y: (at.top + at.bottom) / 2.0,
+        };
+        banner
+            .mouse(MouseEvent::Down(point, Modifiers::default()))
+            .command
+    }
+
+    #[test]
+    fn banner_reserves_height_only_with_offer() {
+        let mut banner = InstallBanner::default();
+        assert_eq!(banner.layout(bounds(), Dpi::new(96)), 0.0);
+        assert!(!banner.is_shown());
+        for shown in [Offer::Install, Offer::Update] {
+            banner.set_offer(shown);
+            let height = banner.layout(bounds(), Dpi::new(96));
+            assert!(height > 0.0);
+            assert!(banner.is_shown());
+            assert!(banner.rect().top >= bounds().top);
+            assert!(banner.rect().bottom <= bounds().top + height);
+        }
+        banner.set_offer(Offer::None);
+        assert_eq!(banner.layout(bounds(), Dpi::new(96)), 0.0);
+    }
+
+    #[test]
+    fn banner_buttons_emit_install_and_dismiss() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        let (install, dismiss) = (banner.install_rect(), banner.dismiss_rect());
+        // Untouched, Install carries the defaults.
+        assert_eq!(
+            click(&mut banner, install),
+            Some(Command::Install(InstallChoice::default()))
+        );
+        // Flip every toggle: Install then carries the new choice.
+        for toggle in BannerToggle::ALL {
+            let rect = banner.toggle_rect(toggle);
+            assert_eq!(click(&mut banner, rect), None);
+        }
+        let flipped = InstallChoice {
+            replace_tm: !InstallChoice::default().replace_tm,
+            autostart: !InstallChoice::default().autostart,
+            start_menu: !InstallChoice::default().start_menu,
+        };
+        assert_eq!(banner.choice(), flipped);
+        assert_eq!(click(&mut banner, install), Some(Command::Install(flipped)));
+        assert_eq!(
+            click(&mut banner, dismiss),
+            Some(Command::DismissInstallOffer)
+        );
+    }
+
+    #[test]
+    fn dismiss_saves_current_version() {
+        let mut banner = InstallBanner::default();
+        banner.set_offer(Offer::Install);
+        banner.layout(bounds(), Dpi::new(96));
+        let saved = banner.dismiss();
+        assert_eq!(saved, env!("CARGO_PKG_VERSION"));
+        assert!(!banner.is_shown());
+        assert_eq!(banner.layout(bounds(), Dpi::new(96)), 0.0);
+        // Saved, it keeps the card away for this version only.
+        assert_eq!(
+            offer(&saved, false, None, Some(&saved), false, false),
+            Offer::None
+        );
+        assert_eq!(
+            offer("999.0.0", false, None, Some(&saved), false, false),
+            Offer::Install
+        );
+    }
+}

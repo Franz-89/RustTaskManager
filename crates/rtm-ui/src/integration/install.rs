@@ -2,20 +2,27 @@
 //!
 //! Everything that decides something is a pure function (offer, registry values, step
 //! order). The elevated helpers `--install-elevated` and `--uninstall-elevated` execute
-//! the steps; with `--dry-run` they only print them.
+//! the steps; with `--dry-run` they only print them. The user's own process starts them
+//! (`install_from_ui`, `uninstall_from_ui`) and then does the HKCU part.
 
-// The UI half (install card, Settings page) arrives in later tasks and uses the rest.
-#![allow(dead_code)]
-
-use super::{ComGuard, ifeo, is_elevated};
-use crate::strings::wide;
-use rtm_core::update::is_newer;
+use super::{
+    ComGuard,
+    args::{LaunchArgs, format_key},
+    autostart, confirm_task_dialog, format_win32_error, ifeo, is_elevated, launch, post_error,
+    show_error_dialog,
+    single_instance::{self, PeerQuit},
+};
+use crate::strings::{Key, Language, wide};
+use rtm_core::{model::ProcessKey, update::is_newer};
 use std::{
     env, fs,
+    mem::size_of,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
 };
 use windows::{
     Win32::{
@@ -27,7 +34,8 @@ use windows::{
 use windows_sys::{
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+            ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+            ERROR_SUCCESS, HWND,
         },
         Storage::FileSystem::{DELETE, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::Registry::{
@@ -35,7 +43,13 @@ use windows_sys::{
             KEY_WOW64_64KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
             RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW,
         },
-        UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles},
+        UI::{
+            Controls::{
+                TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_INFORMATION_ICON,
+                TDF_ALLOW_DIALOG_CANCELLATION, TaskDialogIndirect,
+            },
+            Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles},
+        },
     },
     core::PCWSTR,
     w,
@@ -48,6 +62,11 @@ const UNINSTALL_SUBKEY: PCWSTR =
 const UNINSTALL_SUBKEY_DISPLAY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// The version of this exe, compared with the installed copy's.
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// An install or uninstall started from the UI is still running.
+static FLOW_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// What the user ticked on the install card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +86,23 @@ impl Default for InstallChoice {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl InstallChoice {
+    /// An update replaces the exe and the uninstall entry only: IFEO, the Run value and the
+    /// shortcut stay as they are, since they name the installed path, which does not change.
+    pub const UPDATE: Self = Self {
+        replace_tm: false,
+        autostart: false,
+        start_menu: false,
+    };
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum InstallStatus {
+    #[default]
     NotInstalled,
-    Installed { version: Option<String> },
+    Installed {
+        version: Option<String>,
+    },
 }
 
 /// What the install card should offer.
@@ -79,6 +111,24 @@ pub enum Offer {
     None,
     Install,
     Update,
+}
+
+/// What a launch does when another instance already runs (decided before the single-instance
+/// lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerDecision {
+    /// Hand the launch over to the running instance, as always.
+    Forward,
+    /// The running instance is an older installed copy: offer to update it first.
+    AskUpdate,
+}
+
+/// The button of the install row of the Settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallAction {
+    Install,
+    Update,
+    Uninstall,
 }
 
 /// A value of the uninstall registry entry.
@@ -141,6 +191,10 @@ pub fn is_running_installed(current: &Path, installed: Option<&Path>) -> bool {
 
 /// The exe the integration options (IFEO, autostart) must register: the installed one,
 /// else this one when it passes the IFEO safety check.
+#[expect(
+    dead_code,
+    reason = "the integration options switch to the installed path in the next task"
+)]
 pub fn integration_exe() -> Option<PathBuf> {
     installed_exe().or_else(|| ifeo::checked_exe_path().ok())
 }
@@ -162,6 +216,37 @@ pub fn offer(
         None => Offer::Install,
         Some(installed) if is_newer(current_version, installed) => Offer::Update,
         Some(_) => Offer::None,
+    }
+}
+
+/// Whether a launch of `current_version` should offer to update the running instance: only
+/// when that instance is the installed copy and its version is known and older.
+pub fn peer_decision(
+    current_version: &str,
+    peer_exe: Option<&Path>,
+    peer_version: Option<&str>,
+) -> PeerDecision {
+    let installed = install_dir().map(|dir| dir.join(EXE_NAME));
+    match (peer_exe, peer_version) {
+        (Some(peer), Some(version))
+            if is_running_installed(peer, installed.as_deref())
+                && is_newer(current_version, version) =>
+        {
+            PeerDecision::AskUpdate
+        }
+        _ => PeerDecision::Forward,
+    }
+}
+
+/// What the install row of the Settings page offers. An installed copy whose version cannot
+/// be read is offered an update, which rewrites it with a readable one.
+pub fn settings_action(status: &InstallStatus, current_version: &str) -> InstallAction {
+    match status {
+        InstallStatus::NotInstalled => InstallAction::Install,
+        InstallStatus::Installed {
+            version: Some(installed),
+        } if !is_newer(current_version, installed) => InstallAction::Uninstall,
+        InstallStatus::Installed { .. } => InstallAction::Update,
     }
 }
 
@@ -223,6 +308,31 @@ pub fn uninstall_steps() -> Vec<Step> {
         Step::ScheduleRemoval,
         Step::AutostartOffIfOurs,
     ]
+}
+
+/// The HKCU steps of `steps`, which the user's own process runs: none at all unless the
+/// elevated helper ended with exit code 0, so a cancelled UAC prompt changes nothing.
+pub fn user_steps(helper: Result<(), u32>, steps: &[Step]) -> Vec<Step> {
+    if helper.is_err() {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .copied()
+        .filter(|step| step.is_hkcu())
+        .collect()
+}
+
+/// Arguments of the installed copy started after an install: it waits for this process to
+/// let go of the single-instance lock, and goes back to the notification area if the copy it
+/// replaces was there.
+pub fn relaunch_arguments(previous: ProcessKey, tray: bool) -> String {
+    let mut arguments = format!("--restart-from {}", format_key(previous));
+    if tray {
+        arguments.push(' ');
+        arguments.push_str(autostart::TRAY_ARGUMENT);
+    }
+    arguments
 }
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -577,6 +687,276 @@ pub fn run_uninstall_elevated(dry_run: bool) -> i32 {
     0
 }
 
+/// Shows an error of an install or uninstall: through the window when there is one, else
+/// right away (a launch without a window, such as `--uninstall`).
+fn report(owner_id: isize, language: Language, instruction: Key, content: &str) {
+    let title = language.get(Key::Title);
+    if owner_id == 0 {
+        show_error_dialog(null_mut(), title, language.get(instruction), content);
+    } else {
+        post_error(owner_id, title, language.get(instruction), content);
+    }
+}
+
+/// The text for a failed helper: a cancelled UAC prompt says that nothing changed.
+fn failure_text(code: u32, language: Language, cancelled: Key) -> String {
+    if code == ERROR_CANCELLED {
+        language.get(cancelled).to_owned()
+    } else {
+        format_win32_error(code)
+    }
+}
+
+/// Runs `flow` on a worker thread, so that the UAC prompt and the waits never block the
+/// window; the Settings page reads everything again when it ends. Without an owner window
+/// (a launch that never opens one) the caller waits for the worker, or the process would end
+/// under it. One flow at a time.
+fn run_flow(owner: HWND, name: &str, flow: impl FnOnce(isize) + Send + 'static) {
+    if FLOW_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let owner_id = owner as isize;
+    let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        let _com = ComGuard::init();
+        flow(owner_id);
+        FLOW_RUNNING.store(false, Ordering::Release);
+        if owner_id != 0 {
+            super::post_settings_refresh(owner_id);
+        }
+    });
+    match spawned {
+        Ok(worker) if owner.is_null() => {
+            let _ = worker.join();
+        }
+        Ok(_) => {}
+        Err(_) => FLOW_RUNNING.store(false, Ordering::Release),
+    }
+}
+
+/// Starts the installed exe without elevation (an elevated window would hand its rights to
+/// everything the user opens from it).
+fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
+    let dir = exe.parent().unwrap_or(exe);
+    if is_elevated() {
+        let path = wide_path(exe);
+        let arguments = wide(arguments);
+        let dir = wide_path(dir);
+        launch::launch_unelevated(&path, Some(&arguments), Some(&dir)).map(|_| ())
+    } else {
+        Command::new(exe)
+            .raw_arg(arguments)
+            .current_dir(dir)
+            .spawn()
+            .map(|_| ())
+    }
+}
+
+/// Installs (or updates) the copy in Program Files from the UI. The elevated helper does the
+/// machine-wide part; only after it succeeded does this process write the Run value, ask an
+/// installed copy still running to quit, start the installed exe and close this window.
+/// A cancelled UAC prompt or a failed helper shows an error and changes nothing.
+pub fn install_from_ui(owner: HWND, language: Language, choice: InstallChoice) {
+    run_flow(owner, "rtm-install", move |owner_id| {
+        install_flow(owner_id, language, choice);
+    });
+}
+
+fn install_flow(owner_id: isize, language: Language, choice: InstallChoice) {
+    let failed = Key::InstallFailedTitle;
+    let helper = ifeo::run_elevated_helper(owner_id as HWND, &install_helper_arguments(choice));
+    if let Err(code) = helper {
+        report(
+            owner_id,
+            language,
+            failed,
+            &failure_text(code, language, Key::InstallCancelledBody),
+        );
+        return;
+    }
+    let Some(installed) = installed_exe() else {
+        report(
+            owner_id,
+            language,
+            failed,
+            &format_win32_error(ERROR_FILE_NOT_FOUND),
+        );
+        return;
+    };
+    for step in user_steps(helper, &install_steps(choice)) {
+        if step == Step::AutostartOn
+            && let Err(code) = autostart::enable(&installed)
+        {
+            let text = language
+                .get(Key::InstallAutostartFailed)
+                .replace("{error}", &format_win32_error(code));
+            report(owner_id, language, failed, &text);
+        }
+    }
+    // An installed copy still running (often in the notification area) gives way to the new
+    // one, which then starts the same way.
+    let peer_installed = single_instance::peer_exe()
+        .is_some_and(|peer| is_running_installed(&peer, Some(&installed)));
+    let tray = peer_installed && single_instance::request_peer_quit() == Some(PeerQuit::WasInTray);
+    let launched = rtm_core::actions::current_key()
+        .and_then(|key| launch_installed(&installed, &relaunch_arguments(key, tray)));
+    match launched {
+        // The new copy waits for this one to let go of the single-instance lock.
+        Ok(()) if owner_id != 0 => crate::window::post_close(owner_id as HWND),
+        Ok(()) => {}
+        Err(error) => {
+            let text = language
+                .get(Key::InstallLaunchFailed)
+                .replace("{error}", &error.to_string());
+            report(owner_id, language, failed, &text);
+        }
+    }
+}
+
+/// Uninstalls from the UI or from `--uninstall` (with a null `owner`): asks first, lets
+/// another running instance quit, runs the elevated helper and, only if it succeeded, removes
+/// the Run value when it is ours. A window of the installed copy then closes, so that its
+/// folder can go.
+pub fn uninstall_from_ui(owner: HWND, language: Language) {
+    let confirmed = confirm_task_dialog(
+        owner,
+        language.get(Key::Title),
+        language.get(Key::UninstallConfirmTitle),
+        language.get(Key::UninstallConfirmBody),
+        language.get(Key::UninstallButton),
+        true,
+    );
+    if confirmed {
+        run_flow(owner, "rtm-uninstall", move |owner_id| {
+            uninstall_flow(owner_id, language);
+        });
+    }
+}
+
+fn uninstall_flow(owner_id: isize, language: Language) {
+    let failed = Key::UninstallFailedTitle;
+    let Some(installed) = install_dir().map(|dir| dir.join(EXE_NAME)) else {
+        report(
+            owner_id,
+            language,
+            failed,
+            &format_win32_error(ERROR_FILE_NOT_FOUND),
+        );
+        return;
+    };
+    let running_installed =
+        env::current_exe().is_ok_and(|exe| is_running_installed(&exe, Some(&installed)));
+    // Another instance (the installed copy in the notification area, for one) lets go of the exe.
+    let _ = single_instance::request_peer_quit();
+    let helper = ifeo::run_elevated_helper(owner_id as HWND, "--uninstall-elevated");
+    if let Err(code) = helper {
+        report(
+            owner_id,
+            language,
+            failed,
+            &failure_text(code, language, Key::UninstallCancelledBody),
+        );
+        return;
+    }
+    for step in user_steps(helper, &uninstall_steps()) {
+        if step == Step::AutostartOffIfOurs
+            && let Err(code) = autostart::disable(&installed)
+        {
+            let text = language
+                .get(Key::UninstallAutostartFailed)
+                .replace("{error}", &format_win32_error(code));
+            report(owner_id, language, failed, &text);
+        }
+    }
+    if owner_id != 0 && running_installed {
+        crate::window::post_close(owner_id as HWND);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAnswer {
+    Update,
+    OpenInstalled,
+    Cancel,
+}
+
+/// "Update installation" or "Open the installed version", for a launch that found an older
+/// installed copy running.
+fn ask_update(language: Language, installed_version: &str) -> UpdateAnswer {
+    const UPDATE_ID: i32 = 1001;
+    const OPEN_ID: i32 = 1002;
+    let title = wide(language.get(Key::Title));
+    let instruction = wide(language.get(Key::PeerUpdateInstruction));
+    let content = wide(
+        &language
+            .get(Key::PeerUpdateBody)
+            .replace("{installed}", installed_version)
+            .replace("{current}", CURRENT_VERSION),
+    );
+    let update = wide(language.get(Key::UpdateOfferTitle));
+    let open = wide(language.get(Key::PeerOpenInstalled));
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: UPDATE_ID,
+            pszButtonText: update.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: OPEN_ID,
+            pszButtonText: open.as_ptr(),
+        },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: null_mut(),
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_INFORMATION_ICON,
+        },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: UPDATE_ID,
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    match pressed {
+        UPDATE_ID if hr >= 0 => UpdateAnswer::Update,
+        OPEN_ID if hr >= 0 => UpdateAnswer::OpenInstalled,
+        _ => UpdateAnswer::Cancel,
+    }
+}
+
+/// Called before the single-instance lock. When the running instance is an older installed
+/// copy, asks whether to update it: "Update" runs the update (keeping the integrations as they
+/// are) and ends this launch, "Open" goes on and forwards as usual, closing the dialog ends
+/// this launch. Returns whether this launch is over.
+pub fn offer_update_of_peer(args: &LaunchArgs, language: Language) -> bool {
+    if args.via_ifeo || args.tray || args.restart_from.is_some() {
+        return false;
+    }
+    let Some(peer) = single_instance::peer_exe() else {
+        return false;
+    };
+    let version = rtm_core::details::file_version(&peer);
+    if peer_decision(CURRENT_VERSION, Some(&peer), version.as_deref()) != PeerDecision::AskUpdate {
+        return false;
+    }
+    match ask_update(language, version.as_deref().unwrap_or_default()) {
+        UpdateAnswer::Update => {
+            install_from_ui(null_mut(), language, InstallChoice::UPDATE);
+            true
+        }
+        UpdateAnswer::OpenInstalled => false,
+        UpdateAnswer::Cancel => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +1115,117 @@ mod tests {
         let command = removal_command(Path::new(r"C:\x\RustTaskManager"));
         assert!(command.contains("& (if not exist"));
         assert!(command.contains(") & ping -n 2"));
+    }
+
+    fn installed_path() -> PathBuf {
+        install_dir().expect("Program Files").join("rtm.exe")
+    }
+
+    #[test]
+    fn peer_decision_forwards_same_version() {
+        let peer = installed_path();
+        assert_eq!(
+            peer_decision("0.2.0", Some(&peer), Some("0.2.0.0")),
+            PeerDecision::Forward
+        );
+        assert_eq!(
+            peer_decision("0.2.0", Some(&peer), Some("0.3.0.0")),
+            PeerDecision::Forward
+        );
+    }
+
+    #[test]
+    fn peer_decision_asks_when_peer_is_older_installed_copy() {
+        let peer = installed_path();
+        assert_eq!(
+            peer_decision("0.2.0", Some(&peer), Some("0.1.9.0")),
+            PeerDecision::AskUpdate
+        );
+        // The same file, spelled differently, is still the installed copy.
+        let shouted = PathBuf::from(peer.display().to_string().to_uppercase());
+        assert_eq!(
+            peer_decision("0.2.0", Some(&shouted), Some("0.1.0.0")),
+            PeerDecision::AskUpdate
+        );
+    }
+
+    #[test]
+    fn peer_decision_forwards_when_peer_is_not_installed_copy() {
+        let portable = Path::new(r"D:\Tools\rtm.exe");
+        assert_eq!(
+            peer_decision("0.2.0", Some(portable), Some("0.1.0.0")),
+            PeerDecision::Forward
+        );
+        assert_eq!(peer_decision("0.2.0", None, None), PeerDecision::Forward);
+        // An installed copy whose version cannot be read is never replaced unasked.
+        assert_eq!(
+            peer_decision("0.2.0", Some(&installed_path()), None),
+            PeerDecision::Forward
+        );
+    }
+
+    #[test]
+    fn hkcu_steps_run_only_after_the_helper_succeeded() {
+        let all = InstallChoice {
+            replace_tm: true,
+            autostart: true,
+            start_menu: true,
+        };
+        assert_eq!(
+            user_steps(Ok(()), &install_steps(all)),
+            vec![Step::AutostartOn]
+        );
+        assert!(user_steps(Err(1223), &install_steps(all)).is_empty());
+        assert_eq!(
+            user_steps(Ok(()), &uninstall_steps()),
+            vec![Step::AutostartOffIfOurs]
+        );
+        assert!(user_steps(Err(5), &uninstall_steps()).is_empty());
+    }
+
+    #[test]
+    fn update_keeps_every_integration_as_it_is() {
+        assert_eq!(
+            install_steps(InstallChoice::UPDATE),
+            vec![Step::CopyExe, Step::UninstallEntry]
+        );
+    }
+
+    #[test]
+    fn settings_button_follows_the_installed_version() {
+        assert_eq!(
+            settings_action(&InstallStatus::NotInstalled, "0.2.0"),
+            InstallAction::Install
+        );
+        let installed = |version: Option<&str>| InstallStatus::Installed {
+            version: version.map(str::to_owned),
+        };
+        assert_eq!(
+            settings_action(&installed(Some("0.1.0.0")), "0.2.0"),
+            InstallAction::Update
+        );
+        assert_eq!(
+            settings_action(&installed(Some("0.2.0.0")), "0.2.0"),
+            InstallAction::Uninstall
+        );
+        assert_eq!(
+            settings_action(&installed(Some("0.3.0.0")), "0.2.0"),
+            InstallAction::Uninstall
+        );
+        assert_eq!(
+            settings_action(&installed(None), "0.2.0"),
+            InstallAction::Update
+        );
+    }
+
+    #[test]
+    fn relaunch_arguments_hand_over_and_keep_the_tray() {
+        let key = rtm_core::model::ProcessKey {
+            pid: 42,
+            create_time: 7,
+        };
+        assert_eq!(relaunch_arguments(key, false), "--restart-from 42:7");
+        assert_eq!(relaunch_arguments(key, true), "--restart-from 42:7 --tray");
     }
 
     #[test]

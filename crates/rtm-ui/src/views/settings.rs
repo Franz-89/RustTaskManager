@@ -7,6 +7,7 @@ use super::View;
 use crate::{
     commands::{Command, Navigation, Refresh},
     gfx::{Graphics, TextStyle, wrap_widths},
+    integration::install::{self, InstallAction, InstallChoice, InstallStatus, settings_action},
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
@@ -102,6 +103,9 @@ pub enum SettingId {
     Theme,
     ThemeActive,
     AccentInfo,
+    /// The install status card: "Installed in …" or "Not installed", with Install, Update or
+    /// Uninstall.
+    Install,
     ReplaceTaskManager,
     StartWithWindows,
     RecordInBackground,
@@ -114,6 +118,27 @@ pub enum SettingId {
     AboutLicense,
     AboutRepo,
     AboutApp,
+    // The controls of the install card shown above the other tabs (not rows of this page): they
+    // share the UI Automation nodes of the rows.
+    OfferReplaceTm,
+    OfferAutostart,
+    OfferStartMenu,
+    OfferInstall,
+    OfferDismiss,
+}
+
+impl SettingId {
+    /// Whether this is a control of the install card rather than a row of the page.
+    pub const fn is_offer(self) -> bool {
+        matches!(
+            self,
+            Self::OfferReplaceTm
+                | Self::OfferAutostart
+                | Self::OfferStartMenu
+                | Self::OfferInstall
+                | Self::OfferDismiss
+        )
+    }
 }
 
 /// The rows, grouped by section, in the order they are shown: section, id, title, description.
@@ -171,6 +196,12 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         SettingId::AccentInfo,
         Key::SettingAccentTitle,
         Key::SettingAccentDesc,
+    ),
+    (
+        Section::Windows,
+        SettingId::Install,
+        Key::SettingInstallNotInstalled,
+        Key::SettingInstallDesc,
     ),
     (
         Section::Windows,
@@ -300,11 +331,44 @@ pub struct SettingsState {
     pub record_in_background: bool,
     pub check_updates: bool,
     pub vt_key_saved: bool,
+    pub install: InstallStatus,
+}
+
+/// The button of the install row, for `status`.
+fn install_button(status: &InstallStatus) -> Key {
+    match settings_action(status, crate::integration::about::APP_VERSION) {
+        InstallAction::Install => Key::InstallButton,
+        InstallAction::Update => Key::UpdateButton,
+        InstallAction::Uninstall => Key::UninstallButton,
+    }
+}
+
+/// The title of the install row: where the copy is installed, or that it is not.
+pub fn install_title(status: &InstallStatus, language: Language) -> String {
+    match status {
+        InstallStatus::NotInstalled => language.get(Key::SettingInstallNotInstalled).to_owned(),
+        InstallStatus::Installed { .. } => language.get(Key::SettingInstallInstalled).replace(
+            "{path}",
+            &install::install_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_default(),
+        ),
+    }
+}
+
+/// The title of the row `id` (only the install row's depends on the state).
+fn row_title(id: SettingId, state: &SettingsState, language: Language) -> String {
+    if id == SettingId::Install {
+        install_title(&state.install, language)
+    } else {
+        language.get(row_keys(id).0).to_owned()
+    }
 }
 
 /// What the row `id` shows on its right, for `state`.
 fn control_for(id: SettingId, state: &SettingsState) -> Control {
     match id {
+        SettingId::Install => Control::Button(install_button(&state.install)),
         SettingId::Refresh => Control::Segments(
             REFRESH_SEGMENTS,
             Refresh::ALL
@@ -343,7 +407,12 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         | SettingId::AccentInfo
         | SettingId::VirusTotalStatus
         | SettingId::AboutVersion
-        | SettingId::AboutLicense => Control::Status,
+        | SettingId::AboutLicense
+        | SettingId::OfferReplaceTm
+        | SettingId::OfferAutostart
+        | SettingId::OfferStartMenu
+        | SettingId::OfferInstall
+        | SettingId::OfferDismiss => Control::Status,
     }
 }
 
@@ -386,9 +455,17 @@ fn is_enabled(id: SettingId, state: &SettingsState) -> bool {
     }
 }
 
-/// The command for using the control of `id` (`segment` is the chosen segment, if any).
-fn activation(id: SettingId, segment: Option<usize>) -> Option<Command> {
+/// The command for using the control of `id` in `state` (`segment` is the chosen segment, if
+/// any).
+fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> Option<Command> {
     Some(match id {
+        SettingId::Install => {
+            match settings_action(&state.install, crate::integration::about::APP_VERSION) {
+                InstallAction::Install => Command::Install(InstallChoice::default()),
+                InstallAction::Update => Command::Install(InstallChoice::UPDATE),
+                InstallAction::Uninstall => Command::Uninstall,
+            }
+        }
         SettingId::Refresh => match Refresh::ALL.get(segment?)? {
             Refresh::Paused => Command::Pause,
             &refresh => Command::SetRefreshInterval(refresh),
@@ -412,7 +489,12 @@ fn activation(id: SettingId, segment: Option<usize>) -> Option<Command> {
         | SettingId::AccentInfo
         | SettingId::VirusTotalStatus
         | SettingId::AboutVersion
-        | SettingId::AboutLicense => return None,
+        | SettingId::AboutLicense
+        | SettingId::OfferReplaceTm
+        | SettingId::OfferAutostart
+        | SettingId::OfferStartMenu
+        | SettingId::OfferInstall
+        | SettingId::OfferDismiss => return None,
     })
 }
 
@@ -744,23 +826,36 @@ impl SettingsView {
     /// DPI changes.
     pub fn measure(&mut self, gfx: &mut Graphics, language: Language) -> Result<()> {
         let mut metrics = TextMetrics::default();
-        for &(_, id, title, description) in ROWS {
-            let (words, space) = gfx.word_widths(language.get(description))?;
-            metrics.space = space;
-            let mut button = 0.0_f32;
-            let saved = SettingsState {
+        // Every state a row can show, so that the widest title and button are measured.
+        let installed = |version: &str| SettingsState {
+            install: InstallStatus::Installed {
+                version: Some(version.to_owned()),
+            },
+            ..SettingsState::default()
+        };
+        let states = [
+            SettingsState::default(),
+            SettingsState {
                 vt_key_saved: true,
                 ..SettingsState::default()
-            };
-            for state in [SettingsState::default(), saved] {
-                if let Control::Button(key) = control_for(id, &state) {
+            },
+            installed("0.0.0"),
+            installed(crate::integration::about::APP_VERSION),
+        ];
+        for &(_, id, _, description) in ROWS {
+            let (words, space) = gfx.word_widths(language.get(description))?;
+            metrics.space = space;
+            let (mut button, mut title) = (0.0_f32, 0.0_f32);
+            for state in &states {
+                if let Control::Button(key) = control_for(id, state) {
                     button = button.max(gfx.measure(language.get(key), TextStyle::Body)?);
                 }
+                title = title.max(gfx.measure(&row_title(id, state, language), TextStyle::Body)?);
             }
             metrics.rows.push((
                 id,
                 RowText {
-                    title: gfx.measure(language.get(title), TextStyle::Body)?,
+                    title,
                     words,
                     button,
                 },
@@ -827,8 +922,8 @@ impl SettingsView {
             .iter()
             .flat_map(|card| &card.rows)
             .map(|row| {
-                let (title, description) = row_keys(row.id);
-                let mut name = language.get(title).to_owned();
+                let (_, description) = row_keys(row.id);
+                let mut name = row_title(row.id, &self.state, language);
                 let kind = match control_for(row.id, &self.state) {
                     Control::Toggle(on) => UiaSettingKind::Toggle(on),
                     Control::Button(_) => UiaSettingKind::Button,
@@ -874,7 +969,7 @@ impl SettingsView {
     /// choice row). `None` for a row that only informs, or while its control is unavailable.
     pub(crate) fn command_for(&self, id: SettingId, segment: Option<usize>) -> Option<Command> {
         is_enabled(id, &self.state)
-            .then(|| activation(id, segment))
+            .then(|| activation(id, segment, &self.state))
             .flatten()
     }
 
@@ -1067,11 +1162,11 @@ impl SettingsView {
         row: &RowLayout,
     ) -> Result<()> {
         let theme = context.theme;
-        let (title, description) = row_keys(row.id);
+        let (_, description) = row_keys(row.id);
         let enabled = is_enabled(row.id, &self.state);
         gfx.setting_row(
             row.text,
-            context.language.get(title),
+            &row_title(row.id, &self.state, context.language),
             Some(context.language.get(description)),
             false,
         )?;
@@ -1192,12 +1287,12 @@ impl View for SettingsView {
                 Some(Hit::Control(id)) => {
                     self.focus = Some(id);
                     self.nav_focus = None;
-                    Self::command(activation(id, None))
+                    Self::command(activation(id, None, &self.state))
                 }
                 Some(Hit::Segment(id, index)) => {
                     self.focus = Some(id);
                     self.nav_focus = None;
-                    Self::command(activation(id, Some(index)))
+                    Self::command(activation(id, Some(index), &self.state))
                 }
                 None => Response::default(),
             },
@@ -1220,7 +1315,7 @@ impl View for SettingsView {
         match key {
             Navigation::Toggle => match self.focus {
                 Some(id) if !matches!(control_for(id, &self.state), Control::Segments(..)) => {
-                    Self::command(activation(id, None))
+                    Self::command(activation(id, None, &self.state))
                 }
                 _ => Response::default(),
             },
@@ -1256,7 +1351,7 @@ impl View for SettingsView {
                 if next == active {
                     Response::default()
                 } else {
-                    Self::command(activation(id, Some(next)))
+                    Self::command(activation(id, Some(next), &self.state))
                 }
             }
             Navigation::PageUp => self.scroll_by(-page),
@@ -1582,6 +1677,59 @@ mod tests {
         assert!(!view.animating());
         view.set_state(SettingsState::default());
         assert!(view.animating());
+    }
+
+    #[test]
+    fn install_row_shows_the_status_and_the_right_button() {
+        use crate::integration::install::{InstallChoice, InstallStatus};
+        let mut view = view(900.0, 3000.0);
+        let first = view
+            .page
+            .cards
+            .iter()
+            .find(|card| card.section == Section::Windows)
+            .and_then(|card| card.rows.first())
+            .map(|row| row.id);
+        assert_eq!(first, Some(SettingId::Install));
+        let rect = control_of(&view, SettingId::Install);
+
+        let mut state = view.state.clone();
+        state.install = InstallStatus::NotInstalled;
+        view.set_state(state.clone());
+        assert_eq!(
+            install_title(&view.state.install, Language::Italian),
+            "Non installato"
+        );
+        assert_eq!(
+            control_for(SettingId::Install, &view.state),
+            Control::Button(Key::InstallButton)
+        );
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::Install(InstallChoice::default()))
+        );
+
+        state.install = InstallStatus::Installed {
+            version: Some("0.0.1.0".to_owned()),
+        };
+        view.set_state(state.clone());
+        assert!(
+            install_title(&view.state.install, Language::Italian).starts_with("Installato in ")
+        );
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::Install(InstallChoice::UPDATE))
+        );
+
+        state.install = InstallStatus::Installed {
+            version: Some(format!("{}.0", env!("CARGO_PKG_VERSION"))),
+        };
+        view.set_state(state);
+        assert_eq!(
+            control_for(SettingId::Install, &view.state),
+            Control::Button(Key::UninstallButton)
+        );
+        assert_eq!(click(&mut view, rect).command, Some(Command::Uninstall));
     }
 
     #[test]

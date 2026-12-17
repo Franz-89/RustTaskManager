@@ -137,6 +137,17 @@ fn run_verification() -> Result<()> {
     // The child gets its own, empty %APPDATA%: the user's settings are neither read nor changed.
     let appdata = env::temp_dir().join(format!("rtm-uia-verify-{}", std::process::id()));
     std::fs::create_dir_all(&appdata).expect("create the isolated APPDATA");
+    // "Not now" on the install card, so that a copy outside Program Files shows the usual tree.
+    let settings_dir = appdata.join("RustTaskManager");
+    std::fs::create_dir_all(&settings_dir).expect("create the isolated settings folder");
+    std::fs::write(
+        settings_dir.join("settings.ini"),
+        format!(
+            "[integration]\ninstall_dismissed={}\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .expect("write the isolated settings");
     let child = Command::new(&exe)
         .env("APPDATA", &appdata)
         .spawn()

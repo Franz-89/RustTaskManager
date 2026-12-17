@@ -841,10 +841,17 @@ fn helper_arguments(mode: IfeoMode, force: bool) -> String {
 /// Runs the helper elevated and waits for it, at most [`HELPER_TIMEOUT_MS`] after
 /// the user consented. Runs on a worker thread.
 fn launch_elevated_helper(owner: HWND, mode: IfeoMode, force: bool) -> Result<(), u32> {
+    run_elevated_helper(owner, &helper_arguments(mode, force))
+}
+
+/// Runs this exe elevated (`runas`) with `arguments` and waits for it, at most
+/// [`HELPER_TIMEOUT_MS`] after the user consented. `Ok` only for exit code 0; a cancelled UAC
+/// prompt is `ERROR_CANCELLED`. Runs on a worker thread.
+pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u32> {
     let exe = env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
     let mut file = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
     file.push(0);
-    let params = wide(&helper_arguments(mode, force));
+    let params = wide(arguments);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,

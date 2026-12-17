@@ -10,11 +10,13 @@ use crate::{
     format::NumberFormat,
     gfx::{self, Graphics},
     history::from_centi_percent,
+    install_banner::InstallBanner,
     integration::{
         args::{LaunchArgs, RequestedTab},
         autostart,
         compact::CompactView,
         explorer, ifeo,
+        install::{self, InstallChoice},
         tray::{TRAY_SAMPLES, TrayIcon},
     },
     menus::{Menu, OverflowState},
@@ -68,6 +70,8 @@ pub(crate) enum PendingDialog {
     CloseHandle(rtm_core::model::ProcessKey, rtm_core::handles::HandleTarget),
     Export,
     VirusTotal,
+    Install(InstallChoice),
+    Uninstall,
 }
 
 #[derive(Default)]
@@ -143,6 +147,10 @@ pub(crate) struct App {
     uia: uia::Controller,
     p4: phase4::State,
     p5: phase5a::State,
+    /// The install card above the view.
+    banner: InstallBanner,
+    /// The version for which "Not now" hid the install card.
+    install_dismissed: Option<String>,
 }
 
 pub(crate) use handles::{
@@ -234,6 +242,11 @@ impl App {
         ));
         let performance = PerformanceView::default();
         let diagnosis = DiagnosisView::new(performance.shared_history());
+        let mut banner = InstallBanner::default();
+        banner.set_offer(install_offer(
+            &args,
+            settings.install_prompt_dismissed.as_deref(),
+        ));
         let mut app = Self {
             motion: Motion::default(),
             keyboard_focus: false,
@@ -285,6 +298,8 @@ impl App {
             uia: uia::Controller::default(),
             p4: phase4::State::new(hwnd, language, settings.services_non_microsoft),
             p5: phase5a::State::new(hwnd, SearchEdit::details_filter(hwnd, language)?),
+            banner,
+            install_dismissed: settings.install_prompt_dismissed,
         };
         app.processes
             .pane
@@ -338,11 +353,13 @@ impl App {
         let width_dips = dpi.dips(width as i32);
         let height_dips = dpi.dips(height as i32);
         self.chrome.layout(width_dips, height_dips);
-        self.processes.layout(self.chrome.view, dpi);
-        self.performance.layout(self.chrome.view, dpi);
-        self.diagnosis.layout(self.chrome.view, dpi);
-        self.p4.services.layout(self.chrome.view, dpi);
-        self.startup.view.layout(self.chrome.view, dpi);
+        self.banner.layout(self.chrome.view, dpi);
+        let view = self.view_bounds();
+        self.processes.layout(view, dpi);
+        self.performance.layout(view, dpi);
+        self.diagnosis.layout(view, dpi);
+        self.p4.services.layout(view, dpi);
+        self.startup.view.layout(view, dpi);
         self.settings_view.layout(self.chrome.view, dpi);
         self.compact
             .layout(Rect::new(0.0, 0.0, width_dips, height_dips), dpi);
@@ -360,6 +377,16 @@ impl App {
         if let Some(palette) = &mut self.palette {
             palette.layout(width_dips, height_dips, dpi);
         }
+    }
+
+    /// The area of the views below the top bar: the install card takes its top on every tab
+    /// but the Settings page, which keeps `chrome.view`. Valid after `layout`.
+    fn view_bounds(&self) -> Rect {
+        let mut view = self.chrome.view;
+        if self.banner.is_shown() {
+            view.top = self.banner.rect().bottom.clamp(view.top, view.bottom);
+        }
+        view
     }
 
     fn view_mut(&mut self) -> &mut dyn View {
@@ -450,6 +477,14 @@ impl App {
     }
     pub fn is_compact(&self) -> bool {
         self.compact_mode
+    }
+    /// Whether the window is hidden in the notification area.
+    pub fn is_hidden_to_tray(&self) -> bool {
+        self.hidden_to_tray
+    }
+    /// Whether the install card is on screen (never on the Settings page or in compact mode).
+    fn banner_visible(&self) -> bool {
+        self.banner.is_shown() && !self.compact_mode && self.tab != Tab::Settings
     }
     pub fn always_on_top(&self) -> bool {
         self.always_on_top
@@ -549,6 +584,7 @@ impl App {
         self.chrome.palette_search =
             (self.palette.is_some() && !self.compact_mode).then(|| self.search.text());
         let compact_mode = self.compact_mode;
+        let banner = self.banner_visible().then_some(&self.banner);
         let view: &dyn View = if compact_mode {
             &self.compact
         } else {
@@ -570,6 +606,9 @@ impl App {
                 && self.palette.is_none();
             graphics.frame(&self.theme, banded, |graphics| {
                 view.paint(graphics, &context)?;
+                if let Some(banner) = banner {
+                    banner.paint(graphics, &context)?;
+                }
                 if !compact_mode {
                     self.chrome.paint(graphics, &context, &status)?;
                 }
@@ -690,7 +729,7 @@ impl App {
             self.compact.on_snapshot(Arc::clone(&snapshot));
         }
         if gpu != self.processes.gpu_available() {
-            self.processes.layout(self.chrome.view, self.geometry.dpi);
+            self.processes.layout(self.view_bounds(), self.geometry.dpi);
             self.update_sampling();
         }
         self.update_tray(&snapshot);
@@ -856,6 +895,7 @@ impl App {
             details_height: self.processes.pane.height().round() as u16,
             check_updates: self.p5.check_updates(),
             last_update_check: self.p5.last_update_check(),
+            install_prompt_dismissed: self.install_dismissed.clone(),
         };
         if let Err(error) = settings.save() {
             eprintln!("{error}");
@@ -1259,6 +1299,21 @@ impl App {
             self.hover_gear = hovering_gear;
             self.request_paint();
         }
+        if self.banner_visible() {
+            let point = match event {
+                MouseEvent::Down(point, _) | MouseEvent::Move(point) => Some(point),
+                _ => None,
+            };
+            if point.is_some_and(|point| self.banner.rect().contains(point)) {
+                let response = self.banner.mouse(event);
+                self.apply_response(response);
+                return;
+            }
+            if self.banner.has_hover() {
+                let response = self.banner.mouse(MouseEvent::Leave);
+                self.apply_response(response);
+            }
+        }
         let response = self.view_mut().mouse(event);
         self.apply_response(response);
         if self.tab == Tab::Startup {
@@ -1598,6 +1653,7 @@ impl App {
             record_in_background: self.record_in_background,
             check_updates: self.p5.check_updates(),
             vt_key_saved: phase5a::vt_key_path().is_some_and(|path| path.exists()),
+            install: install::status(),
         }
     }
 
@@ -1825,12 +1881,12 @@ impl App {
                 {
                     setting.visible = !setting.visible;
                 }
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
                 self.update_sampling();
             }
             Command::SetColumnWidth(column, width) => {
                 self.processes.set_column_width(column, width);
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
             }
             Command::MoveColumn(column, to) => {
                 let columns = &mut self.processes.state.columns;
@@ -1838,7 +1894,7 @@ impl App {
                     let setting = columns.remove(from);
                     columns.insert(to.min(columns.len()), setting);
                 }
-                self.processes.layout(self.chrome.view, self.geometry.dpi);
+                self.processes.layout(self.view_bounds(), self.geometry.dpi);
             }
             Command::SetRefreshInterval(refresh) if self.refresh != refresh => {
                 self.refresh = refresh;
@@ -1942,6 +1998,18 @@ impl App {
             Command::ToggleReplaceTaskManager => {
                 self.queue_dialog(PendingDialog::ReplaceTaskManager);
                 return;
+            }
+            Command::Install(choice) => {
+                self.queue_dialog(PendingDialog::Install(choice));
+                return;
+            }
+            Command::Uninstall => {
+                self.queue_dialog(PendingDialog::Uninstall);
+                return;
+            }
+            Command::DismissInstallOffer => {
+                self.install_dismissed = Some(self.banner.dismiss());
+                self.layout();
             }
             Command::About => {
                 self.queue_dialog(PendingDialog::About);
@@ -2195,6 +2263,12 @@ impl App {
                         changed = true;
                     }
                 }
+                UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) if id.is_offer() => {
+                    if self.banner_visible() {
+                        let response = self.banner.activate_id(id);
+                        self.apply_response(response);
+                    }
+                }
                 UiaAction::Toggle(id) | UiaAction::InvokeSetting(id) => {
                     if let Some(command) = self.settings_view.command_for(id, None) {
                         self.execute(command);
@@ -2272,6 +2346,11 @@ impl App {
             mode: self.processes.state.mode,
             mode_segments: self.processes.mode_segments(),
             diagnosis_badge: self.badge,
+            banner: if self.banner_visible() {
+                self.banner.uia(self.language)
+            } else {
+                Vec::new()
+            },
             ..UiaTree::default()
         };
 
@@ -2488,6 +2567,24 @@ impl App {
 
         tree
     }
+}
+
+/// What the install card offers at startup: compares this exe with the installed copy.
+fn install_offer(args: &LaunchArgs, dismissed: Option<&str>) -> install::Offer {
+    let installed = install::installed_exe();
+    let running_installed = std::env::current_exe()
+        .is_ok_and(|exe| install::is_running_installed(&exe, installed.as_deref()));
+    let installed_version = installed
+        .as_deref()
+        .and_then(rtm_core::details::file_version);
+    install::offer(
+        crate::integration::about::APP_VERSION,
+        running_installed,
+        installed_version.as_deref(),
+        dismissed,
+        args.via_ifeo,
+        args.tray,
+    )
 }
 
 /// File named by the developer variable `RTM_FRAME_LOG`; each painted frame appends a line

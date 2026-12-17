@@ -149,8 +149,18 @@ pub fn run() -> Result<()> {
     if launch_args.uninstall_elevated {
         std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
     }
+    // "Uninstall" in Installed apps: the dialogs and the helper, never the main window.
+    if launch_args.uninstall {
+        let _com = ComApartment::init();
+        install::uninstall_from_ui(null_mut(), Language::current());
+        return Ok(());
+    }
 
     actions_ui::wait_for_elevation_handoff(launch_args.restart_from);
+    // An older installed copy already running is offered an update instead of the window.
+    if install::offer_update_of_peer(&launch_args, Language::current()) {
+        return Ok(());
+    }
 
     match single_instance::acquire(single_instance::window_class(), &launch_args) {
         AcquireResult::Primary(guard) => {
@@ -725,11 +735,28 @@ extern "system" fn window_proc(
             // instances is ignored.
             if single_instance::sender_is_genuine(wparam) {
                 // SAFETY: lparam is the LPARAM of the WM_COPYDATA message being handled.
-                if let Some(event) = unsafe { single_instance::decode_copy_data(lparam) } {
-                    with_app(hwnd, |app| match event {
-                        CopyDataEvent::SelectProcess(key) => app.on_forwarded_select(key),
-                        CopyDataEvent::RequestedTab(tab) => app.on_forwarded_tab(tab),
-                    });
+                match unsafe { single_instance::decode_copy_data(lparam) } {
+                    // An update replaces this exe: exit for good, as "Exit" in the
+                    // notification area menu does, and tell where the window was.
+                    Some(CopyDataEvent::QuitForUpdate) => {
+                        let in_tray = with_app(hwnd, |app| {
+                            let in_tray = app.is_hidden_to_tray();
+                            app.execute(Command::CloseWindow);
+                            in_tray
+                        })
+                        .unwrap_or_else(|| {
+                            post_close(hwnd);
+                            false
+                        });
+                        return single_instance::quit_reply(in_tray);
+                    }
+                    Some(CopyDataEvent::SelectProcess(key)) => {
+                        with_app(hwnd, |app| app.on_forwarded_select(key));
+                    }
+                    Some(CopyDataEvent::RequestedTab(tab)) => {
+                        with_app(hwnd, |app| app.on_forwarded_tab(tab));
+                    }
+                    None => {}
                 }
             }
             return 1;
@@ -1003,6 +1030,8 @@ fn run_pending_dialog(hwnd: HWND, app: &RefCell<App>, dialog: PendingDialog) {
     match dialog {
         PendingDialog::NewTask => run_task::show_run_task_dialog(hwnd, language, theme),
         PendingDialog::ReplaceTaskManager => ifeo::toggle_from_ui(hwnd, language),
+        PendingDialog::Install(choice) => install::install_from_ui(hwnd, language, choice),
+        PendingDialog::Uninstall => install::uninstall_from_ui(hwnd, language),
         PendingDialog::About => about::show_about_dialog(hwnd, cpu, language, &numbers),
         PendingDialog::CloseHandle(key, handle) => {
             let ui = actions_ui::Ui { hwnd, language };

@@ -14,6 +14,7 @@ pub mod format;
 pub mod gfx;
 mod grid;
 pub mod history;
+mod install_banner;
 pub(crate) mod integration;
 mod menus;
 pub mod metrics;

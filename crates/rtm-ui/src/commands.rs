@@ -1,4 +1,5 @@
 use crate::{
+    integration::install::InstallChoice,
     theme::ThemePreference,
     view_model::{Column, Mode},
 };
@@ -207,6 +208,12 @@ pub enum Command {
     OpenUpdatePage,
     /// Open the project page in the browser.
     OpenRepository,
+    /// Install (or update) the copy in Program Files with these integrations.
+    Install(InstallChoice),
+    /// Remove the copy in Program Files, after a confirmation.
+    Uninstall,
+    /// "Not now" on the install card: hide it for this version.
+    DismissInstallOffer,
 }
 
 impl Command {
