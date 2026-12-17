@@ -15,6 +15,7 @@ use crate::{
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
     theme::Theme,
+    tooltip::HelpTarget,
     uia::{UiaListButton, UiaListRow},
 };
 use rtm_core::{
@@ -65,6 +66,14 @@ impl StartupColumn {
             Self::Impact => Key::StartupImpact,
             Self::Source => Key::StartupSource,
             Self::Command => Key::CommandLine,
+        }
+    }
+
+    pub const fn help(self) -> Option<Key> {
+        match self {
+            Self::Impact => Some(Key::HelpStartupImpact),
+            Self::Source => Some(Key::HelpStartupSource),
+            _ => None,
         }
     }
 
@@ -1019,6 +1028,16 @@ fn set_resize_cursor(resizing: bool) {
 }
 
 impl View for StartupView {
+    fn help_at(&self, point: Point) -> Option<HelpTarget> {
+        let (index, anchor) = self.grid.header_column_at(point)?;
+        let column = *StartupColumn::ALL.get(index)?;
+        Some(HelpTarget {
+            title: column.label(),
+            body: column.help()?,
+            anchor,
+        })
+    }
+
     fn layout(&mut self, bounds: Rect, _dpi: Dpi) {
         self.bounds = bounds;
         self.layout_buttons();
@@ -1154,6 +1173,13 @@ impl View for StartupView {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn only_technical_startup_columns_have_help() {
+        assert_eq!(StartupColumn::Name.help(), None);
+        assert_eq!(StartupColumn::Impact.help(), Some(Key::HelpStartupImpact));
+        assert_eq!(StartupColumn::Source.help(), Some(Key::HelpStartupSource));
+    }
 
     fn entry(name: &str, source: StartupSource, state: StartupState) -> StartupEntry {
         StartupEntry {

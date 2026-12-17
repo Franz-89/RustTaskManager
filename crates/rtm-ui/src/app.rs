@@ -2390,6 +2390,9 @@ impl App {
                             col_index,
                             name: crate::table::header_text(column, system, io_rate, &context)
                                 .into_owned(),
+                            help: column
+                                .help()
+                                .map(|key| context.language.get(key).to_owned()),
                             rect: clipped,
                             offscreen,
                         }

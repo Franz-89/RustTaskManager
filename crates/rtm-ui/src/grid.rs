@@ -157,6 +157,17 @@ impl Grid {
         self.header_rect().contains(point)
     }
 
+    /// The column whose header is under `point`, with the rectangle of its header cell.
+    pub fn header_column_at(&self, point: Point) -> Option<(usize, Rect)> {
+        let header = self.header_rect();
+        if !header.contains(point) {
+            return None;
+        }
+        let column = self.column_at(point)?;
+        let (left, right) = self.edges[column];
+        Some((column, Rect::new(left, header.top, right, header.bottom)))
+    }
+
     #[cfg(test)]
     pub fn column_edges(&self) -> &[(f32, f32)] {
         &self.edges
@@ -651,6 +662,18 @@ mod tests {
         grid.mouse(MouseEvent::Move(at(140.0, y)));
         let up = grid.mouse(MouseEvent::Up(at(140.0, y)));
         assert_eq!(up.event, GridEvent::Resize(0, 140));
+    }
+
+    #[test]
+    fn header_column_at_maps_points_to_columns() {
+        let grid = grid(3);
+        let (column, rect) = grid.header_column_at(at(150.0, 14.0)).unwrap();
+        assert_eq!(column, 1);
+        assert_eq!((rect.left, rect.right), (100.0, 200.0));
+        assert_eq!(rect.top, grid.header_rect().top);
+        assert_eq!(rect.bottom, grid.header_rect().bottom);
+        assert_eq!(grid.header_column_at(at(150.0, 28.0 + 5.0)), None);
+        assert_eq!(grid.header_column_at(at(-5.0, 14.0)), None);
     }
 
     #[test]

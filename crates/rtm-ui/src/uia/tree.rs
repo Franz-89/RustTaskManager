@@ -114,6 +114,8 @@ pub(crate) struct UiaHeaderItem {
     pub(crate) column: Column,
     pub(crate) col_index: usize,
     pub(crate) name: String,
+    /// The plain-language explanation shown as the header tooltip.
+    pub(crate) help: Option<String>,
     pub(crate) rect: Rect,
     pub(crate) offscreen: bool,
 }
@@ -1214,6 +1216,7 @@ impl UiaTree {
             NodeId::DiagResult(index) => self.diag_results.get(index).map(|i| i.help.clone()),
             NodeId::ListRow(index) => self.list_rows.get(index).map(|row| row.help.clone()),
             NodeId::SettingsControl(id) => self.setting_row(id).map(|row| row.help.clone()),
+            NodeId::HeaderItem(col) => self.header_by_column(col)?.help.clone(),
             _ => None,
         }
     }
@@ -1965,6 +1968,7 @@ mod tests {
                     column: Column::Name,
                     col_index: 0,
                     name: "Name".to_owned(),
+                    help: None,
                     rect: Rect::new(0.0, 86.0, 300.0, 114.0),
                     offscreen: false,
                 },
@@ -1972,6 +1976,7 @@ mod tests {
                     column: Column::Cpu,
                     col_index: 1,
                     name: "CPU 12%".to_owned(),
+                    help: None,
                     rect: Rect::new(300.0, 86.0, 400.0, 114.0),
                     offscreen: false,
                 },
@@ -2499,6 +2504,17 @@ mod tests {
             settings: view.uia(Language::English),
             ..UiaTree::default()
         }
+    }
+
+    #[test]
+    fn header_items_expose_their_help_text() {
+        let mut tree = sample_tree();
+        tree.headers[1].help = Some("Explained".to_owned());
+        assert_eq!(
+            tree.help_text(NodeId::HeaderItem(Column::Cpu)).as_deref(),
+            Some("Explained")
+        );
+        assert_eq!(tree.help_text(NodeId::HeaderItem(Column::Name)), None);
     }
 
     #[test]
