@@ -39,6 +39,6 @@ Il codice sorgente è pubblico. I log della CI sono visibili secondo le regole d
 
 ## Come arrivano gli aggiornamenti agli utenti
 
-- **Verifica aggiornamenti** (facoltativa, spenta di serie): all'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager` e, se è più recente, mostra un avviso con il link alla pagina della release. Non scarica né installa nulla.
+- **Verifica aggiornamenti** (accesa di serie, si spegne dalle impostazioni): all'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager` e, se è più recente, mostra un avviso con il link alla pagina della release. Non scarica né installa nulla.
 - **winget**: dopo l'accettazione dei manifest in `microsoft/winget-pkgs`, `winget install Franz-89.RustTaskManager` e `winget upgrade` installano la versione portabile con il comando `rtm`. Ogni versione richiede un nuovo invio dei manifest.
 - **Download manuale**: dalla pagina delle release del repository, verificando l'impronta `.sha256`.

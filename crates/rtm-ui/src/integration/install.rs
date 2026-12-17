@@ -80,8 +80,8 @@ pub struct InstallChoice {
 impl Default for InstallChoice {
     fn default() -> Self {
         Self {
-            replace_tm: false,
-            autostart: false,
+            replace_tm: true,
+            autostart: true,
             start_menu: true,
         }
     }
