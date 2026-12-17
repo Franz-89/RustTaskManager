@@ -396,16 +396,39 @@ pub fn install_title(status: &InstallStatus, language: Language) -> String {
 /// The title of the row `id` (only the install row's depends on the state).
 fn row_title(id: SettingId, state: &SettingsState, language: Language) -> String {
     if id == SettingId::Install {
-        let title = install_title(&state.install, language);
-        if state.replace_tm.is_broken() {
-            format!("{title} - {}", language.get(Key::SettingReplaceBroken))
-        } else {
-            title
-        }
+        install_title(&state.install, language)
     } else if id == SettingId::ReplaceTaskManager && state.replace_tm.is_broken() {
         language.get(Key::SettingReplaceBroken).to_owned()
     } else {
         language.get(row_keys(id).0).to_owned()
+    }
+}
+
+/// The accessible name of the row `id`: its title, plus the warning that is shown on the first
+/// line of the description when the replacement is broken.
+fn row_name(id: SettingId, state: &SettingsState, language: Language) -> String {
+    let title = row_title(id, state, language);
+    if shows_warning(id, state) {
+        format!("{title} - {}", language.get(Key::SettingReplaceBroken))
+    } else {
+        title
+    }
+}
+
+/// Whether the description of `id` starts with the broken-replacement warning (the install row,
+/// whose title is already as long as the window allows).
+fn shows_warning(id: SettingId, state: &SettingsState) -> bool {
+    id == SettingId::Install && state.replace_tm.is_broken()
+}
+
+/// The description of the row `id`, for `state`.
+fn row_description(id: SettingId, state: &SettingsState, language: Language) -> String {
+    let (_, key) = row_keys(id);
+    let text = language.get(key);
+    if shows_warning(id, state) {
+        format!("{} {text}", language.get(Key::SettingReplaceBroken))
+    } else {
+        text.to_owned()
     }
 }
 
@@ -557,13 +580,13 @@ fn row_keys(id: SettingId) -> (Key, Key) {
 }
 
 /// Size in DIPs of the control of `id`.
-fn control_size(id: SettingId, text: &TextMetrics) -> (f32, f32) {
-    match control_for(id, &SettingsState::default()) {
+fn control_size(id: SettingId, text: &TextMetrics, state: &SettingsState) -> (f32, f32) {
+    match control_for(id, state) {
         Control::Toggle(_) => (crate::gfx::TOGGLE_WIDTH, crate::gfx::TOGGLE_HEIGHT),
         Control::Segments(keys, _) => (SEGMENT_WIDTH * keys.len() as f32, SEGMENT_HEIGHT),
-        Control::Button(_) => (
-            text.row(id).map_or(BUTTON_WIDTH, |row| {
-                (row.button + 2.0 * BUTTON_PAD).max(BUTTON_MIN_WIDTH)
+        Control::Button(key) => (
+            text.button(id, key).map_or(BUTTON_WIDTH, |label| {
+                (label + 2.0 * BUTTON_PAD).max(BUTTON_MIN_WIDTH)
             }),
             BUTTON_HEIGHT,
         ),
@@ -577,8 +600,10 @@ pub struct RowText {
     pub title: f32,
     /// The width of every word of the description.
     pub words: Vec<f32>,
-    /// The widest label of the row's button, if it has one.
-    pub button: f32,
+    /// The width of each label the row's button can show.
+    pub buttons: Vec<(Key, f32)>,
+    /// The width of every word of the description when it starts with the warning.
+    pub warning_words: Vec<f32>,
 }
 
 /// What `SettingsView::measure` learnt about the texts, so that the layout wraps exactly like
@@ -590,6 +615,14 @@ pub struct TextMetrics {
 }
 
 impl TextMetrics {
+    fn button(&self, id: SettingId, key: Key) -> Option<f32> {
+        self.row(id)?
+            .buttons
+            .iter()
+            .find(|(other, _)| *other == key)
+            .map(|&(_, width)| width)
+    }
+
     fn row(&self, id: SettingId) -> Option<&RowText> {
         self.rows
             .iter()
@@ -648,14 +681,24 @@ pub struct PageLayout {
 
 /// How many lines the description of `id` wraps to in `width`: counted from the measured
 /// words, or guessed from the length of the text before the first measure.
-fn description_lines(id: SettingId, width: f32, text: &TextMetrics) -> usize {
+fn description_lines(
+    id: SettingId,
+    width: f32,
+    text: &TextMetrics,
+    state: &SettingsState,
+) -> usize {
+    let warned = shows_warning(id, state);
     if let Some(row) = text.row(id) {
-        return wrap_widths(&row.words, text.space, width).len();
+        let words = if warned && !row.warning_words.is_empty() {
+            &row.warning_words
+        } else {
+            &row.words
+        };
+        return wrap_widths(words, text.space, width).len();
     }
-    let (_, description) = row_keys(id);
     let chars = [Language::English, Language::Italian]
         .iter()
-        .map(|language| language.get(description).chars().count())
+        .map(|&language| row_description(id, state, language).chars().count())
         .max()
         .unwrap_or(0);
     let per_line = (width / CHAR_WIDTH).floor().max(8.0) as usize;
@@ -663,7 +706,13 @@ fn description_lines(id: SettingId, width: f32, text: &TextMetrics) -> usize {
 }
 
 /// Where everything goes in `bounds`, scrolled by `scroll` DIPs (clamped to the content).
-pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32, texts: &TextMetrics) -> PageLayout {
+pub fn layout_page(
+    bounds: Rect,
+    _dpi: Dpi,
+    scroll: f32,
+    texts: &TextMetrics,
+    state: &SettingsState,
+) -> PageLayout {
     let header = bounds.top + EDGE + BACK_HEIGHT + EDGE;
     let body = Rect::new(
         bounds.left + EDGE,
@@ -720,7 +769,7 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32, texts: &TextMetrics) ->
         let mut rows = Vec::new();
         let mut row_top = y + CARD_TITLE_HEIGHT;
         for &(_, id, _, _) in ROWS.iter().filter(|row| row.0 == section) {
-            let (control_width, control_height) = control_size(id, texts);
+            let (control_width, control_height) = control_size(id, texts, state);
             // The text column: what is left of the row after the padding and the control.
             let column = card_width - ROW_PAD - control_width - CONTROL_MARGIN;
             let title_width = texts.row(id).map_or(0.0, |row| row.title);
@@ -731,7 +780,7 @@ pub fn layout_page(bounds: Rect, _dpi: Dpi, scroll: f32, texts: &TextMetrics) ->
                 column
             }
             .max(0.0);
-            let lines = description_lines(id, text_width, texts);
+            let lines = description_lines(id, text_width, texts, state);
             let text_height = 2.0 * ROW_PAD + TEXT_LINE * (1 + lines) as f32;
             let left = viewport.left;
             let height = if stacked {
@@ -893,23 +942,40 @@ impl SettingsView {
             },
             installed("0.0.0"),
             installed(crate::integration::about::APP_VERSION),
+            // A broken replacement: the warning, and the repair / restore buttons.
+            SettingsState {
+                replace_tm: IntegrationState::Broken { repairable: true },
+                ..installed(crate::integration::about::APP_VERSION)
+            },
+            SettingsState {
+                replace_tm: IntegrationState::Broken { repairable: false },
+                ..SettingsState::default()
+            },
         ];
         for &(_, id, _, description) in ROWS {
             let (words, space) = gfx.word_widths(language.get(description))?;
             metrics.space = space;
-            let (mut button, mut title) = (0.0_f32, 0.0_f32);
+            let mut buttons: Vec<(Key, f32)> = Vec::new();
+            let mut title = 0.0_f32;
+            let mut warning_words = Vec::new();
             for state in &states {
-                if let Control::Button(key) = control_for(id, state) {
-                    button = button.max(gfx.measure(language.get(key), TextStyle::Body)?);
+                if let Control::Button(key) = control_for(id, state)
+                    && !buttons.iter().any(|(other, _)| *other == key)
+                {
+                    buttons.push((key, gfx.measure(language.get(key), TextStyle::Body)?));
                 }
                 title = title.max(gfx.measure(&row_title(id, state, language), TextStyle::Body)?);
+                if shows_warning(id, state) {
+                    warning_words = gfx.word_widths(&row_description(id, state, language))?.0;
+                }
             }
             metrics.rows.push((
                 id,
                 RowText {
                     title,
                     words,
-                    button,
+                    buttons,
+                    warning_words,
                 },
             ));
         }
@@ -975,7 +1041,7 @@ impl SettingsView {
             .flat_map(|card| &card.rows)
             .map(|row| {
                 let (_, description) = row_keys(row.id);
-                let mut name = row_title(row.id, &self.state, language);
+                let mut name = row_name(row.id, &self.state, language);
                 let kind = match control_for(row.id, &self.state) {
                     Control::Toggle(on) => UiaSettingKind::Toggle(on),
                     Control::Button(_) => UiaSettingKind::Button,
@@ -1108,7 +1174,13 @@ impl SettingsView {
     }
 
     fn relayout(&mut self) {
-        self.page = layout_page(self.bounds, Dpi::new(self.dpi), self.scroll, &self.texts);
+        self.page = layout_page(
+            self.bounds,
+            Dpi::new(self.dpi),
+            self.scroll,
+            &self.texts,
+            &self.state,
+        );
         self.scroll = self.page.scroll;
     }
 
@@ -1214,12 +1286,11 @@ impl SettingsView {
         row: &RowLayout,
     ) -> Result<()> {
         let theme = context.theme;
-        let (_, description) = row_keys(row.id);
         let enabled = is_enabled(row.id, &self.state);
         gfx.setting_row(
             row.text,
             &row_title(row.id, &self.state, context.language),
-            Some(context.language.get(description)),
+            Some(&row_description(row.id, &self.state, context.language)),
             false,
         )?;
         let ring = match control_for(row.id, &self.state) {
@@ -1471,6 +1542,7 @@ mod tests {
             Dpi::new(96),
             0.0,
             &TextMetrics::default(),
+            &SettingsState::default(),
         );
         assert!(!wide.nav_collapsed);
         assert_eq!(wide.nav[0].1.width(), 200.0);
@@ -1480,6 +1552,7 @@ mod tests {
             Dpi::new(96),
             0.0,
             &TextMetrics::default(),
+            &SettingsState::default(),
         );
         assert!(narrow.nav_collapsed);
         assert!(narrow.nav.iter().all(|(_, r)| r.top == narrow.nav[0].1.top));
@@ -1495,10 +1568,22 @@ mod tests {
     #[test]
     fn scroll_is_clamped_to_content() {
         let bounds = Rect::new(0.0, 0.0, 900.0, 400.0);
-        let top = layout_page(bounds, Dpi::new(96), -50.0, &TextMetrics::default());
+        let top = layout_page(
+            bounds,
+            Dpi::new(96),
+            -50.0,
+            &TextMetrics::default(),
+            &SettingsState::default(),
+        );
         assert_eq!(top.scroll, 0.0);
         assert!(top.max_scroll > 0.0);
-        let end = layout_page(bounds, Dpi::new(96), 1.0e9, &TextMetrics::default());
+        let end = layout_page(
+            bounds,
+            Dpi::new(96),
+            1.0e9,
+            &TextMetrics::default(),
+            &SettingsState::default(),
+        );
         assert_eq!(end.scroll, end.max_scroll);
         assert!((end.content_height - end.viewport.height() - end.max_scroll).abs() < 0.01);
         let tall = layout_page(
@@ -1506,6 +1591,7 @@ mod tests {
             Dpi::new(96),
             300.0,
             &TextMetrics::default(),
+            &SettingsState::default(),
         );
         assert_eq!((tall.max_scroll, tall.scroll), (0.0, 0.0));
     }
@@ -1770,6 +1856,7 @@ mod tests {
                 Dpi::new(96),
                 0.0,
                 &TextMetrics::default(),
+                &SettingsState::default(),
             );
             let mut last_bottom = f32::MIN;
             for card in &page.cards {
@@ -1796,6 +1883,7 @@ mod tests {
             Dpi::new(96),
             0.0,
             &TextMetrics::default(),
+            &SettingsState::default(),
         );
         let rows: Vec<_> = page.cards.iter().flat_map(|c| &c.rows).collect();
         let stacked = |id| rows.iter().find(|r| r.id == id).unwrap().stacked;
@@ -1816,10 +1904,11 @@ mod tests {
             RowText {
                 title: 80.0,
                 words: vec![100.0; 10],
-                button: 0.0,
+                buttons: Vec::new(),
+                warning_words: Vec::new(),
             },
         ));
-        let page = layout_page(bounds, Dpi::new(96), 0.0, &texts);
+        let page = layout_page(bounds, Dpi::new(96), 0.0, &texts, &SettingsState::default());
         let row = page
             .cards
             .iter()
@@ -1830,6 +1919,106 @@ mod tests {
         let lines = wrap_widths(&texts.rows[0].1.words, 4.0, 588.0).len();
         assert_eq!(lines, 2);
         assert_eq!(row.rect.height(), 56.0_f32.max(24.0 + 18.0 * 3.0));
+    }
+
+    fn measured(label: f32, warning: f32) -> TextMetrics {
+        let row = |id, buttons: Vec<(Key, f32)>| {
+            (
+                id,
+                RowText {
+                    title: 100.0,
+                    words: vec![40.0; 8],
+                    buttons,
+                    warning_words: vec![warning; 10],
+                },
+            )
+        };
+        TextMetrics {
+            space: 4.0,
+            rows: vec![
+                row(
+                    SettingId::ReplaceTaskManager,
+                    vec![
+                        (Key::RepairButton, 50.0),
+                        (Key::RestoreTaskManagerButton, label),
+                    ],
+                ),
+                row(SettingId::Install, vec![(Key::InstallButton, 60.0)]),
+            ],
+        }
+    }
+
+    #[test]
+    fn broken_replace_button_is_sized_from_its_label() {
+        let bounds = Rect::new(0.0, 0.0, 900.0, 800.0);
+        let texts = measured(190.0, 60.0);
+        let control = |state: &SettingsState| {
+            let page = layout_page(bounds, Dpi::new(96), 0.0, &texts, state);
+            page.cards
+                .iter()
+                .flat_map(|c| &c.rows)
+                .find(|r| r.id == SettingId::ReplaceTaskManager)
+                .unwrap()
+                .clone()
+        };
+        let mut state = SettingsState {
+            replace_tm: IntegrationState::Broken { repairable: true },
+            ..SettingsState::default()
+        };
+        let repair = control(&state);
+        assert_eq!(repair.control.width(), 96.0_f32.max(50.0 + 32.0));
+        state.replace_tm = IntegrationState::Broken { repairable: false };
+        let restore = control(&state);
+        assert_eq!(restore.control.width(), 190.0 + 32.0);
+        assert!(restore.control.right <= restore.rect.right);
+        // The text column makes room for it: it stays beside the text only above 280 DIP.
+        if !restore.stacked {
+            assert!(restore.text.width() - 240.0 >= 280.0);
+        }
+        // Too narrow for the long label: the row stacks instead of squeezing the button.
+        let narrow = layout_page(
+            Rect::new(0.0, 0.0, 640.0, 800.0),
+            Dpi::new(96),
+            0.0,
+            &texts,
+            &state,
+        );
+        let row = narrow
+            .cards
+            .iter()
+            .flat_map(|c| &c.rows)
+            .find(|r| r.id == SettingId::ReplaceTaskManager)
+            .unwrap();
+        assert!(row.stacked);
+        assert_eq!(row.control.width(), 190.0 + 32.0);
+    }
+
+    #[test]
+    fn broken_install_row_moves_the_warning_into_the_description() {
+        let language = Language::Italian;
+        let mut state = SettingsState::default();
+        let plain = row_description(SettingId::Install, &state, language);
+        state.replace_tm = IntegrationState::Broken { repairable: true };
+        let warning = language.get(Key::SettingReplaceBroken);
+        assert!(!row_title(SettingId::Install, &state, language).contains(warning));
+        assert!(row_description(SettingId::Install, &state, language).starts_with(warning));
+        assert!(row_description(SettingId::Install, &state, language).ends_with(&plain));
+        // Assistive technology still hears the warning in the name.
+        assert!(row_name(SettingId::Install, &state, language).contains(warning));
+        // The extra words add lines to the row.
+        let bounds = Rect::new(0.0, 0.0, 900.0, 800.0);
+        let texts = measured(100.0, 200.0);
+        let height = |state: &SettingsState| {
+            layout_page(bounds, Dpi::new(96), 0.0, &texts, state)
+                .cards
+                .iter()
+                .flat_map(|c| &c.rows)
+                .find(|r| r.id == SettingId::Install)
+                .unwrap()
+                .rect
+                .height()
+        };
+        assert!(height(&state) > height(&SettingsState::default()));
     }
 
     #[test]

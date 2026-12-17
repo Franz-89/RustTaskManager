@@ -781,6 +781,11 @@ impl UiaTree {
         }
     }
 
+    /// The control kind of a Settings row or install-card control, which decides its UIA patterns.
+    pub(crate) fn setting_kind(&self, id: SettingId) -> Option<&UiaSettingKind> {
+        self.setting_row(id).map(|row| &row.kind)
+    }
+
     fn setting_row(&self, id: SettingId) -> Option<&UiaSettingRow> {
         self.settings
             .rows
@@ -2574,6 +2579,23 @@ mod tests {
         assert!(tree.help_text(install).is_some_and(|help| !help.is_empty()));
         assert_eq!(tree.toggle_state(SettingId::OfferStartMenu), Some(true));
         assert_eq!(tree.toggle_state(SettingId::OfferReplaceTm), Some(false));
+        // The switches are Toggle controls and the buttons Invoke controls (providers key on this).
+        assert!(matches!(
+            tree.setting_kind(SettingId::OfferStartMenu),
+            Some(UiaSettingKind::Toggle(true))
+        ));
+        assert!(matches!(
+            tree.setting_kind(SettingId::OfferReplaceTm),
+            Some(UiaSettingKind::Toggle(false))
+        ));
+        assert_eq!(
+            tree.setting_kind(SettingId::OfferInstall),
+            Some(&UiaSettingKind::Button)
+        );
+        assert_eq!(
+            tree.setting_kind(SettingId::OfferDismiss),
+            Some(&UiaSettingKind::Button)
+        );
         // The card has no Tab stops, so UIA must not offer keyboard focus.
         assert!(!tree.is_keyboard_focusable(install));
         assert!(!tree.is_keyboard_focusable(NodeId::SettingsControl(SettingId::OfferStartMenu)));

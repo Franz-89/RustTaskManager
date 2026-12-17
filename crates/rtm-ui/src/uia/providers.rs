@@ -381,13 +381,7 @@ impl NodeProvider_Impl {
         let NodeId::SettingsControl(id) = self.id else {
             return false;
         };
-        self.bridge
-            .lock_tree()
-            .settings
-            .rows
-            .iter()
-            .find(|row| row.id == id)
-            .is_some_and(|row| test(&row.kind))
+        self.bridge.lock_tree().setting_kind(id).is_some_and(test)
     }
 
     fn supports_pattern(&self, patternid: UIA_PATTERN_ID) -> bool {
