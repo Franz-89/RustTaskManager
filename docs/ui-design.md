@@ -39,7 +39,7 @@ Reference for every UI task. The goal is the plan's: as fast as the built-in Tas
 
 ## Colors
 
-The theme follows `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` and updates on `WM_SETTINGCHANGE` ("ImmersiveColorSet"). The accent comes from `HKCU\Software\Microsoft\Windows\DWM\AccentColor` (ABGR), default `#0067C0`. The title bar uses `DWMWA_USE_IMMERSIVE_DARK_MODE` in dark mode.
+The theme is chosen in Settings: System (default), Light or Dark (`theme` in `settings.ini`). Precedence: Windows high contrast, then `RTM_THEME`, then the setting, then Windows. With System, the theme follows `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` and updates on `WM_SETTINGCHANGE` ("ImmersiveColorSet"). The accent comes from `HKCU\Software\Microsoft\Windows\DWM\AccentColor` (ABGR), default `#0067C0`. The title bar uses `DWMWA_USE_IMMERSIVE_DARK_MODE` in dark mode.
 
 | Token | Light | Dark |
 |---|---|---|
@@ -110,6 +110,20 @@ An element inside a rounded shape uses the outer radius minus the padding betwee
 - **Command palette:** a Sheet centred vertically over a dim layer (`#080E1A` at 0.28 light, 0.46 dark; a cheap fill, not a blur). The input is a radius 8 field on `background` with a focus ring; results use the selection pill.
 - **Details pane:** a 40 DIP strip card, inset 5 from the pane edges, holds the sub-tab segmented control and the close button. The pane first restores the ambient under its bounds so rows never show through.
 - **Diagnosis timeline:** rows are adaptive, 22–36 DIP.
+
+- **Toggle switch:** a pill about 40 x 20 DIP with a knob, accent fill when on. It slides in about 120 ms (no animation with reduced motion). It is exposed to UI Automation with the Toggle pattern.
+- **Setting row:** title, a one-line secondary description that is always visible, and the control aligned to the right.
+- **Navigation item:** a left-hand list entry with the same lens highlight as the tabs.
+- **Tooltip:** a glass sheet, at most about 320 DIP wide, with the term in bold followed by one or two plain sentences. It appears after about 500 ms of hover, uses a single timer (so an idle app repaints nothing) and disappears when the mouse leaves, on scroll or on a key press. Column headers carry it without an icon; technical labels in the tabs and the details pane carry a small info badge (ⓘ) with the same tooltip. Keyboard focus never lands on the badge; the text is the `HelpText` of the header or label for screen readers.
+- **Invitation card:** a glass card at the top of the current page ("Install RustTaskManager" or "Update installation") with three checkboxes and the buttons Install and Not now.
+
+### Settings page
+
+`Tab::Settings` is not in the tab capsule, is skipped by Ctrl+Tab and is not restored at startup. It opens from the gear button, Ctrl+, , the `...` menu or the command palette; `Esc` or the back button returns to the previous tab. A navigation column on the left lists the sections (General, Appearance, Windows integration, Monitoring, Privacy and network, About); the content scrolls in cards on the right, and in a narrow window the navigation becomes a row of capsules above it. Every change applies and is saved at once. If a setting needs UAC and it is cancelled, the control returns to its previous state. Registry-backed switches (Task Manager replacement, start with Windows) are read from the registry each time the page opens, and are disabled with a hint to install first when the app is not installed. The install status card shows the install location and offers Install, Update, Repair or Uninstall as appropriate. The page and its controls are in the UI Automation tree (toggles with the Toggle pattern, segments as radio buttons, navigation as a list).
+
+### Dark popup menus
+
+Native popup menus (context, overflow, header) are switched to the dark appearance when the theme is dark, through the uxtheme menu-mode API available from Windows 10 version 1903; on older builds they stay light.
 
 ### Motion
 

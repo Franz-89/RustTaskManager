@@ -43,6 +43,11 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 
 **Palette comandi** (`Ctrl+K`): cerca comandi e processi; digita `port` per trovare il proprietario di una porta o `kill` per terminare i processi con un dato nome o PID.
 
+**Impostazioni e tema**
+- Pagina `Impostazioni` (ingranaggio in alto a destra, `Ctrl+,`, voce nel menu `⋯` o nella palette; `Esc` o `← Indietro` tornano alla scheda precedente) con sezioni `Generale`, `Aspetto`, `Integrazione con Windows`, `Monitoraggio`, `Privacy e rete` e `Informazioni`. Ogni modifica vale subito, senza pulsante Salva, e ogni voce ha una breve descrizione.
+- `Tema`: `Sistema` (segue Windows, predefinito), `Chiaro` o `Scuro`; il cambio è immediato. Con il contrasto elevato di Windows resta il tema di sistema.
+- Spiegazioni dei termini tecnici: un tooltip sulle intestazioni di colonna e un piccolo ⓘ accanto alle etichette tecniche nelle schede e nel pannello dei dettagli.
+
 **Altro**
 - `Modalità compatta`: pannello piccolo, sempre in primo piano, con CPU, memoria e i cinque processi più pesanti. `Esc` o doppio clic tornano alla vista normale.
 - Icona nell'area di notifica con un grafico della CPU in tempo reale (`Mostra`, `Esci`); `Riduci a icona nell'area di notifica`.
@@ -113,7 +118,26 @@ Sotto un carico di CPU e memoria generato da `cargo xtask stress` l'interfaccia 
 
 ## Installazione
 
-Scarica lo zip della versione (`RustTaskManager-<versione>-x64.zip` oppure `...-arm64.zip`) dalla pagina delle release (https://github.com/Franz-89/RustTaskManager/releases), verifica l'impronta con il file `.sha256` accanto e copia `rtm.exe` dove preferisci. È portabile: non scrive nel registro né installa nulla, salvo le opzioni che attivi tu (avvio con Windows, sostituzione di Gestione attività). I manifest per winget sono in `packaging/winget/` (l'indirizzo di scarico è pubblico, quindi si possono pubblicare su `microsoft/winget-pkgs`; vedi `docs/release.md`).
+Scarica lo zip della versione (`RustTaskManager-<versione>-x64.zip` oppure `...-arm64.zip`) dalla pagina delle release (https://github.com/Franz-89/RustTaskManager/releases), verifica l'impronta con il file `.sha256` accanto ed estrai `rtm.exe`.
+
+**Uso portatile.** Puoi eseguire `rtm.exe` da qualsiasi cartella, senza installare nulla: non scrive nel registro, salvo le opzioni che attivi tu (avvio con Windows, sostituzione di Gestione attività). Se non vuoi installarlo, scegli `Non ora` nella scheda d'invito: non ricompare per quella versione.
+
+**Installazione dall'exe.** Al primo avvio fuori da `Program Files`, in cima alla finestra compare una scheda `Installa RustTaskManager`, con tre caselle: sostituire Gestione attività di Windows (Ctrl+Shift+Esc, spenta di serie), avviare con Windows (spenta di serie) e creare il collegamento nel menu Start (accesa di serie). `Installa` chiede una sola conferma di amministratore (UAC) e:
+
+- copia `rtm.exe` in `%ProgramFiles%\RustTaskManager\rtm.exe`, per tutti gli utenti del computer;
+- crea, se richiesto, il collegamento nel menu Start e le opzioni scelte;
+- registra il programma in `Impostazioni > App > App installate`, con la voce di disinstallazione;
+- avvia la copia installata e chiude quella da cui hai installato.
+
+Se annulli la richiesta UAC non cambia nulla. L'installazione è sempre disponibile anche da `Impostazioni` (`Ctrl+,`), sezione `Integrazione con Windows`, che mostra se l'app è installata e dove e offre `Installa`, `Aggiorna`, `Ripara` e `Disinstalla`.
+
+**Aggiornare.** Quando esegui un `rtm.exe` più nuovo della copia installata, la scheda propone `Aggiorna installazione`. Se la copia installata è in esecuzione (per esempio nell'area di notifica) viene chiusa in modo ordinato e quella nuova riparte, nell'area di notifica se lo era la precedente; le impostazioni restano perché stanno in `%APPDATA%`.
+
+**Disinstallare.** Da `Impostazioni > App > App installate` (o da `Impostazioni` di RustTaskManager, `Disinstalla`). Dopo la conferma e il UAC il programma toglie la sostituzione di Gestione attività se puntava a lui, il collegamento, la voce di disinstallazione e l'avvio con Windows, poi cancella la cartella in `Program Files` (se non è possibile subito, al prossimo riavvio). Le impostazioni in `%APPDATA%\RustTaskManager` restano, come d'uso su Windows: cancellale a mano se non ti servono.
+
+**Percorso rotto.** Se la sostituzione di Gestione attività punta a un `rtm.exe` che non esiste più (per esempio dopo aver cancellato la cartella a mano), `Impostazioni` mostra un avviso e il pulsante `Ripara`, che la reimposta sulla copia installata.
+
+I manifest per winget sono in `packaging/winget/` (l'indirizzo di scarico è pubblico, quindi si possono pubblicare su `microsoft/winget-pkgs`; vedi `docs/release.md`).
 
 Gli eseguibili non sono ancora firmati: SmartScreen può mostrare un avviso al primo avvio.
 
