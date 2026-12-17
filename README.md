@@ -45,7 +45,7 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
 
 **Impostazioni e tema**
 - Pagina `Impostazioni` (ingranaggio in alto a destra, `Ctrl+,`, voce nel menu `⋯` o nella palette; `Esc` o `← Indietro` tornano alla scheda precedente) con sezioni `Generale`, `Aspetto`, `Integrazione con Windows`, `Monitoraggio`, `Privacy e rete` e `Informazioni`. Ogni modifica vale subito, senza pulsante Salva, e ogni voce ha una breve descrizione.
-- `Tema`: `Sistema` (segue Windows, predefinito), `Chiaro` o `Scuro`; il cambio è immediato. Con il contrasto elevato di Windows resta il tema di sistema.
+- `Tema`: `Sistema` (segue Windows, predefinito), `Chiaro` o `Scuro`; il cambio è immediato. Se in Windows è attivo il contrasto elevato, vince sempre quello.
 - Spiegazioni dei termini tecnici: un tooltip sulle intestazioni di colonna e un piccolo ⓘ accanto alle etichette tecniche nelle schede e nel pannello dei dettagli.
 
 **Altro**

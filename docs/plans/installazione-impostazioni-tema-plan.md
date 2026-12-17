@@ -417,16 +417,16 @@
 - `Command::RepairIntegration`, che esegue l'helper `--ifeo on --force`, il quale scrive l'exe installato.
 - `IntegrationState::Broken` nelle Impostazioni mostra l'avviso e il pulsante Ripara.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `stale_debugger_is_broken_not_foreign`;
   - `debugger_matching_installed_exe_is_ours_even_from_portable_copy`;
   - `autostart_owned_by_installed_path_is_ours`;
   - `enable_without_integration_exe_is_refused`.
-- [ ] Eseguire i test: falliscono.
-- [ ] Implementare. Le voci attuali del menu "⋯" e della palette continuano a funzionare con i percorsi nuovi.
-- [ ] Prova a secco: `target\release\rtm.exe --ifeo on --dry-run`, eseguito da `target\release`, riporta il percorso in Program Files se è installato, altrimenti il rifiuto.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Point integration options at the installed copy and add Repair`.
+- [x] Eseguire i test: falliscono.
+- [x] Implementare. Le voci attuali del menu "⋯" e della palette continuano a funzionare con i percorsi nuovi.
+- [x] Prova a secco: `target\release\rtm.exe --ifeo on --dry-run`, eseguito da `target\release`, riporta il percorso in Program Files se è installato, altrimenti il rifiuto.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Point integration options at the installed copy and add Repair`.
 
 ## Fase 5: Spiegazioni nelle schede
 
@@ -435,11 +435,11 @@
 **File:**
 - Modifica: `crates/rtm-ui/src/strings.rs`, e il glossario se si tolgono righe
 
-- [ ] **Rivedere il glossario con l'utente** (108 voci, in `docs/superpowers/specs/2026-12-17-glossario-termini-tecnici.md`): togliere le voci troppo ovvie, correggere le spiegazioni incerte (`StartupImpact`, `DiagLive`, `DiagGap`, `SvcStartBoot`/`System`) e controllare che ognuna resti entro 160 caratteri.
-- [ ] Aggiungere una chiave `Help<Termine>` per ogni voce rimasta, con l'italiano del glossario.
-- [ ] Far produrre a Codex l'inglese di tutte le chiavi `Help*` in un solo passaggio. Il tono è semplice, per un utente non esperto. Restano invariati i nomi propri (Windows, VirusTotal, ETW, IFEO) e i segnaposto.
-- [ ] Eseguire `cargo nextest run -p rtm-ui strings`: verde.
-- [ ] Commit: `Add plain-language help texts for technical terms`.
+- [x] **Rivedere il glossario con l'utente** (108 voci, in `docs/superpowers/specs/2026-12-17-glossario-termini-tecnici.md`): togliere le voci troppo ovvie, correggere le spiegazioni incerte (`StartupImpact`, `DiagLive`, `DiagGap`, `SvcStartBoot`/`System`) e controllare che ognuna resti entro 160 caratteri.
+- [x] Aggiungere una chiave `Help<Termine>` per ogni voce rimasta, con l'italiano del glossario.
+- [x] Far produrre a Codex l'inglese di tutte le chiavi `Help*` in un solo passaggio. Il tono è semplice, per un utente non esperto. Restano invariati i nomi propri (Windows, VirusTotal, ETW, IFEO) e i segnaposto.
+- [x] Eseguire `cargo nextest run -p rtm-ui strings`: verde.
+- [x] Commit: `Add plain-language help texts for technical terms`.
 
 ### Task 12: Tooltip sulle intestazioni di colonna
 
@@ -454,15 +454,15 @@
 - `Table::header_column_at(&self, p: Point) -> Option<(Column, Rect)>` e `Grid::header_column_at(&self, p: Point) -> Option<(usize, Rect)>`.
 - `help_at`, implementato in `ProcessView`, `StartupView` e `ServicesView`: restituisce `HelpTarget { title: column.label(), body: help, anchor: header_cell_rect }`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `header_column_at_maps_points_to_columns` (in `table.rs` e `grid.rs`; i punti fuori dall'intestazione danno `None`);
   - `obvious_columns_have_no_help` (`Name` → `None`);
   - `pid_column_has_help`.
-- [ ] Eseguire i test: falliscono.
-- [ ] Implementare, poi aggiungere `help_text` ai nodi UIA delle intestazioni che esistono già (`HeaderItem(Column)`). Non si creano nodi nuovi solo per questo.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Prova dal vivo: un hover di mezzo secondo su "PID" mostra il tooltip, che sparisce quando il mouse esce. Con l'app ferma, Gestione attività non deve mostrare ridisegni continui.
-- [ ] Commit: `Explain technical columns with tooltips`.
+- [x] Eseguire i test: falliscono.
+- [x] Implementare, poi aggiungere `help_text` ai nodi UIA delle intestazioni che esistono già (`HeaderItem(Column)`). Non si creano nodi nuovi solo per questo.
+- [x] Eseguire i test del crate: verdi.
+- [x] Prova dal vivo: un hover di mezzo secondo su "PID" mostra il tooltip, che sparisce quando il mouse esce. Con l'app ferma, Gestione attività non deve mostrare ridisegni continui.
+- [x] Commit: `Explain technical columns with tooltips`.
 
 ### Task 13: Icona ⓘ sulle etichette tecniche
 
@@ -477,21 +477,21 @@
 - `pub fn info_badge_rect(label: Rect, label_width: f32, dpi: Dpi) -> Rect`: funzione pura, 4 DIP dopo il testo e centrata in verticale.
 - Ogni vista registra durante `layout` (o `paint`, se lì si conoscono le larghezze del testo; in quel caso con una `Cell<Vec<…>>`) le coppie `(Rect, HelpTarget)` delle etichette che hanno una `Help*`. `help_at` le cerca.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `info_badge_follows_label_text`;
   - `performance_help_at_finds_commit_label` (dopo `layout` con un rettangolo fisso, il punto al centro del badge di "Commit" restituisce `HelpCommit`).
-- [ ] Eseguire i test: falliscono.
-- [ ] Implementare per Prestazioni, Diagnosi e Dettagli processo, seguendo il glossario.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Add info badges with explanations to technical labels`.
+- [x] Eseguire i test: falliscono.
+- [x] Implementare per Prestazioni, Diagnosi e Dettagli processo, seguendo il glossario.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Add info badges with explanations to technical labels`.
 
 ## Fase 6: Verifica e documentazione
 
 ### Task 14: Controllo visivo dei due temi
 
-- [ ] Con `cargo build --release` avviare l'app con tema Chiaro e poi Scuro (dalla pagina Impostazioni) e catturare uno screenshot di ogni scheda, delle Impostazioni, del banner d'installazione, di un tooltip e dei dialoghi VirusTotal ed Esegui.
-- [ ] Correggere i colori fissi in `gfx/glass.rs`, `chrome.rs`, `gfx.rs` e `window.rs` che nel tema scuro risultano illeggibili o fuori tono, spostandoli nel `Theme`. Rieseguire i test di contrasto del Task 1.
-- [ ] Commit, se ci sono modifiche: `Fix hard-coded colors that clashed with the dark theme`.
+- [x] Con `cargo build --release` avviare l'app con tema Chiaro e poi Scuro (dalla pagina Impostazioni) e catturare uno screenshot di ogni scheda, delle Impostazioni, del banner d'installazione, di un tooltip e dei dialoghi VirusTotal ed Esegui.
+- [x] Correggere i colori fissi in `gfx/glass.rs`, `chrome.rs`, `gfx.rs` e `window.rs` che nel tema scuro risultano illeggibili o fuori tono, spostandoli nel `Theme`. Rieseguire i test di contrasto del Task 1.
+- [x] Commit, se ci sono modifiche: `Fix hard-coded colors that clashed with the dark theme`.
 
 ### Task 15: Prova dal vivo di installazione e IFEO
 
@@ -517,11 +517,11 @@ Serve l'utente per confermare l'UAC.
 **File:**
 - Modifica: `README.md` (sezione "Installazione"), `CHANGELOG.md`, `docs/ui-design.md`, `docs/bench.md` se cambiano i numeri
 
-- [ ] Eseguire `cargo xtask` (benchmark): la mediana del frame resta ≤ 4 ms e l'app inattiva non disegna nulla.
-- [ ] Verificare che `target\release\rtm.exe` resti sotto i 3 MB.
-- [ ] Aggiornare la documentazione:
+- [x] Eseguire `cargo xtask` (benchmark): la mediana del frame resta ≤ 4 ms e l'app inattiva non disegna nulla.
+- [x] Verificare che `target\release\rtm.exe` resti sotto i 3 MB.
+- [x] Aggiornare la documentazione:
   - README: installazione dall'exe, disinstallazione, uso portatile ancora possibile;
   - CHANGELOG, sezione "Unreleased";
   - `docs/ui-design.md`: interruttore, tooltip, ⓘ, pagina Impostazioni, selettore del tema.
-- [ ] Eseguire i controlli completi: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`.
-- [ ] Commit: `Document installation, settings page and theme choice`.
+- [x] Eseguire i controlli completi: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`.
+- [x] Commit: `Document installation, settings page and theme choice`.
