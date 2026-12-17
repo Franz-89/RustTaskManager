@@ -63,21 +63,21 @@
 - `Settings.theme: ThemePreference`, scritto come chiave `theme=` nella sezione `[view]`.
 - `Command::SetTheme(ThemePreference)`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `resolve_dark_follows_system_by_default`;
   - `explicit_preference_overrides_system`;
   - `env_override_beats_preference` (`resolve_dark(Some(false), Dark, true) == false`);
   - `high_contrast_wins_over_preference`: con `high_contrast = true` il `Theme` risultante ha `high_contrast == true` per tutte e tre le preferenze. Serve estrarre una `fn build(dark, accent, high_contrast, …) -> Theme` pura da `current()`;
   - in `settings.rs`, `theme_round_trips` e `unknown_theme_falls_back_to_system`;
   - aggiungere `theme` al letterale di `round_trips_explicit_order_widths_and_placement`.
-- [ ] Scrivere i test di contrasto in `theme.rs`: `light_and_dark_text_meet_contrast`. Per `Theme::new(dark, Color::rgb(0x0067c0))` con `dark ∈ {false, true}` devono valere `text` su `surface` e su `background` ≥ 4.5, `secondary` su `surface` ≥ 4.5, `accent_text` su `surface` ≥ 4.5.
-- [ ] Eseguire `cargo nextest run -p rtm-ui theme settings`: i test nuovi falliscono (compilazione).
-- [ ] Implementare enum, atomico, `resolve_dark`, `build` e il campo `Settings.theme` (`Default` incluso). Se un test di contrasto fallisce, correggere il colore in `Theme::new` e non la soglia.
-- [ ] Nel caricamento delle impostazioni in `App` chiamare `theme::set_preference(settings.theme)` prima della prima `Theme::current()`.
-- [ ] Gestire `Command::SetTheme(p)` in `App::execute`: aggiornare `settings.theme`, chiamare `set_preference`, poi `self.on_setting_change()` (che rilegge il tema, applica la barra del titolo, svuota la cache del vetro e ridisegna) e programmare il salvataggio.
-- [ ] Verificare che `vt_ui.rs` e `run_task.rs` ottengano il tema da `Theme::current()` e non dal registro; correggere se serve.
-- [ ] Eseguire i test del crate: `cargo nextest run -p rtm-ui`, tutti verdi.
-- [ ] Commit: `Let the user choose the theme instead of always following Windows`.
+- [x] Scrivere i test di contrasto in `theme.rs`: `light_and_dark_text_meet_contrast`. Per `Theme::new(dark, Color::rgb(0x0067c0))` con `dark ∈ {false, true}` devono valere `text` su `surface` e su `background` ≥ 4.5, `secondary` su `surface` ≥ 4.5, `accent_text` su `surface` ≥ 4.5.
+- [x] Eseguire `cargo nextest run -p rtm-ui theme settings`: i test nuovi falliscono (compilazione).
+- [x] Implementare enum, atomico, `resolve_dark`, `build` e il campo `Settings.theme` (`Default` incluso). Se un test di contrasto fallisce, correggere il colore in `Theme::new` e non la soglia.
+- [x] Nel caricamento delle impostazioni in `App` chiamare `theme::set_preference(settings.theme)` prima della prima `Theme::current()`.
+- [x] Gestire `Command::SetTheme(p)` in `App::execute`: aggiornare `settings.theme`, chiamare `set_preference`, poi `self.on_setting_change()` (che rilegge il tema, applica la barra del titolo, svuota la cache del vetro e ridisegna) e programmare il salvataggio.
+- [x] Verificare che `vt_ui.rs` e `run_task.rs` ottengano il tema da `Theme::current()` e non dal registro; correggere se serve.
+- [x] Eseguire i test del crate: `cargo nextest run -p rtm-ui`, tutti verdi.
+- [x] Commit: `Let the user choose the theme instead of always following Windows`.
 
 ## Fase 2: Widget e tooltip
 
@@ -95,14 +95,14 @@
   - `pub fn toggle_size(dpi: Dpi) -> (f32, f32)`, che dà 40×20 DIP scalati;
   - `pub fn knob_x(rect: Rect, progress: f32) -> f32`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `toggle_size_scales_with_dpi` (a 96 dpi vale (40, 20), a 192 dpi (80, 40));
   - `knob_moves_from_left_to_right` (a `progress` 0 il pomello è dentro il bordo sinistro, a 1 dentro il destro, a 0.5 al centro ± 0.5 px);
   - `toggle_on_paints_accent` su `test_canvas`: il pixel al centro della traccia, lontano dal pomello, ha il colore d'accento.
-- [ ] Eseguire `cargo nextest run -p rtm-ui glass`: falliscono.
-- [ ] Implementare i tre metodi e le due funzioni di metrica.
-- [ ] Rieseguire: verdi.
-- [ ] Commit: `Add toggle switch, setting row and navigation item widgets`.
+- [x] Eseguire `cargo nextest run -p rtm-ui glass`: falliscono.
+- [x] Implementare i tre metodi e le due funzioni di metrica.
+- [x] Rieseguire: verdi.
+- [x] Commit: `Add toggle switch, setting row and navigation item widgets`.
 
 ### Task 3: Tooltip e testo d'aiuto per le viste
 
@@ -127,7 +127,7 @@
   - larghezza massima 320 DIP;
   - titolo in `TextStyle::Header` e corpo in `TextStyle::Body`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `hover_new_target_starts_timer`;
   - `same_target_does_not_restart`;
   - `leaving_hides`;
@@ -135,15 +135,15 @@
   - `placement_prefers_below`;
   - `placement_flips_above_at_bottom_edge`;
   - `placement_clamps_horizontally`.
-- [ ] Eseguire `cargo nextest run -p rtm-ui tooltip`: falliscono.
-- [ ] Implementare `tooltip.rs` e il metodo di default in `View`.
-- [ ] Collegare il tooltip in `App`:
+- [x] Eseguire `cargo nextest run -p rtm-ui tooltip`: falliscono.
+- [x] Implementare `tooltip.rs` e il metodo di default in `View`.
+- [x] Collegare il tooltip in `App`:
   - su `MouseEvent::Move` chiamare `view.help_at(p)` (e prima `details_pane.help_at` se il pannello contiene il punto) e passare il risultato a `tooltip.hover`;
   - `StartTimer` diventa `SetTimer(TOOLTIP_TIMER, 500)` e `Hide` un repaint;
   - su `Leave`, rotella, `Down` o tasto chiamare `hide()`.
-- [ ] In `window.rs`, aggiungere il ramo `WM_TIMER` per `TOOLTIP_TIMER`: `KillTimer`, poi `app.tooltip.fire()` e, se restituisce true, un repaint. In `App::paint` il tooltip si disegna per ultimo.
-- [ ] Rieseguire i test del crate: verdi.
-- [ ] Commit: `Add glass tooltips driven by View::help_at`.
+- [x] In `window.rs`, aggiungere il ramo `WM_TIMER` per `TOOLTIP_TIMER`: `KillTimer`, poi `app.tooltip.fire()` e, se restituisce true, un repaint. In `App::paint` il tooltip si disegna per ultimo.
+- [x] Rieseguire i test del crate: verdi.
+- [x] Commit: `Add glass tooltips driven by View::help_at`.
 
 ## Fase 3: Pagina Impostazioni
 
@@ -163,27 +163,27 @@
 - `Chrome.gear: Rect`, un quadrato largo `SEARCH_HEIGHT`, tra la ricerca e "⋯": `search_end = gear.left - 8`.
 - `NodeId::SettingsButton` (pattern Invoke, `AutomationId` `"SettingsButton"`).
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `settings_tab_is_never_persisted`: un `Settings` con `tab = Tab::Settings` serializza la scheda di ritorno e `parse("[view]\ntab=settings")` dà `Tab::Processes`;
   - `next_from_settings_goes_to_processes`;
   - in `chrome.rs`, `gear_sits_between_search_and_overflow`, con `gear.right <= overflow.left` e `search.right <= gear.left - 8`.
-- [ ] Eseguire i test: falliscono.
-- [ ] Implementare:
+- [x] Eseguire i test: falliscono.
+- [x] Implementare:
   - la variante e i rami `match` che il compilatore chiede;
   - la serializzazione della scheda di ritorno;
   - il layout e il disegno dell'ingranaggio, con hover come "⋯";
   - il clic, che dà `OpenSettings`;
   - `OpenSettings`, che salva `settings_return` e mette `tab = Settings`;
   - `CloseSettings`, che torna a `settings_return`.
-- [ ] Accesso:
+- [x] Accesso:
   - `Ctrl+,` (`VK_OEM_COMMA`) in `window.rs::keydown`, prima dell'uscita anticipata per la modalità compatta;
   - `Esc` con `tab == Settings` dà `CloseSettings`;
   - voce "Impostazioni…" in cima a `Menu::overflow`;
   - riga `(Command::OpenSettings, Key::Settings)` in testa a `palette::COMMANDS`, con l'etichetta `"Impostazioni…\tCtrl+,"`.
-- [ ] Aggiungere `NodeId::SettingsButton` ai figli della radice UIA e aggiornare il vettore atteso in `uia_verify.rs` (`["TabList","SearchBox","SettingsButton","OverflowButton",…]`).
-- [ ] Scrivere le stringhe IT (`Settings`, `Back`) e far produrre l'EN a Codex.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Open a settings page from a gear button, Ctrl+, and the menus`.
+- [x] Aggiungere `NodeId::SettingsButton` ai figli della radice UIA e aggiornare il vettore atteso in `uia_verify.rs` (`["TabList","SearchBox","SettingsButton","OverflowButton",…]`).
+- [x] Scrivere le stringhe IT (`Settings`, `Back`) e far produrre l'EN a Codex.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Open a settings page from a gear button, Ctrl+, and the menus`.
 
 ### Task 5: Contenuto della pagina Impostazioni
 
@@ -219,7 +219,7 @@
   - card per sezione con raggio 12.
 - `Command::ToggleEndTaskConfirmation`, che inverte `skip_end_task_confirmation`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `every_row_has_title_and_description` (nessuna `Key` vuota in IT né in EN);
   - `nav_collapses_below_640_dip`;
   - `scroll_is_clamped_to_content`;
@@ -230,19 +230,19 @@
   - `unavailable_integration_toggle_is_disabled_and_inert`;
   - `focus_cycles_through_controls_in_order`;
   - `space_on_focused_toggle_emits_command`.
-- [ ] Eseguire `cargo nextest run -p rtm-ui settings`: falliscono.
-- [ ] Implementare in `views/settings.rs`:
+- [x] Eseguire `cargo nextest run -p rtm-ui settings`: falliscono.
+- [x] Implementare in `views/settings.rs`:
   - `layout`, `paint` (pulsante "← Indietro", titolo, navigazione, card con `setting_row` e i controlli), `mouse` (hover, clic, rotella), `key` (frecce e `Navigation::Toggle`) e `help_at` (`None`);
   - l'animazione dell'interruttore tramite `Motion`, solo se `theme.motion`.
-- [ ] Collegare in `App`:
+- [x] Collegare in `App`:
   - una `fn settings_state(&self) -> SettingsState`, da chiamare all'apertura e dopo ogni comando eseguito con `tab == Settings`;
   - IFEO e autostart si rileggono dal registro (`ifeo::query_status`, `autostart::ownership`);
   - la chiave VirusTotal si rilegge con l'esistenza di `vt_key_path()`.
-- [ ] In `window.rs::keydown`, con `tab == Settings`, `VK_TAB` chiama `app.settings_focus_step(shift)`.
-- [ ] Gestire l'annullamento di un UAC: dopo `ToggleReplaceTaskManager`, a fine worker, rileggere lo stato e ridisegnare, così l'interruttore torna com'era se il registro non è cambiato.
-- [ ] Scrivere le stringhe IT di titoli e descrizioni (le descrizioni tecniche come nella spec §4) e far produrre l'EN a Codex.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Fill the settings page with sections, toggles and segmented choices`.
+- [x] In `window.rs::keydown`, con `tab == Settings`, `VK_TAB` chiama `app.settings_focus_step(shift)`.
+- [x] Gestire l'annullamento di un UAC: dopo `ToggleReplaceTaskManager`, a fine worker, rileggere lo stato e ridisegnare, così l'interruttore torna com'era se il registro non è cambiato.
+- [x] Scrivere le stringhe IT di titoli e descrizioni (le descrizioni tecniche come nella spec §4) e far produrre l'EN a Codex.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Fill the settings page with sections, toggles and segmented choices`.
 
 ### Task 6: Accessibilità della pagina Impostazioni
 
@@ -258,18 +258,18 @@
   - pulsanti: Button con Invoke.
 - `name` = titolo e `help_text` = descrizione, entrambi da `ROWS`.
 
-- [ ] Scrivere un test in `uia/tree.rs`: `settings_nodes_expose_name_and_help_text`, che costruisce un `UiaTree` con `tab = Settings` e verifica `name` e `help_text` di `SettingsControl(AlwaysOnTop)`.
-- [ ] Eseguire il test: fallisce.
-- [ ] Implementare i nodi, il Toggle pattern e il ramo `Tab::Settings` in `build_uia_tree`.
-- [ ] Estendere `uia_verify.rs` con `verify_settings_page`:
+- [x] Scrivere un test in `uia/tree.rs`: `settings_nodes_expose_name_and_help_text`, che costruisce un `UiaTree` con `tab = Settings` e verifica `name` e `help_text` di `SettingsControl(AlwaysOnTop)`.
+- [x] Eseguire il test: fallisce.
+- [x] Implementare i nodi, il Toggle pattern e il ramo `Tab::Settings` in `build_uia_tree`.
+- [x] Estendere `uia_verify.rs` con `verify_settings_page`:
   - invocare `SettingsButton`;
   - verificare 6 `SettingsNavItem`;
   - verificare il Toggle pattern e un `HelpText` non vuoto su `AlwaysOnTop`;
   - verificare tre RadioButton per il tema;
   - `Toggle()` su `AlwaysOnTop` cambia `ToggleState`; poi va rimesso com'era.
-- [ ] Eseguire `cargo build --release`, poi `cargo run -p rtm-ui --example uia_verify --release`: termina senza assert falliti.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Expose the settings page to UI Automation`.
+- [x] Eseguire `cargo build --release`, poi `cargo run -p rtm-ui --example uia_verify --release`: termina senza assert falliti.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Expose the settings page to UI Automation`.
 
 ## Fase 4: Installazione
 
@@ -298,12 +298,12 @@
 - Icona con ID `1`.
 - `embed_manifest` resta: il manifest non va duplicato nel `.rc`.
 
-- [ ] Scrivere il test `crates/rtm/tests/version_resource.rs::binary_carries_package_version`: `file_version(Path::new(env!("CARGO_BIN_EXE_rtm"))) == Some(format!("{}.0", env!("CARGO_PKG_VERSION")))`.
-- [ ] Eseguire `cargo nextest run -p rtm version_resource`: fallisce (`None`).
-- [ ] Implementare `file_version`, `render_icon_rgba`, `xtask icon` (scrittura ICO PNG-in-ICO per 256 e BMP per gli altri formati), poi `cargo xtask icon` e il `.rc` con `build.rs`.
-- [ ] Eseguire il test: verde. In Esplora file → Proprietà → Dettagli di `target\release\rtm.exe` devono comparire la versione e l'icona.
-- [ ] Controllare la dimensione con `cargo build --release` e `(Get-Item target\release\rtm.exe).Length`: deve essere sotto 3 145 728.
-- [ ] Commit: `Embed version information and an icon in rtm.exe`.
+- [x] Scrivere il test `crates/rtm/tests/version_resource.rs::binary_carries_package_version`: `file_version(Path::new(env!("CARGO_BIN_EXE_rtm"))) == Some(format!("{}.0", env!("CARGO_PKG_VERSION")))`.
+- [x] Eseguire `cargo nextest run -p rtm version_resource`: fallisce (`None`).
+- [x] Implementare `file_version`, `render_icon_rgba`, `xtask icon` (scrittura ICO PNG-in-ICO per 256 e BMP per gli altri formati), poi `cargo xtask icon` e il `.rc` con `build.rs`.
+- [x] Eseguire il test: verde. In Esplora file → Proprietà → Dettagli di `target\release\rtm.exe` devono comparire la versione e l'icona.
+- [x] Controllare la dimensione con `cargo build --release` e `(Get-Item target\release\rtm.exe).Length`: deve essere sotto 3 145 728.
+- [x] Commit: `Embed version information and an icon in rtm.exe`.
 
 ### Task 8: Logica di installazione (pura) e helper elevato
 
@@ -339,7 +339,7 @@
   - `uninstall: bool` (lato utente).
   - Tutti vanno azzerati nel blocco `if parsed.via_ifeo`.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `offer_install_when_missing`;
   - `offer_update_when_installed_is_older`;
   - `no_offer_when_same_or_newer`;
@@ -350,11 +350,11 @@
   - `install_steps_order` (passi elevati prima di `AutostartOn`; `IfeoOn` solo se `replace_tm`);
   - `uninstall_touches_hkcu_only_after_elevated_success` (`AutostartOffIfOurs` è l'ultimo);
   - in `args.rs`, `parses_install_helper_flags` e `ifeo_launch_clears_install_flags`.
-- [ ] Eseguire `cargo nextest run -p rtm-ui install args`: falliscono.
-- [ ] Implementare `install.rs`, i flag e l'instradamento in `window.rs::run()`. Gli helper `--install-elevated` e `--uninstall-elevated` vengono gestiti prima di `single_instance::acquire`, come `--ifeo`.
-- [ ] Eseguire i test: verdi.
-- [ ] Prova a secco: `target\release\rtm.exe --install-elevated --replace-tm --start-menu --dry-run` stampa i passi nell'ordine dei test e non tocca né disco né registro.
-- [ ] Commit: `Add install and uninstall helpers with a dry-run mode`.
+- [x] Eseguire `cargo nextest run -p rtm-ui install args`: falliscono.
+- [x] Implementare `install.rs`, i flag e l'instradamento in `window.rs::run()`. Gli helper `--install-elevated` e `--uninstall-elevated` vengono gestiti prima di `single_instance::acquire`, come `--ifeo`.
+- [x] Eseguire i test: verdi.
+- [x] Prova a secco: `target\release\rtm.exe --install-elevated --replace-tm --start-menu --dry-run` stampa i passi nell'ordine dei test e non tocca né disco né registro.
+- [x] Commit: `Add install and uninstall helpers with a dry-run mode`.
 
 ### Task 9: Flusso di installazione dall'interfaccia, aggiornamento e scheda d'invito
 
@@ -389,7 +389,7 @@
 - `pub fn install::peer_decision(current_version: &str, peer_exe: Option<&Path>, peer_version: Option<&str>) -> PeerDecision`, con `enum PeerDecision { Forward, AskUpdate }`. Si chiama prima di `acquire`: con `AskUpdate` compare un TaskDialog con i pulsanti "Aggiorna installazione" e "Apri la versione installata". Il primo esegue `install_from_ui` con le scelte attuali (IFEO e autostart come sono oggi); il secondo inoltra come oggi.
 - `pub struct InstallBanner` in `install_banner.rs`, con `layout(bounds, dpi) -> f32` (altezza occupata), `paint`, `mouse -> Response` e `set_offer(Offer)`. È una card a vetro in cima all'area della vista, con titolo "Installa RustTaskManager" o "Aggiorna installazione", tre righe con `toggle` (i default di `InstallChoice`) e i pulsanti Installa e Non ora. La vista si accorcia della sua altezza.
 
-- [ ] Scrivere i test:
+- [x] Scrivere i test:
   - `peer_decision_forwards_same_version`;
   - `peer_decision_asks_when_peer_is_older_installed_copy`;
   - `peer_decision_forwards_when_peer_is_not_installed_copy`;
@@ -397,13 +397,13 @@
   - `banner_reserves_height_only_with_offer`;
   - `banner_buttons_emit_install_and_dismiss` (Installa dà `Command::Install(choice)` con le levette modificate; Non ora dà `DismissInstallOffer`);
   - `dismiss_saves_current_version`.
-- [ ] Eseguire i test: falliscono.
-- [ ] Implementare il protocollo di uscita, `peer_decision` prima di `acquire` in `window.rs::run()`, `install_from_ui`, `uninstall_from_ui`, il banner e il calcolo di `offer(...)` all'avvio in `App`.
-- [ ] Nella sezione "Integrazione con Windows" delle Impostazioni, la riga `SettingId::Install` mostra lo stato ("Installato in …", "Non installato") e il pulsante adatto: Installa (con `InstallChoice::default()`), Aggiorna, Disinstalla.
-- [ ] Gestire `--uninstall` (UninstallString) in `window.rs::run()`: chiamare `uninstall_from_ui` con una finestra proprietaria nulla e uscire senza aprire la finestra principale.
-- [ ] Scrivere le stringhe IT e far produrre l'EN a Codex.
-- [ ] Eseguire i test del crate: verdi.
-- [ ] Commit: `Install, update and uninstall from the app with an invitation card`.
+- [x] Eseguire i test: falliscono.
+- [x] Implementare il protocollo di uscita, `peer_decision` prima di `acquire` in `window.rs::run()`, `install_from_ui`, `uninstall_from_ui`, il banner e il calcolo di `offer(...)` all'avvio in `App`.
+- [x] Nella sezione "Integrazione con Windows" delle Impostazioni, la riga `SettingId::Install` mostra lo stato ("Installato in …", "Non installato") e il pulsante adatto: Installa (con `InstallChoice::default()`), Aggiorna, Disinstalla.
+- [x] Gestire `--uninstall` (UninstallString) in `window.rs::run()`: chiamare `uninstall_from_ui` con una finestra proprietaria nulla e uscire senza aprire la finestra principale.
+- [x] Scrivere le stringhe IT e far produrre l'EN a Codex.
+- [x] Eseguire i test del crate: verdi.
+- [x] Commit: `Install, update and uninstall from the app with an invitation card`.
 
 ### Task 10: Le opzioni di integrazione puntano all'exe installato; Ripara
 
