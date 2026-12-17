@@ -57,7 +57,7 @@ use windows_sys::{
                 KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
                 SHGetKnownFolderPath, ShellExecuteExW,
             },
-            WindowsAndMessaging::SW_HIDE,
+            WindowsAndMessaging::{IDCANCEL, SW_HIDE},
         },
     },
     core::{GUID, PCWSTR},
@@ -150,6 +150,27 @@ pub fn normalize_exe_path(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The executable path named by a `Debugger` command line: the quoted path, or else the text
+/// up to the first `.exe` that ends the text or is followed by whitespace (so arguments after
+/// an unquoted path are dropped, as CreateProcess would read it). Text without `.exe` is
+/// returned whole.
+pub fn debugger_exe_text(command: &str) -> &str {
+    let text = command.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("");
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(".exe") {
+        let end = from + found + 4;
+        if lower[end..].chars().next().is_none_or(char::is_whitespace) {
+            return &text[..end];
+        }
+        from = end;
+    }
+    text
+}
+
 /// The quoted `Debugger` value for `exe` as NUL-terminated UTF-16, built from the
 /// wide path itself so no character is lost to a lossy conversion.
 pub fn debugger_value_wide(exe: &Path) -> Vec<u16> {
@@ -174,7 +195,9 @@ pub fn compare_debugger_value(value: Option<&DebuggerValue>, current_exe: &Path)
         return IfeoStatus::Disabled;
     };
     let current_norm = normalize_exe_path(&current_exe.display().to_string());
-    if !current_norm.is_empty() && normalize_exe_path(&value.expanded) == current_norm {
+    if !current_norm.is_empty()
+        && normalize_exe_path(debugger_exe_text(&value.expanded)) == current_norm
+    {
         IfeoStatus::EnabledByUs
     } else {
         IfeoStatus::EnabledByOther(value.raw.trim().to_owned())
@@ -195,7 +218,7 @@ pub fn status_for(
     if debugger_points_to_missing_rtm(value, exists) {
         return IfeoStatus::Broken(value.raw.trim().to_owned());
     }
-    let stored = normalize_exe_path(&value.expanded);
+    let stored = normalize_exe_path(debugger_exe_text(&value.expanded));
     let is_ours = ours.iter().any(|exe| {
         let exe = normalize_exe_path(&exe.display().to_string());
         !exe.is_empty() && exe == stored
@@ -657,12 +680,7 @@ fn apply_registry_change(mode: IfeoMode, force: bool) -> Result<(), u32> {
 /// Whether an existing `Debugger` value names an `rtm.exe` that no longer exists (a
 /// leftover of a deleted or moved install), which an install may safely replace.
 fn debugger_points_to_missing_rtm(value: &DebuggerValue, exists: impl Fn(&Path) -> bool) -> bool {
-    let text = value.expanded.trim();
-    let path = match text.strip_prefix('"') {
-        Some(rest) => rest.split('"').next().unwrap_or(""),
-        None => text,
-    };
-    let path = Path::new(path);
+    let path = Path::new(debugger_exe_text(&value.expanded));
     path.file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("rtm.exe"))
         && !exists(path)
@@ -988,22 +1006,88 @@ fn confirm_enable(owner: HWND, language: Language, other: Option<&str>) -> bool 
     }
 }
 
-/// Asks before replacing `other`, the Task Manager replacement another program set up.
-pub(super) fn confirm_replace_other(owner: HWND, language: Language, other: &str) -> bool {
+/// The answer to the question about another program's Task Manager replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceAnswer {
+    /// Replace it.
+    Replace,
+    /// Go on without replacing it (only offered when `allow_skip` is set).
+    Skip,
+    /// Esc, the close button or Cancel: stop altogether.
+    Cancel,
+}
+
+/// Asks before replacing `other`, the Task Manager replacement another program set up. With
+/// `allow_skip` a second button goes on without the replacement; closing the dialog or Esc
+/// is always [`ReplaceAnswer::Cancel`].
+pub(super) fn ask_replace_other(
+    owner: HWND,
+    language: Language,
+    other: &str,
+    allow_skip: bool,
+) -> ReplaceAnswer {
+    const REPLACE_ID: i32 = 1001;
+    const SKIP_ID: i32 = 1002;
     let body = format!(
         "{}\n{}\n\n{}",
         language.get(Key::IfeoOtherCurrent),
         other,
         language.get(Key::IfeoEnableBody),
     );
-    confirm_task_dialog(
-        owner,
-        language.get(Key::ReplaceTaskManager),
-        language.get(Key::IfeoOtherTitle),
-        &body,
-        language.get(Key::IfeoOverwriteButton),
-        true,
-    )
+    let title = wide(language.get(Key::ReplaceTaskManager));
+    let instruction = wide(language.get(Key::IfeoOtherTitle));
+    let content = wide(&body);
+    let replace = wide(language.get(Key::IfeoOverwriteButton));
+    let skip = wide(language.get(Key::InstallWithoutReplacingButton));
+    let mut buttons = vec![TASKDIALOG_BUTTON {
+        nButtonID: REPLACE_ID,
+        pszButtonText: replace.as_ptr(),
+    }];
+    if allow_skip {
+        buttons.push(TASKDIALOG_BUTTON {
+            nButtonID: SKIP_ID,
+            pszButtonText: skip.as_ptr(),
+        });
+    }
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON as TASKDIALOG_COMMON_BUTTON_FLAGS,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: IDCANCEL,
+        pfCallback: raise_if_ownerless(owner),
+        ..Default::default()
+    };
+    let mut pressed = 0i32;
+    // SAFETY: `config`, `buttons` and every wide string stay alive across the modal call.
+    let hr = unsafe { TaskDialogIndirect(&config, &mut pressed, null_mut(), null_mut()) };
+    match pressed {
+        REPLACE_ID if hr >= 0 => ReplaceAnswer::Replace,
+        SKIP_ID if hr >= 0 && allow_skip => ReplaceAnswer::Skip,
+        _ => ReplaceAnswer::Cancel,
+    }
+}
+
+/// Asks before replacing `other` (the switch's question: Replace or Cancel).
+pub(super) fn confirm_replace_other(owner: HWND, language: Language, other: &str) -> bool {
+    ask_replace_other(owner, language, other, false) == ReplaceAnswer::Replace
+}
+
+/// The install's question: replace, install without the replacement, or cancel the install.
+pub(super) fn ask_replace_for_install(
+    owner: HWND,
+    language: Language,
+    other: &str,
+) -> ReplaceAnswer {
+    ask_replace_other(owner, language, other, true)
 }
 
 fn show_unsafe_path_dialog(owner: HWND, language: Language, reason: UnsafePathReason) {
@@ -1376,6 +1460,48 @@ mod tests {
         );
         assert!(off.contains("DELETE"));
         assert!(off.contains("Debugger"));
+    }
+
+    #[test]
+    fn debugger_exe_text_drops_arguments_of_quoted_and_unquoted_forms() {
+        assert_eq!(debugger_exe_text(r#""C:\A B\rtm.exe""#), r"C:\A B\rtm.exe");
+        assert_eq!(
+            debugger_exe_text(r#""C:\A B\rtm.exe" --x"#),
+            r"C:\A B\rtm.exe"
+        );
+        assert_eq!(debugger_exe_text(r"C:\A B\rtm.exe"), r"C:\A B\rtm.exe");
+        assert_eq!(
+            debugger_exe_text(r"C:\A B\rtm.exe --x y"),
+            r"C:\A B\rtm.exe"
+        );
+        assert_eq!(debugger_exe_text(r"C:\A B\RTM.EXE  /y"), r"C:\A B\RTM.EXE");
+        assert_eq!(
+            debugger_exe_text(r"C:\a.exe.bak\b.exe -z"),
+            r"C:\a.exe.bak\b.exe"
+        );
+        assert_eq!(debugger_exe_text("  notepad  "), "notepad");
+    }
+
+    #[test]
+    fn unquoted_debugger_with_arguments_is_ours() {
+        let exe = Path::new(r"C:\Program Files\RustTaskManager\rtm.exe");
+        let value = DebuggerValue {
+            raw: r"C:\Program Files\RustTaskManager\rtm.exe --ifeo".into(),
+            expanded: r"C:\Program Files\RustTaskManager\rtm.exe --ifeo".into(),
+        };
+        assert_eq!(
+            compare_debugger_value(Some(&value), exe),
+            IfeoStatus::EnabledByUs
+        );
+        assert_eq!(
+            status_for(Some(&value), &[exe], |_| true),
+            IfeoStatus::EnabledByUs
+        );
+        // Stale: our exe name with arguments, but the file is gone.
+        assert!(matches!(
+            status_for(Some(&value), &[exe], |_| false),
+            IfeoStatus::Broken(_)
+        ));
     }
 
     #[test]

@@ -34,8 +34,8 @@ use windows::{
 use windows_sys::{
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
-            ERROR_SUCCESS, HWND,
+            ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_PATHNAME, ERROR_CANCELLED,
+            ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND,
         },
         Storage::FileSystem::{DELETE, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::Registry::{
@@ -227,14 +227,19 @@ pub fn peer_decision(
     peer_exe: Option<&Path>,
     peer_version: Option<&str>,
 ) -> PeerDecision {
-    let installed = install_dir().map(|dir| dir.join(EXE_NAME));
+    let dir = install_dir();
     let older = peer_version.is_none_or(|version| is_newer(current_version, version));
     match peer_exe {
-        Some(peer) if older && is_running_installed(peer, installed.as_deref()) => {
+        // The installed copy counts under the names an update gave it too (`rtm.old.exe`).
+        Some(peer) if older && peer_is_installed_copy(peer, dir.as_deref()) => {
             PeerDecision::AskUpdate
         }
         _ => PeerDecision::Forward,
     }
+}
+
+fn peer_is_installed_copy(peer: &Path, dir: Option<&Path>) -> bool {
+    dir.is_some_and(|dir| single_instance::is_install_dir_image(&peer.display().to_string(), dir))
 }
 
 /// What the install row of the Settings page offers. An installed copy whose version cannot
@@ -290,29 +295,38 @@ pub fn install_helper_arguments(choice: InstallChoice, force: bool) -> String {
 }
 
 /// The choice to install and whether the IFEO step may overwrite, once the live IFEO
-/// `status` is known. Another program's replacement is only overwritten when `confirm` (the
-/// question the switch asks too) says yes; otherwise the install goes on without the
-/// replacement. A value that cannot be read is left to the helper, which reports it.
+/// `status` is known. Another program's replacement is only overwritten when `ask` (the
+/// question the switch asks too) says to replace; "skip" installs without the replacement
+/// and "cancel" (Esc included) gives `None`: the whole install is called off. A value that
+/// cannot be read is left to the helper, which reports it.
 pub fn replacement_plan(
     choice: InstallChoice,
     status: Result<&ifeo::IfeoStatus, u32>,
-    confirm: impl FnOnce(&str) -> bool,
-) -> (InstallChoice, bool) {
+    ask: impl FnOnce(&str) -> ifeo::ReplaceAnswer,
+) -> Option<(InstallChoice, bool)> {
     match status {
-        Ok(ifeo::IfeoStatus::EnabledByOther(other)) if choice.replace_tm => {
-            if confirm(other) {
-                (choice, true)
-            } else {
-                (
-                    InstallChoice {
-                        replace_tm: false,
-                        ..choice
-                    },
-                    false,
-                )
-            }
-        }
-        _ => (choice, false),
+        Ok(ifeo::IfeoStatus::EnabledByOther(other)) if choice.replace_tm => match ask(other) {
+            ifeo::ReplaceAnswer::Replace => Some((choice, true)),
+            ifeo::ReplaceAnswer::Skip => Some((
+                InstallChoice {
+                    replace_tm: false,
+                    ..choice
+                },
+                false,
+            )),
+            ifeo::ReplaceAnswer::Cancel => None,
+        },
+        _ => Some((choice, false)),
+    }
+}
+
+/// The text of a failed IFEO change: another program that set the value meanwhile
+/// (`ERROR_ALREADY_EXISTS`) gets the plain "changed by someone else" message.
+fn ifeo_error_text(code: u32, language: Language) -> String {
+    if code == ERROR_ALREADY_EXISTS {
+        language.get(Key::IfeoChangedBody).to_owned()
+    } else {
+        format_win32_error(code)
     }
 }
 
@@ -595,6 +609,18 @@ fn is_removable_install_dir(dir: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case(FOLDER_NAME))
 }
 
+/// The file left for the delete-at-reboot fallback: the renamed exe, or the exe itself when
+/// it could not be moved aside (empty when there is nothing left to delete).
+fn removal_leftover(renamed: bool, exe: &Path, aside: PathBuf) -> PathBuf {
+    if renamed {
+        aside
+    } else if exe.exists() {
+        exe.to_path_buf()
+    } else {
+        PathBuf::new()
+    }
+}
+
 /// The running exe cannot be deleted, but it can be renamed: it moves to a unique name
 /// so a reinstall before the next restart is never hit by the reboot cleanup.
 fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
@@ -602,12 +628,7 @@ fn schedule_removal(dir: &Path, exe: &Path) -> Result<(), u32> {
         return Err(ERROR_BAD_PATHNAME);
     }
     let aside = dir.join(format!("rtm.uninstall.{}.exe", std::process::id()));
-    let leftover = if fs::rename(exe, &aside).is_ok() {
-        aside
-    } else {
-        // Nothing to move (already gone) or not movable: leave it to the retries.
-        PathBuf::new()
-    };
+    let leftover = removal_leftover(fs::rename(exe, &aside).is_ok(), exe, aside);
     // By absolute path, from the system folder: never a `cmd.exe` planted elsewhere, and
     // never the folder it deletes as its current directory.
     if let (Some(cmd), Some(system)) = (system_cmd(), system_dir()) {
@@ -907,10 +928,13 @@ pub fn install_from_ui(owner: HWND, language: Language, choice: InstallChoice) {
     } else {
         Ok(ifeo::IfeoStatus::Disabled)
     };
-    let (choice, force) =
+    let Some((choice, force)) =
         replacement_plan(choice, status.as_ref().map_err(|&code| code), |other| {
-            ifeo::confirm_replace_other(owner, language, other)
-        });
+            ifeo::ask_replace_for_install(owner, language, other)
+        })
+    else {
+        return;
+    };
     run_flow(owner, "rtm-install", work, move |owner_id| {
         install_flow(owner_id, language, choice, force);
     });
@@ -945,7 +969,7 @@ fn install_flow(owner_id: isize, language: Language, choice: InstallChoice, forc
     if let Some(code) = ifeo_failed {
         let text = language
             .get(Key::InstallIfeoFailed)
-            .replace("{error}", &format_win32_error(code));
+            .replace("{error}", &ifeo_error_text(code, language));
         report(owner_id, language, failed, &text);
     }
     let Some(installed) = installed_exe() else {
@@ -1305,21 +1329,26 @@ mod tests {
         // Yes: the helper may overwrite it.
         let plan = replacement_plan(wanted, Ok(&other), |text| {
             asked.push(text.to_owned());
-            true
+            ifeo::ReplaceAnswer::Replace
         });
-        assert_eq!(plan, (wanted, true));
+        assert_eq!(plan, Some((wanted, true)));
         assert_eq!(asked, [r"C:\Tools\procexp.exe"]);
         // No: install without the replacement.
-        let plan = replacement_plan(wanted, Ok(&other), |_| false);
+        let plan = replacement_plan(wanted, Ok(&other), |_| ifeo::ReplaceAnswer::Skip);
         assert_eq!(
             plan,
-            (
+            Some((
                 InstallChoice {
                     replace_tm: false,
                     ..wanted
                 },
                 false
-            )
+            ))
+        );
+        // Esc or close: nothing is installed.
+        assert_eq!(
+            replacement_plan(wanted, Ok(&other), |_| ifeo::ReplaceAnswer::Cancel),
+            None
         );
         // Nothing foreign, or nothing to replace: no question at all.
         for status in [
@@ -1328,14 +1357,14 @@ mod tests {
             ifeo::IfeoStatus::Broken(r"C:\Old\rtm.exe".into()),
         ] {
             let plan = replacement_plan(wanted, Ok(&status), |_| panic!("asked"));
-            assert_eq!(plan, (wanted, false));
+            assert_eq!(plan, Some((wanted, false)));
         }
         let plan = replacement_plan(wanted, Err(5), |_| panic!("asked"));
-        assert_eq!(plan, (wanted, false));
+        assert_eq!(plan, Some((wanted, false)));
         let plain = InstallChoice::UPDATE;
         assert_eq!(
             replacement_plan(plain, Ok(&other), |_| panic!("asked")),
-            (plain, false)
+            Some((plain, false))
         );
     }
 
@@ -1468,6 +1497,31 @@ mod tests {
         let shouted = PathBuf::from(peer.display().to_string().to_uppercase());
         assert_eq!(
             peer_decision("0.2.0", Some(&shouted), Some("0.1.0.0")),
+            PeerDecision::AskUpdate
+        );
+    }
+
+    #[test]
+    fn removal_leftover_falls_back_to_the_exe_itself() {
+        let aside = PathBuf::from(r"C:\x\rtm.uninstall.1.exe");
+        assert_eq!(
+            removal_leftover(true, Path::new(r"C:\x\rtm.exe"), aside.clone()),
+            aside
+        );
+        let here = std::env::current_exe().unwrap();
+        assert_eq!(removal_leftover(false, &here, aside.clone()), here);
+        assert!(
+            removal_leftover(false, Path::new(r"C:\does\not\exist.exe"), aside)
+                .as_os_str()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn peer_decision_asks_for_a_renamed_installed_copy() {
+        let renamed = install_dir().expect("Program Files").join("rtm.old.exe");
+        assert_eq!(
+            peer_decision("0.2.0", Some(&renamed), Some("0.1.0.0")),
             PeerDecision::AskUpdate
         );
     }

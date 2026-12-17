@@ -503,6 +503,7 @@ fn is_genuine_instance(hwnd: HWND) -> bool {
         .zip(std::env::current_exe().ok())
         .is_some_and(|(image, ours)| {
             is_genuine_image(&image, &ours.to_string_lossy(), install_dir.as_deref())
+                || has_rtm_identity(&image)
         })
         && same_user(process)
         && same_session(pid);
@@ -551,6 +552,59 @@ fn same_user(process: HANDLE) -> bool {
 pub fn same_image(a: &str, b: &str) -> bool {
     let (a, b) = (normalize_exe_path(a), normalize_exe_path(b));
     !a.is_empty() && a == b
+}
+
+/// Whether the exe at `path` carries the version resource of RustTaskManager
+/// (`OriginalFilename` `rtm.exe` and `ProductName` `RustTaskManager`), which identifies a
+/// portable copy saved under another name, such as `rtm (1).exe`. Like the file name check
+/// it is a sanity check, not authentication.
+fn has_rtm_identity(path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    fn field(buf: &[u8], name: &str) -> Option<String> {
+        let sub = wide(&format!(r"\StringFileInfo\040904B0\{name}"));
+        let mut ptr: *mut std::ffi::c_void = null_mut();
+        let mut len = 0u32;
+        // SAFETY: `buf` holds a version resource and `sub` is NUL-terminated; on success
+        // `ptr` points inside `buf` for `len` UTF-16 units.
+        let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
+        if ok == 0 || ptr.is_null() || len == 0 {
+            return None;
+        }
+        let start = (ptr as usize).checked_sub(buf.as_ptr() as usize)?;
+        let bytes = buf.get(start..start.checked_add(len as usize * 2)?)?;
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+    let wpath = wide(path);
+    let mut dummy = 0u32;
+    // SAFETY: `wpath` is NUL-terminated and `dummy` is writable.
+    let size = unsafe { GetFileVersionInfoSizeW(wpath.as_ptr(), &mut dummy) };
+    if size == 0 || size > 1 << 20 {
+        return false;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is writable for `size` bytes.
+    if unsafe { GetFileVersionInfoW(wpath.as_ptr(), 0, size, buf.as_mut_ptr().cast()) } == 0 {
+        return false;
+    }
+    identity_matches(
+        field(&buf, "OriginalFilename").as_deref(),
+        field(&buf, "ProductName").as_deref(),
+    )
+}
+
+/// The version resource strings of an RustTaskManager executable.
+fn identity_matches(original_filename: Option<&str>, product_name: Option<&str>) -> bool {
+    original_filename.is_some_and(|name| name.eq_ignore_ascii_case(IMAGE_FILE_NAME))
+        && product_name == Some("RustTaskManager")
 }
 
 /// Whether `peer` is an image of this program: the very same file, any copy of the
@@ -1127,6 +1181,21 @@ mod tests {
         assert!(!is_genuine_image(r"C:\Tools\rtm.exe.bak", ours, None));
         assert!(!is_genuine_image(r"C:\Tools\myrtm.exe", ours, None));
         assert!(!is_genuine_image("", "", None));
+    }
+
+    #[test]
+    fn version_resource_identifies_a_renamed_copy() {
+        assert!(identity_matches(Some("rtm.exe"), Some("RustTaskManager")));
+        assert!(identity_matches(Some("RTM.EXE"), Some("RustTaskManager")));
+        assert!(!identity_matches(Some("rtm.exe"), Some("Other")));
+        assert!(!identity_matches(
+            Some("notepad.exe"),
+            Some("RustTaskManager")
+        ));
+        assert!(!identity_matches(None, Some("RustTaskManager")));
+        assert!(!identity_matches(Some("rtm.exe"), None));
+        assert!(!has_rtm_identity(r"C:\Windows\notepad.exe"));
+        assert!(!has_rtm_identity(r"C:\does\not\exist.exe"));
     }
 
     #[test]

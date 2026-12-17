@@ -81,6 +81,7 @@ strings! {
     IfeoOtherTitle => ("Another program currently replaces Task Manager", "Un altro programma sostituisce già Gestione attività"),
     IfeoOtherCurrent => ("Current Task Manager replacement:", "Programma che sostituisce Gestione attività:"),
     IfeoOverwriteButton => ("Replace anyway", "Sostituisci comunque"),
+    InstallWithoutReplacingButton => ("Install without replacing", "Installa senza sostituire"),
     IfeoUnsafeTitle => ("Cannot replace Task Manager from this location", "Impossibile sostituire Gestione attività da questo percorso"),
     IfeoUnsafeTempBody => ("RustTaskManager is running from a temporary folder. Copy rtm.exe to a permanent folder (such as Program Files) before replacing Windows Task Manager.", "RustTaskManager è in esecuzione da una cartella temporanea. Copia rtm.exe in una cartella permanente, ad esempio Program Files, prima di sostituire Gestione attività di Windows."),
     IfeoUnsafeDebugBody => ("RustTaskManager is running from a debug build folder (target\\debug). Use a release build in a permanent folder before replacing Windows Task Manager.", "RustTaskManager è in esecuzione da una cartella di compilazione debug (target\\debug). Usa una compilazione release in una cartella permanente prima di sostituire Gestione attività di Windows."),
