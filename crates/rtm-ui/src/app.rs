@@ -59,7 +59,7 @@ mod phase4;
 #[path = "app_phase5a.rs"]
 mod phase5a;
 
-pub(crate) use phase5a::{RESULT as DETAILS_RESULT, vt_key_saved};
+pub(crate) use phase5a::{RESULT as DETAILS_RESULT, open_url, vt_key_saved};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingDialog {

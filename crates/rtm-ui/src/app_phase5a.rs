@@ -212,7 +212,7 @@ impl Mailbox {
 const REPOSITORY_URL: &str = "https://github.com/Franz-89/RustTaskManager";
 
 /// Opens a web page in the default browser (on a worker: the shell may be slow to answer).
-fn open_url(url: String) {
+pub(crate) fn open_url(url: String) {
     let _ = spawn("rtm-open-url", move || {
         let _com = crate::integration::ComGuard::init();
         let target: Vec<u16> = crate::strings::wide(&url);

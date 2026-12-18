@@ -99,6 +99,9 @@ impl std::fmt::Display for VtError {
 
 impl std::error::Error for VtError {}
 
+/// The VirusTotal sign-up page, where a user gets a free API key.
+pub const SIGNUP_URL: &str = "https://www.virustotal.com/gui/join-us";
+
 /// The VirusTotal page of a hash, for "open in browser".
 pub fn report_url(sha256_hex: &str) -> String {
     format!("https://www.virustotal.com/gui/file/{sha256_hex}")

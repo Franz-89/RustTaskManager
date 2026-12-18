@@ -19,8 +19,9 @@ Le firme del codice sono disattivate per scelta (nessun certificato per ora): gl
 
 1. Alza la versione in `Cargo.toml` (`[workspace.package] version`) e aggiorna `Cargo.lock` (`cargo check`).
 2. Aggiorna `CHANGELOG.md` con una sezione `## [X.Y.Z]` (oppure `## X.Y.Z`) che elenca le novità per gli utenti. Il file non esiste ancora: crealo alla prima release. Se la sezione manca, le note contengono solo l'elenco dei file da scaricare.
-3. Fai commit e push, poi crea e invia il tag: `git tag vX.Y.Z` e `git push origin vX.Y.Z`.
-4. La CI (`Release`) esegue i test, compila x64 e ARM64 e pubblica la release in questo repository come release normale (non bozza).
+3. Fai commit e push sul branch di lavoro, apri la pull request verso `main` e fai il merge.
+4. Al push su `main` la CI (`Release`) legge la versione in `Cargo.toml`: se il tag `vX.Y.Z` non esiste ancora, esegue i test, compila x64 e ARM64 e pubblica la release in questo repository come release normale (non bozza), creando il tag sul commit di merge. Se il tag esiste già (merge senza aumento di versione) non pubblica nulla e lo scrive nel riepilogo del run.
+   In alternativa si può ancora creare e inviare il tag a mano: `git tag vX.Y.Z` e `git push origin vX.Y.Z`.
 5. Prova manuale: `Actions`, `Release`, `Run workflow`, con la versione. Crea una **bozza** (con il tag `vX.Y.Z` sul commit selezionato), da rivedere e pubblicare a mano.
 6. Facoltativo, per winget: scarica gli zip e i `.sha256` in `target\package` e esegui `cargo xtask package --manifests-only --version X.Y.Z`, poi invia i manifest in `target\package\winget\X.Y.Z` a `microsoft/winget-pkgs` (vedi `packaging/winget/README.md`).
 

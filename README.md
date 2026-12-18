@@ -18,7 +18,7 @@ L'interfaccia è in italiano e ha cinque schede (`Ctrl+1` ... `Ctrl+5`, `Ctrl+Ta
   - `Generale`: percorso dell'immagine, riga di comando, cartella di lavoro, autore, versione, firma, impronta SHA-256, un avviso se il programma parte da un percorso insolito, ora di avvio, processo padre, utente e, se richiesto, il risultato di VirusTotal.
   - `Rete`: le connessioni TCP e UDP del processo (indirizzi, porte, stato); con i privilegi di amministratore anche i byte inviati e ricevuti al secondo per connessione (ETW).
   - `Moduli`: le DLL e il file eseguibile caricati (nome, percorso, indirizzo base, dimensione), con filtro e ordinamento per colonna. Per i processi che Windows non lascia leggere, il pannello propone `Riavvia come amministratore`.
-- `Controlla su VirusTotal` (menu contestuale): vedi la sezione Privacy. È disponibile solo dopo aver salvato la propria chiave da `VirusTotal…` nel menu ⋯.
+- `Controlla su VirusTotal` (menu contestuale): vedi la sezione Privacy. È disponibile solo dopo aver salvato la propria chiave da `VirusTotal…` nel menu ⋯. Per ottenere una chiave, `Ottieni una chiave gratuita…` nella stessa finestra apre la pagina di registrazione di VirusTotal: dopo aver effettuato l'accesso, trovi la chiave sotto `API key` nel menu con il tuo nome in alto a destra.
 - Menu `Utenti` con le sessioni di Windows (`Disconnetti`, `Disconnetti utente`).
 - `Ricorda per questo programma…`: salva priorità, affinità e modalità efficienza come regola, applicata ogni volta che il programma si avvia mentre RustTaskManager è in esecuzione. Le regole si gestiscono da `Regole…`.
 
