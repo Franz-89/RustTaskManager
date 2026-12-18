@@ -23,7 +23,7 @@
 - `target/release/rtm.exe` resta sotto i 3 MB.
 - Ogni nuova `Key` va in `strings.rs` (inglese e italiano) e negli 8 file `strings/*.rs`, nello stesso ordine. Le traduzioni le fa Codex (task 7).
 - Prima di ogni commit: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`.
-- Modifica rispetto allo spec: il processo non elevato non può cancellare file in Program Files, quindi `rtm.exe.old` lo elimina l'helper (al riavvio di Windows con `schedule_delete_at_reboot`, e all'inizio dell'aggiornamento successivo).
+- Modifica rispetto allo spec: il processo non elevato non può cancellare file in Program Files, quindi il vecchio exe lo elimina l'helper (nella revisione finale il nome è diventato `rtm.old.exe`, quello già usato dall'installazione, al posto di `rtm.exe.old`) (al riavvio di Windows con `schedule_delete_at_reboot`, e all'inizio dell'aggiornamento successivo).
 
 ## Punti da controllare in revisione
 
