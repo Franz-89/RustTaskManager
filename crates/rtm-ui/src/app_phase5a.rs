@@ -177,6 +177,8 @@ struct UpdateState {
     enabled: bool,
     /// Unix time of the last check (0 = never).
     last_check: u64,
+    /// Version already announced with a tray balloon notification (empty = none).
+    notified: String,
     busy: bool,
     /// A newer release: the status text, the page that shows it and its version.
     available: Option<(String, String, String)>,
@@ -191,6 +193,10 @@ struct UpdateState {
 
 fn should_start_install(state: &UpdateState) -> bool {
     state.available.is_some() && !state.installing
+}
+
+fn should_announce(installed: bool, version: &str, notified: &str) -> bool {
+    installed && !version.is_empty() && version != notified
 }
 
 fn format_update_note(
@@ -414,6 +420,10 @@ impl State {
         self.update.last_check
     }
 
+    pub fn update_notified(&self) -> &str {
+        &self.update.notified
+    }
+
     fn entry(&mut self, key: ProcessKey) -> &mut Entry {
         if let Some(index) = self.entries.iter().position(|(k, _)| *k == key) {
             // Most recently used last.
@@ -531,9 +541,10 @@ impl App {
     }
 
     /// Restores the update setting read from the settings file.
-    pub(super) fn p5_init_updates(&mut self, enabled: bool, last_check: u64) {
+    pub(super) fn p5_init_updates(&mut self, enabled: bool, last_check: u64, notified: String) {
         self.p5.update.enabled = enabled;
         self.p5.update.last_check = last_check;
+        self.p5.update.notified = notified;
         self.p5_update_tick();
     }
 
@@ -610,7 +621,23 @@ impl App {
                     self.p5.update.installing,
                     self.p5.update.failed,
                 );
+                let announce = should_announce(
+                    self.running_installed,
+                    &release.version,
+                    &self.p5.update.notified,
+                );
+                let version = release.version.clone();
                 self.p5.update.available = Some((note, release.url, release.version));
+                if announce && let Some(tray) = &mut self.tray {
+                    let title = self
+                        .language
+                        .get(Key::UpdateBalloonTitle)
+                        .replace("{version}", &version);
+                    let body = self.language.get(Key::UpdateBalloonBody);
+                    tray.show_balloon(&title, body);
+                    self.p5.update.notified = version;
+                    self.schedule_save();
+                }
                 // The row shows the release by itself (see `settings_feedback`).
                 None
             }
@@ -1667,5 +1694,15 @@ mod tests {
                 .get(Key::UpdateAvailable)
                 .replace("{version}", "0.4.0")
         );
+    }
+
+    #[test]
+    fn announces_each_version_once() {
+        assert!(should_announce(true, "0.4.0", ""));
+        assert!(!should_announce(true, "0.4.0", "0.4.0"));
+        assert!(should_announce(true, "0.5.0", "0.4.0"));
+        assert!(!should_announce(false, "0.4.0", ""));
+        assert!(!should_announce(false, "0.5.0", "0.4.0"));
+        assert!(!should_announce(true, "", ""));
     }
 }

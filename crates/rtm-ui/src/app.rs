@@ -181,8 +181,11 @@ impl App {
         language: Language,
         theme: Theme,
     ) -> Result<Self> {
-        let (check_updates, last_update_check) =
-            (settings.check_updates, settings.last_update_check);
+        let (check_updates, last_update_check, update_notified) = (
+            settings.check_updates,
+            settings.last_update_check,
+            settings.update_notified,
+        );
         let compact_mode = settings.compact_mode;
         let always_on_top = settings.always_on_top;
         let minimize_to_tray = settings.minimize_to_tray;
@@ -325,7 +328,7 @@ impl App {
         app.update_sampling();
         app.p4_read_sessions();
         app.begin_impact_check(args.tray);
-        app.p5_init_updates(check_updates, last_update_check);
+        app.p5_init_updates(check_updates, last_update_check, update_notified);
         if args.updated {
             let text = language
                 .get(Key::UpdateDone)
@@ -934,6 +937,7 @@ impl App {
             details_height: self.processes.pane.height().round() as u16,
             check_updates: self.p5.check_updates(),
             last_update_check: self.p5.last_update_check(),
+            update_notified: self.p5.update_notified().to_owned(),
             install_prompt_dismissed: self.install_dismissed.clone(),
         };
         if let Err(error) = settings.save() {
@@ -978,6 +982,12 @@ impl App {
             self.sampler.sample_now();
         }
         self.request_paint();
+    }
+
+    pub fn balloon_clicked(&mut self) {
+        if self.p5.update_known() && self.running_installed {
+            self.execute(Command::InstallUpdate);
+        }
     }
 
     pub fn on_forwarded_select(&mut self, key: rtm_core::model::ProcessKey) {

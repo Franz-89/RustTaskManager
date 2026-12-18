@@ -78,6 +78,7 @@ const MAX_SEARCH: usize = 1024;
 const MAX_DROPPED: usize = 32;
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 thread_local! {
     static WINDOW_THEME: Cell<Option<Theme>> = const { Cell::new(None) };
@@ -773,6 +774,9 @@ extern "system" fn window_proc(
             match event {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
                     with_app(hwnd, App::restore_from_tray);
+                }
+                NIN_BALLOONUSERCLICK => {
+                    with_app(hwnd, App::balloon_clicked);
                 }
                 WM_CONTEXTMENU => {
                     post(hwnd, SHOW_TRAY_MENU);

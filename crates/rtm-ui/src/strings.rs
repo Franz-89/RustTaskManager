@@ -450,6 +450,8 @@ strings! {
     UpdateErrorVersion => ("A newer release appeared in the meantime. Check for updates again.", "Nel frattempo è uscita un'altra versione. Controlla di nuovo gli aggiornamenti."),
     UpdateErrorReplace => ("The program file could not be replaced. The current version is still installed.", "Non è stato possibile sostituire il file del programma. La versione attuale è ancora installata."),
     UpdateErrorOther => ("Unexpected error (code {error}).", "Errore imprevisto (codice {error})."),
+    UpdateBalloonTitle => ("RustTaskManager {version} is available", "È disponibile RustTaskManager {version}"),
+    UpdateBalloonBody => ("Click here to update.", "Fai clic qui per aggiornare."),
     // Review fixes
     SvcNotRestarted => ("The service restarted, but these dependent services could not be started again:", "Il servizio è stato riavviato, ma non è stato possibile riavviare questi servizi dipendenti:"),
     VtRemoveFailed => ("Could not remove the key: {error}", "Impossibile rimuovere la chiave: {error}"),

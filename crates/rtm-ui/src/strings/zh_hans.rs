@@ -729,6 +729,8 @@ pub(super) static TABLE: super::Table = super::table(&[
         "The program file could not be replaced. The current version is still installed.",
     ),
     (UpdateErrorOther, "Unexpected error (code {error})."),
+    (UpdateBalloonTitle, "RustTaskManager {version} is available"),
+    (UpdateBalloonBody, "Click here to update."),
     (
         SvcNotRestarted,
         "服务已重新启动，但无法再次启动以下依赖服务：",
