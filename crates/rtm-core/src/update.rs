@@ -1,14 +1,17 @@
-//! Opt-in update check: one `GET` of the latest GitHub release of this project.
+//! Opt-in update check and verified executable download from GitHub releases.
 //!
-//! The request goes to `api.github.com` only, with a generic `User-Agent`
-//! (`RustTaskManager/<version>`) and no other identifying data. Nothing is downloaded or
-//! installed: the answer is compared with the running version, and the caller shows a link to
-//! the release page. Releases are published in this (public) source repository. While it has no
-//! release, GitHub answers 404, reported as [`UpdateError::NotAvailable`].
+//! The release check sends one `GET` to `api.github.com`, with a generic `User-Agent`
+//! (`RustTaskManager/<version>`) and no other identifying data. Checks never download
+//! binaries: only the executable is downloaded, and only on request of the update helper.
+//! Releases are published in this (public) source repository. While it has no release,
+//! GitHub answers 404, reported as [`UpdateError::NotAvailable`].
 
 use std::{fmt, io};
 
-use crate::{net::http_get, security::json::Json};
+use crate::{
+    net::http_get,
+    security::{json::Json, sha256_bytes},
+};
 
 /// The repository that hosts the releases. Change the name here only.
 macro_rules! releases_repo {
@@ -26,6 +29,23 @@ pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const MAX_BODY: usize = 1024 * 1024;
 /// The only place a release link may point to.
 const URL_PREFIX: &str = concat!("https://github.com/", releases_repo!(), "/");
+/// The only prefix accepted for release asset downloads.
+pub const DOWNLOAD_PREFIX: &str = concat!(
+    "https://github.com/",
+    releases_repo!(),
+    "/releases/download/"
+);
+/// Maximum size of a downloaded executable (16 MiB).
+pub const MAX_EXE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A downloadable file attached to a GitHub release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<[u8; 32]>,
+}
 
 /// The latest published release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +54,8 @@ pub struct Release {
     pub version: String,
     /// The release page (`html_url`), always under the releases repository.
     pub url: String,
+    /// Attached release assets.
+    pub assets: Vec<Asset>,
 }
 
 /// The result of a successful check.
@@ -54,6 +76,12 @@ pub enum UpdateError {
     Network(io::Error),
     /// The answer was not a release document.
     BadResponse(String),
+    /// No verified executable asset matches this build's architecture.
+    NoAsset,
+    /// The downloaded executable's SHA-256 does not match the release metadata.
+    DigestMismatch,
+    /// The latest published version no longer matches the version the user accepted.
+    VersionChanged(String),
 }
 
 impl fmt::Display for UpdateError {
@@ -63,6 +91,11 @@ impl fmt::Display for UpdateError {
             Self::Status(code) => write!(f, "HTTP status {code}"),
             Self::Network(error) => write!(f, "{error}"),
             Self::BadResponse(reason) => write!(f, "unexpected answer: {reason}"),
+            Self::NoAsset => f.write_str("no verified executable asset for this architecture"),
+            Self::DigestMismatch => {
+                f.write_str("downloaded file digest does not match release metadata")
+            }
+            Self::VersionChanged(version) => write!(f, "latest release changed to {version}"),
         }
     }
 }
@@ -89,7 +122,110 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
     a > b
 }
 
-/// Reads `tag_name` and `html_url` from the release document.
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_sha256_digest(text: &str) -> Option<[u8; 32]> {
+    let hex = text.strip_prefix("sha256:")?;
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() || pairs.len() != 32 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *slot = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+    }
+    Some(out)
+}
+
+fn parse_assets(json: &Json) -> Vec<Asset> {
+    let Some(Json::Array(items)) = json.get("assets") else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Json::as_str)?;
+            let url = item.get("browser_download_url").and_then(Json::as_str)?;
+            let size = item.get("size").and_then(Json::as_u64)?;
+            let sha256 = item
+                .get("digest")
+                .and_then(Json::as_str)
+                .and_then(parse_sha256_digest);
+            Some(Asset {
+                name: name.to_owned(),
+                url: url.to_owned(),
+                size,
+                sha256,
+            })
+        })
+        .collect()
+}
+
+/// Architecture tag used in release asset names (`"arm64"` or `"x64"`).
+pub fn current_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+/// Expected executable asset name for a release version (without leading `v`) and architecture.
+pub fn exe_asset_name(version: &str, arch: &str) -> String {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    format!("RustTaskManager-{version}-{arch}.exe")
+}
+
+fn is_valid_download_url(url: &str) -> bool {
+    url.starts_with(DOWNLOAD_PREFIX) && !url.chars().any(|c| c.is_control() || c == ' ')
+}
+
+/// Selects the verified executable asset for `arch` from `release`.
+pub fn exe_asset<'a>(release: &'a Release, arch: &str) -> Result<&'a Asset, UpdateError> {
+    let expected = exe_asset_name(&release.version, arch);
+    release
+        .assets
+        .iter()
+        .find(|asset| {
+            asset.name == expected
+                && is_valid_download_url(&asset.url)
+                && asset.sha256.is_some()
+                && asset.size <= MAX_EXE_BYTES as u64
+        })
+        .ok_or(UpdateError::NoAsset)
+}
+
+/// Verifies that downloaded executable bytes match `expected` SHA-256 and start with `MZ`.
+pub fn verify_exe(bytes: &[u8], expected: &[u8; 32]) -> Result<(), UpdateError> {
+    if sha256_bytes(bytes) != *expected {
+        return Err(UpdateError::DigestMismatch);
+    }
+    if !bytes.starts_with(b"MZ") {
+        return Err(UpdateError::BadResponse(
+            "downloaded asset is not a Windows executable".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn split_https_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let slash = rest.find('/')?;
+    let (host, path) = rest.split_at(slash);
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// Reads `tag_name`, `html_url`, and `assets` from the release document.
 pub fn parse_release(body: &str) -> Result<Release, UpdateError> {
     let json = Json::parse(body).map_err(UpdateError::BadResponse)?;
     let tag = json
@@ -107,21 +243,27 @@ pub fn parse_release(body: &str) -> Result<Release, UpdateError> {
     if parse_version(&version).is_none() {
         return Err(UpdateError::BadResponse("unexpected tag_name".into()));
     }
+    let assets = parse_assets(&json);
     Ok(Release {
         version,
         url: url.to_owned(),
+        assets,
     })
 }
 
-/// Turns an HTTP answer into the outcome for the running `current` version.
-pub fn evaluate(status: u16, body: &[u8], current: &str) -> Result<Outcome, UpdateError> {
+fn parse_response(status: u16, body: &[u8]) -> Result<Release, UpdateError> {
     match status {
         200 => {}
         404 => return Err(UpdateError::NotAvailable),
         other => return Err(UpdateError::Status(other)),
     }
     let text = std::str::from_utf8(body).map_err(|e| UpdateError::BadResponse(e.to_string()))?;
-    let release = parse_release(text)?;
+    parse_release(text)
+}
+
+/// Turns an HTTP answer into the outcome for the running `current` version.
+pub fn evaluate(status: u16, body: &[u8], current: &str) -> Result<Outcome, UpdateError> {
+    let release = parse_response(status, body)?;
     Ok(if is_newer(&release.version, current) {
         Outcome::Newer(release)
     } else {
@@ -129,8 +271,8 @@ pub fn evaluate(status: u16, body: &[u8], current: &str) -> Result<Outcome, Upda
     })
 }
 
-/// Performs the request (blocking; call it on a worker thread).
-pub fn check(current: &str) -> Result<Outcome, UpdateError> {
+/// Fetches the latest published release document (blocking; call it on a worker thread).
+pub fn fetch_latest(current: &str) -> Result<Release, UpdateError> {
     let agent = format!("RustTaskManager/{current}");
     let (status, body) = http_get(
         HOST,
@@ -140,7 +282,35 @@ pub fn check(current: &str) -> Result<Outcome, UpdateError> {
         MAX_BODY,
     )
     .map_err(UpdateError::Network)?;
-    evaluate(status, &body, current)
+    parse_response(status, &body)
+}
+
+/// Performs the request (blocking; call it on a worker thread).
+pub fn check(current: &str) -> Result<Outcome, UpdateError> {
+    let release = fetch_latest(current)?;
+    Ok(if is_newer(&release.version, current) {
+        Outcome::Newer(release)
+    } else {
+        Outcome::UpToDate
+    })
+}
+
+/// Downloads and verifies an executable asset in memory (blocking; call it on a worker thread).
+pub fn download_exe(asset: &Asset, current: &str) -> Result<Vec<u8>, UpdateError> {
+    let expected = asset.sha256.ok_or(UpdateError::NoAsset)?;
+    if !is_valid_download_url(&asset.url) || asset.size > MAX_EXE_BYTES as u64 {
+        return Err(UpdateError::NoAsset);
+    }
+    let (host, path) = split_https_url(&asset.url)
+        .ok_or_else(|| UpdateError::BadResponse("invalid download URL".into()))?;
+    let agent = format!("RustTaskManager/{current}");
+    let (status, body) =
+        http_get(host, path, &agent, &[], MAX_EXE_BYTES).map_err(UpdateError::Network)?;
+    if status != 200 {
+        return Err(UpdateError::Status(status));
+    }
+    verify_exe(&body, &expected)?;
+    Ok(body)
 }
 
 /// Whether the daily check is due, given the Unix time of the last one (0 = never).
@@ -157,7 +327,16 @@ mod tests {
     const SAMPLE: &str = r#"{"url":"https://api.github.com/repos/Franz-89/RustTaskManager/releases/1",
         "html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0",
         "tag_name":"v1.2.0","name":"1.2.0","draft":false,"prerelease":false,
-        "assets":[{"name":"RustTaskManager-1.2.0-x64.zip","size":123}]}"#;
+        "assets":[
+            {"name":"RustTaskManager-1.2.0-x64.zip","size":123},
+            {"name":"RustTaskManager-1.2.0-x64.exe",
+             "browser_download_url":"https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-x64.exe",
+             "size":2048000,
+             "digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+            {"name":"RustTaskManager-1.2.0-arm64.exe",
+             "browser_download_url":"https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-arm64.exe",
+             "size":2048000}
+        ]}"#;
 
     #[test]
     fn parses_versions() {
@@ -246,6 +425,110 @@ mod tests {
             Err(UpdateError::Status(403))
         ));
         assert!(evaluate(200, &[0xff, 0xfe], "1.0.0").is_err());
+    }
+
+    #[test]
+    fn parses_assets_with_digest() {
+        let release = parse_release(SAMPLE).unwrap();
+        let expected: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+            0x89, 0xab, 0xcd, 0xef,
+        ];
+        let x64 = release
+            .assets
+            .iter()
+            .find(|a| a.name == "RustTaskManager-1.2.0-x64.exe")
+            .expect("x64 asset present");
+        assert_eq!(x64.sha256, Some(expected));
+        assert_eq!(x64.size, 2_048_000);
+        assert!(x64.url.starts_with(DOWNLOAD_PREFIX));
+
+        let arm64 = release
+            .assets
+            .iter()
+            .find(|a| a.name == "RustTaskManager-1.2.0-arm64.exe")
+            .expect("arm64 asset present");
+        assert_eq!(arm64.sha256, None);
+    }
+
+    #[test]
+    fn exe_asset_name_matches_packaging() {
+        assert_eq!(
+            exe_asset_name("0.4.0", "arm64"),
+            "RustTaskManager-0.4.0-arm64.exe"
+        );
+        assert_eq!(
+            exe_asset_name("1.2.0", "x64"),
+            "RustTaskManager-1.2.0-x64.exe"
+        );
+    }
+
+    #[test]
+    fn picks_the_exe_for_the_arch() {
+        let release = parse_release(SAMPLE).unwrap();
+        let x64 = exe_asset(&release, "x64").unwrap();
+        assert_eq!(x64.name, "RustTaskManager-1.2.0-x64.exe");
+        assert!(matches!(
+            exe_asset(&release, "arm64"),
+            Err(UpdateError::NoAsset)
+        ));
+    }
+
+    #[test]
+    fn rejects_foreign_or_oversized_assets() {
+        let valid_digest =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid_url = "https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-x64.exe";
+        let cases = [
+            // Foreign repository URL.
+            (
+                "https://github.com/Evil/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-x64.exe",
+                1024_u64,
+                valid_digest,
+            ),
+            // Malformed digest (wrong length / non-hex).
+            (valid_url, 1024_u64, "sha256:xyz"),
+            // Wrong algorithm prefix.
+            (
+                valid_url,
+                1024_u64,
+                "md5:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            // Oversized asset.
+            (valid_url, MAX_EXE_BYTES as u64 + 1, valid_digest),
+        ];
+        for (url, size, digest) in cases {
+            let doc = format!(
+                r#"{{"tag_name":"v1.2.0","html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0","assets":[{{"name":"RustTaskManager-1.2.0-x64.exe","browser_download_url":"{url}","size":{size},"digest":"{digest}"}}]}}"#
+            );
+            let release = parse_release(&doc).unwrap();
+            assert!(
+                matches!(exe_asset(&release, "x64"), Err(UpdateError::NoAsset)),
+                "expected NoAsset for url={url}, size={size}, digest={digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_downloaded_bytes() {
+        let valid = b"MZ..";
+        let digest = sha256_bytes(valid);
+        assert!(verify_exe(valid, &digest).is_ok());
+
+        let mut wrong = digest;
+        wrong[0] ^= 0xff;
+        assert!(matches!(
+            verify_exe(valid, &wrong),
+            Err(UpdateError::DigestMismatch)
+        ));
+
+        let not_mz = b"PK..";
+        let not_mz_digest = sha256_bytes(not_mz);
+        assert!(matches!(
+            verify_exe(not_mz, &not_mz_digest),
+            Err(UpdateError::BadResponse(_))
+        ));
     }
 
     #[test]
