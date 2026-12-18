@@ -1,11 +1,17 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds both architectures, runs the tests on x64, packages
-# the portable zips and publishes a release in this repository with the built-in
-# GITHUB_TOKEN (no extra secret). A manual run (workflow_dispatch) creates a DRAFT.
+# Builds both architectures, runs the tests on x64, packages the portable zips and publishes
+# a release in this repository with the built-in GITHUB_TOKEN (no extra secret). It starts:
+# - on every push to main (a merged pull request): it releases the version in Cargo.toml
+#   only if its tag v<version> does not exist yet, so a merge without a version bump
+#   releases nothing;
+# - when a tag such as v0.1.0 is pushed;
+# - by hand (workflow_dispatch), which creates a DRAFT.
 # See docs/release.md.
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -23,8 +29,52 @@ permissions:
   contents: read
 
 jobs:
+  decide:
+    name: Decide what to release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
+      mode: ${{ steps.decide.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Work out the tag and whether to release
+        id: decide
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          cargo=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$cargo" ]; then echo "::error::no version found in Cargo.toml"; exit 1; fi
+          release=true
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            mode=draft
+            tag="v${INPUT_VERSION#v}"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            mode=tag
+            tag="$GITHUB_REF_NAME"
+          else
+            mode=main
+            tag="v$cargo"
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then
+              release=false
+              echo "$tag is already released: nothing to do. Raise the version in Cargo.toml to release." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "release=$release mode=$mode tag=$tag"
+          {
+            echo "release=$release"
+            echo "mode=$mode"
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+          } >> "$GITHUB_OUTPUT"
+
   test:
     name: Tests (x64)
+    needs: decide
+    if: needs.decide.outputs.release == 'true'
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -38,7 +88,7 @@ jobs:
 
   package:
     name: Package (${{ matrix.arch }})
-    needs: test
+    needs: [decide, test]
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -63,10 +113,9 @@ jobs:
         id: meta
         shell: pwsh
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.decide.outputs.version }}
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME } else { $version = $env:INPUT_VERSION }
-          $version = $version -replace '^v', ''
+          $version = $env:VERSION
           if ($version -notmatch '^[0-9][0-9A-Za-z.+-]*$') { throw "invalid version '$version'" }
           # The binary reports CARGO_PKG_VERSION (About, update check): it must match the tag.
           $cargo = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -142,7 +191,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: package
+    needs: [decide, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Only this job writes to the repository (it creates the release).
@@ -162,10 +211,9 @@ jobs:
       # come from the changelog only, not from pull request titles.
       - name: Write the release notes
         env:
-          INPUT_VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.decide.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tag="$GITHUB_REF_NAME"; else tag="v${INPUT_VERSION#v}"; fi
-          version="${tag#v}"
+          version="$VERSION"
           {
             if [ -f CHANGELOG.md ]; then
               awk -v v="$version" '
@@ -192,18 +240,19 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          MODE: ${{ needs.decide.outputs.mode }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tag="$GITHUB_REF_NAME"
+          tag="$TAG"
+          draft=""
+          if [ "$MODE" = "tag" ]; then
             # The tag was pushed: the release must use it as it is.
             target="--verify-tag"
-            draft=""
           else
-            tag="v${INPUT_VERSION#v}"
-            # The tag does not exist yet: create it on the selected commit.
+            # The tag does not exist yet: create it on this commit. A tag created with
+            # GITHUB_TOKEN does not start this workflow again.
             target="--target $GITHUB_SHA"
-            draft="--draft"
+            if [ "$MODE" = "draft" ]; then draft="--draft"; fi
           fi
           ls -l dist
           gh release create "$tag" dist/*.zip dist/*.sha256 \
