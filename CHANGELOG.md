@@ -4,6 +4,16 @@ The section of each version becomes the notes of its release on GitHub.
 
 ## [Unreleased]
 
+### Changed
+- `Check now` answers on its own row in Settings: checking, up to date, or the error. When a newer release exists the row says so and the button becomes `Download…`, which opens the release page. `Check now` in the ⋯ menu opens Settings at that row.
+- Errors when saving or removing the VirusTotal key appear on the VirusTotal row in Settings, or in a dialog when Settings is not open. Checking a file on VirusTotal without a key opens the key dialog.
+- Export errors appear in a dialog instead of the status bar.
+- In Settings, status texts are right-aligned with the buttons and toggles.
+- Removed the `Accent color` and `Version` rows from Settings: the first offered nothing to choose, and the update check already shows the version.
+
+### Fixed
+- Scrolling Settings to the end now selects `About` in the navigation.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

@@ -1276,13 +1276,14 @@ impl Graphics {
         );
     }
 
-    /// A title with an optional wrapped description. Returns the free rectangle on the right
-    /// for the row's control.
+    /// A title with an optional wrapped description, in `description_color` or the secondary
+    /// text colour. Returns the free rectangle on the right for the row's control.
     pub fn setting_row(
         &mut self,
         rect: Rect,
         title: &str,
         description: Option<&str>,
+        description_color: Option<Color>,
         hover: bool,
     ) -> Result<Rect> {
         let t = self.material.theme();
@@ -1325,7 +1326,7 @@ impl Graphics {
                 line,
                 Rect::new(left, y, left + text_width, y + SETTING_LINE),
                 TextStyle::Body,
-                t.secondary,
+                description_color.unwrap_or(t.secondary),
             )?;
         }
         Ok(control)
