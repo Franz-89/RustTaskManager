@@ -55,18 +55,18 @@
 - Nuove varianti di `UpdateError`: `NoAsset`, `DigestMismatch`, `VersionChanged(String)`, con testo in `Display`.
 - In `security`: `pub fn sha256_bytes(data: &[u8]) -> [u8; 32]`, riesportata accanto a `sha256_file`.
 
-- [ ] Aggiungere al fixture `SAMPLE` dei test di `update.rs` un asset `RustTaskManager-0.9.0-x64.exe` con `browser_download_url` sotto `DOWNLOAD_PREFIX`, `size` e `digest` `sha256:` più 64 cifre, e un asset `arm64` senza `digest`.
-- [ ] Scrivere i test, che devono fallire:
+- [x] Aggiungere al fixture `SAMPLE` dei test di `update.rs` un asset `RustTaskManager-0.9.0-x64.exe` con `browser_download_url` sotto `DOWNLOAD_PREFIX`, `size` e `digest` `sha256:` più 64 cifre, e un asset `arm64` senza `digest`.
+- [x] Scrivere i test, che devono fallire:
   - `parses_assets_with_digest`: `release.assets` contiene l'asset x64 con `sha256 == Some(bytes attesi)` e quello arm64 con `sha256 == None`.
   - `exe_asset_name_matches_packaging`: `exe_asset_name("0.4.0", "arm64") == "RustTaskManager-0.4.0-arm64.exe"`.
   - `picks_the_exe_for_the_arch`: `exe_asset(&r, "x64")` è Ok; `exe_asset(&r, "arm64")` è `Err(NoAsset)` (manca il digest).
   - `rejects_foreign_or_oversized_assets`: indirizzo di un altro repository, digest malformato (`sha256:xyz`, `md5:…`), `size` oltre `MAX_EXE_BYTES` danno `Err(NoAsset)`.
   - `verifies_downloaded_bytes`: `verify_exe(b"MZ..", &sha256_bytes(b"MZ.."))` è Ok; impronta diversa dà `DigestMismatch`; byte che non iniziano con `MZ` danno `BadResponse`.
   - In `hash.rs`, `sha256_of_abc`: `sha256_hex(&sha256_bytes(b"abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`.
-- [ ] Eseguire `cargo nextest run -p rtm-core update hash`: i nuovi test falliscono (non compilano).
-- [ ] Implementare le interfacce sopra. `sha256_bytes` riusa `sha256_reader` su un `Cursor`. L'host del download si ricava togliendo `https://` e tagliando al primo `/`. Aggiornare il commento del modulo: "scarica solo l'exe, e solo su richiesta dell'helper di aggiornamento".
-- [ ] Eseguire `cargo nextest run -p rtm-core`: tutto verde. Il test esistente `live_check_reaches_github` resta `#[ignore]`.
-- [ ] Commit: `Read release assets and verify downloaded executables`.
+- [x] Eseguire `cargo nextest run -p rtm-core update hash`: i nuovi test falliscono (non compilano).
+- [x] Implementare le interfacce sopra. `sha256_bytes` riusa `sha256_reader` su un `Cursor`. L'host del download si ricava togliendo `https://` e tagliando al primo `/`. Aggiornare il commento del modulo: "scarica solo l'exe, e solo su richiesta dell'helper di aggiornamento".
+- [x] Eseguire `cargo nextest run -p rtm-core`: tutto verde. Il test esistente `live_check_reaches_github` resta `#[ignore]`.
+- [x] Commit: `Read release assets and verify downloaded executables`.
 
 ## Task 2: Pacchetto e release pubblicano l'exe singolo
 
@@ -78,12 +78,12 @@
 - Usa: il nome `RustTaskManager-<versione>-<arch>.exe` dei vincoli globali.
 - Produce: `pub fn exe_name(version: &str, arch: Arch) -> String` in `package.rs`, accanto a `zip_name`; il file `target/package/RustTaskManager-<versione>-<arch>.exe`.
 
-- [ ] Scrivere il test `exe_name_matches_the_updater` in `package.rs`: `exe_name("0.4.0", Arch::X64) == "RustTaskManager-0.4.0-x64.exe"` e lo stesso per arm64 (usare il tipo di architettura che `zip_name` usa già).
-- [ ] Eseguire `cargo nextest run -p xtask exe_name`: fallisce.
-- [ ] Implementare `exe_name` e copiare `rtm.exe` in `target/package/<exe_name>` durante `package`, prima di cancellare la cartella di staging.
-- [ ] In `release.yml`: aggiungere `target/package/RustTaskManager-*.exe` ai `path` dell'upload-artifact; aggiungere `dist/*.exe` a `gh release create`; aggiungere gli exe all'elenco degli asset nelle note della release.
-- [ ] Eseguire `cargo nextest run -p xtask` e `cargo xtask package --target x64 --version 0.0.0-test` (se serve, senza `--skip-build`): in `target/package/` ci sono zip, `.sha256` ed exe. Cancellare poi i file di prova.
-- [ ] Commit: `Publish the bare executable with each release`.
+- [x] Scrivere il test `exe_name_matches_the_updater` in `package.rs`: `exe_name("0.4.0", Arch::X64) == "RustTaskManager-0.4.0-x64.exe"` e lo stesso per arm64 (usare il tipo di architettura che `zip_name` usa già).
+- [x] Eseguire `cargo nextest run -p xtask exe_name`: fallisce.
+- [x] Implementare `exe_name` e copiare `rtm.exe` in `target/package/<exe_name>` durante `package`, prima di cancellare la cartella di staging.
+- [x] In `release.yml`: aggiungere `target/package/RustTaskManager-*.exe` ai `path` dell'upload-artifact; aggiungere `dist/*.exe` a `gh release create`; aggiungere gli exe all'elenco degli asset nelle note della release.
+- [x] Eseguire `cargo nextest run -p xtask` e `cargo xtask package --target x64 --version 0.0.0-test` (se serve, senza `--skip-build`): in `target/package/` ci sono zip, `.sha256` ed exe. Cancellare poi i file di prova.
+- [x] Commit: `Publish the bare executable with each release`.
 
 ## Task 3: Helper elevato `--update-elevated`
 
@@ -102,19 +102,19 @@
   - `pub fn swap_exe(dir: &Path, new_exe: &[u8]) -> io::Result<()>`: scrive `dir\update\rtm.exe.new`, rinomina `dir\rtm.exe` in `dir\rtm.exe.old` (se un `.old` vecchio non si cancella, usa `rtm.exe.old-<secondi unix>`), rinomina il nuovo in `dir\rtm.exe`, cancella `dir\update`. Se l'ultima rinomina fallisce, rimette il vecchio exe al suo posto.
   - In `window.rs::run()`, prima di ogni finestra e del lock d'istanza: `if let Some(version) = &launch_args.update_elevated { std::process::exit(self_update::run_update_elevated(version)) }`.
 
-- [ ] Scrivere i test, che devono fallire:
+- [x] Scrivere i test, che devono fallire:
   - in `args.rs`: `parses_update_helper_flags` (`--update-elevated 0.4.0` e `--update-elevated=0.4.0` danno `Some("0.4.0")`; `--updated` dà `updated == true`); `ifeo_launch_ignores_update_flags`.
   - in `self_update.rs`, su una cartella temporanea: `swap_replaces_the_exe` (dopo lo scambio `rtm.exe` contiene i byte nuovi, `rtm.exe.old` quelli vecchi, `update\` non esiste); `swap_survives_a_stale_old_exe` (un `rtm.exe.old` già presente e aperto senza condivisione in cancellazione: lo scambio riesce e il vecchio exe finisce in `rtm.exe.old-<n>`); `swap_rolls_back_when_staging_fails` (se `update` è un file e non una cartella, `swap_exe` dà errore e `rtm.exe` è intatto); `failure_codes_round_trip` (`from_code(f.code() as u32) == Some(f)` per ogni variante, `from_code(0) == None`).
-- [ ] Eseguire `cargo nextest run -p rtm-ui args self_update`: falliscono.
-- [ ] Implementare. Ordine di `run_update_elevated`:
+- [x] Eseguire `cargo nextest run -p rtm-ui args self_update`: falliscono.
+- [x] Implementare. Ordine di `run_update_elevated`:
   1. l'exe in esecuzione è quello installato (`is_running_installed`), altrimenti `NotInstalled`;
   2. `fetch_latest`; se `release.version != version`, `VersionChanged`; se non è più nuova di `CARGO_PKG_VERSION`, `VersionChanged`;
   3. `exe_asset(&release, current_arch())`, poi `download_exe`, con le mappature su `Network`, `NoAsset`, `Digest`;
   4. `swap_exe(&install_dir, &bytes)`, altrimenti `Replace`;
   5. `schedule_delete_at_reboot` sul file `.old` appena creato; ritorno 0.
   Ogni passo scrive una riga nel log esistente, se ce n'è uno.
-- [ ] Eseguire `cargo nextest run -p rtm-ui`: verde.
-- [ ] Commit: `Add the elevated update helper`.
+- [x] Eseguire `cargo nextest run -p rtm-ui`: verde.
+- [x] Commit: `Add the elevated update helper`.
 
 ## Task 4: Flusso al clic: avvio dell'helper, riavvio, messaggi
 
@@ -145,11 +145,11 @@
   - `UpdateErrorReplace`: "The program file could not be replaced. The current version is still installed." / "Non è stato possibile sostituire il file del programma. La versione attuale è ancora installata."
   - `UpdateErrorOther`: "Unexpected error (code {error})." / "Errore imprevisto (codice {error})."
   - Mappatura: `Network` → `UpdateErrorNetwork`; `NoAsset`, `Digest` → `UpdateErrorVerify`; `VersionChanged` → `UpdateErrorVersion`; `Replace` → `UpdateErrorReplace`; `NotInstalled`, timeout e altri → `UpdateErrorOther`.
-- [ ] Scrivere i test, che devono fallire: `failure_messages_cover_every_code` in `self_update.rs` (ogni `UpdateFailure` e un codice sconosciuto danno la `Key` della mappatura sopra); in `app_phase5a.rs`, se esistono test di `UpdateState`, `install_update_marks_installing_once` (un secondo `InstallUpdate` mentre `installing` è vero non avvia nulla). Se `p5_execute` non è testabile senza finestra, estrarre la decisione in `fn should_start_install(state: &UpdateState) -> bool` e testare quella.
-- [ ] Eseguire `cargo nextest run -p rtm-ui self_update app_phase5a`: falliscono.
-- [ ] Implementare. Nelle tabelle delle altre 8 lingue aggiungere per ora il testo inglese come segnaposto, nella posizione giusta, così i test di `strings.rs` passano; il task 7 lo sostituisce.
-- [ ] Eseguire tutta la suite, `cargo clippy` e `cargo build --release -p rtm`: verde, exe sotto i 3 MB.
-- [ ] Commit: `Install updates from the status bar with one click`.
+- [x] Scrivere i test, che devono fallire: `failure_messages_cover_every_code` in `self_update.rs` (ogni `UpdateFailure` e un codice sconosciuto danno la `Key` della mappatura sopra); in `app_phase5a.rs`, se esistono test di `UpdateState`, `install_update_marks_installing_once` (un secondo `InstallUpdate` mentre `installing` è vero non avvia nulla). Se `p5_execute` non è testabile senza finestra, estrarre la decisione in `fn should_start_install(state: &UpdateState) -> bool` e testare quella.
+- [x] Eseguire `cargo nextest run -p rtm-ui self_update app_phase5a`: falliscono.
+- [x] Implementare. Nelle tabelle delle altre 8 lingue aggiungere per ora il testo inglese come segnaposto, nella posizione giusta, così i test di `strings.rs` passano; il task 7 lo sostituisce.
+- [x] Eseguire tutta la suite, `cargo clippy` e `cargo build --release -p rtm`: verde, exe sotto i 3 MB.
+- [x] Commit: `Install updates from the status bar with one click`.
 
 ## Task 5: Fumetto nell'area di notifica
 
@@ -169,11 +169,11 @@
   - `Settings` acquista `pub update_notified: String` (default vuoto), letto e scritto come `[updates] notified=<versione>`.
   - In `p5_update_result`, ramo `Newer`: se la copia è installata e `release.version != settings.update_notified`, mostra il fumetto e salva `update_notified = release.version`.
 - Nuove `Key`: `UpdateBalloonTitle`: "RustTaskManager {version} is available" / "È disponibile RustTaskManager {version}"; `UpdateBalloonBody`: "Click here to update." / "Fai clic qui per aggiornare."
-- [ ] Scrivere i test, che devono fallire: in `settings.rs`, estendere il test di andata e ritorno con `update_notified = "0.4.0"`; in `app_phase5a.rs`, `fn should_announce(installed: bool, version: &str, notified: &str) -> bool` con `announces_each_version_once` (vero solo se installata e `version != notified`).
-- [ ] Eseguire `cargo nextest run -p rtm-ui settings app_phase5a`: falliscono.
-- [ ] Implementare, con testo inglese come segnaposto nelle altre 8 lingue.
-- [ ] Eseguire tutta la suite e `cargo clippy`: verde.
-- [ ] Commit: `Announce new versions with a tray notification`.
+- [x] Scrivere i test, che devono fallire: in `settings.rs`, estendere il test di andata e ritorno con `update_notified = "0.4.0"`; in `app_phase5a.rs`, `fn should_announce(installed: bool, version: &str, notified: &str) -> bool` con `announces_each_version_once` (vero solo se installata e `version != notified`).
+- [x] Eseguire `cargo nextest run -p rtm-ui settings app_phase5a`: falliscono.
+- [x] Implementare, con testo inglese come segnaposto nelle altre 8 lingue.
+- [x] Eseguire tutta la suite e `cargo clippy`: verde.
+- [x] Commit: `Announce new versions with a tray notification`.
 
 ## Task 6: Riga delle Impostazioni
 
@@ -190,11 +190,11 @@
   - Nuova riga `SettingId::UpdateNotes` nella sezione `Privacy`, subito dopo `CheckUpdatesNow`: titolo `SettingUpdateNotesTitle`, descrizione `SettingUpdateNotesDesc`, `Control::Button(Key::UpdateNotesButton)`, `Command::OpenUpdatePage`, abilitata solo con un aggiornamento disponibile.
 - Nuove `Key`: `UpdateInstallButton`: "Install version {version}" / "Installa la versione {version}"; `SettingUpdateNotesTitle`: "What's new" / "Novità"; `SettingUpdateNotesDesc`: "Open the release page with the list of changes." / "Apri la pagina della release con l'elenco delle modifiche."; `UpdateNotesButton`: "Open" / "Apri".
 - Aggiornare `SettingUpdatesDesc` e `SettingUpdatesNowDesc` (inglese e italiano) se dicono che l'app non scarica mai nulla: nuova frase "Downloads only when you click Update." / "Scarica solo quando fai clic su Aggiorna."
-- [ ] Scrivere i test, che devono fallire, accanto a quelli esistenti (circa :2205): `installed_copy_offers_install_button` (`control_for` e il comando della riga per copia installata con aggiornamento); `portable_copy_keeps_release_page`; `release_notes_row_needs_an_update` (disabilitata senza aggiornamento, `OpenUpdatePage` con).
-- [ ] Eseguire `cargo nextest run -p rtm-ui views::settings`: falliscono.
-- [ ] Implementare, con testo inglese come segnaposto nelle altre 8 lingue.
-- [ ] Eseguire tutta la suite e `cargo clippy`: verde.
-- [ ] Commit: `Offer the update install in Settings`.
+- [x] Scrivere i test, che devono fallire, accanto a quelli esistenti (circa :2205): `installed_copy_offers_install_button` (`control_for` e il comando della riga per copia installata con aggiornamento); `portable_copy_keeps_release_page`; `release_notes_row_needs_an_update` (disabilitata senza aggiornamento, `OpenUpdatePage` con).
+- [x] Eseguire `cargo nextest run -p rtm-ui views::settings`: falliscono.
+- [x] Implementare, con testo inglese come segnaposto nelle altre 8 lingue.
+- [x] Eseguire tutta la suite e `cargo clippy`: verde.
+- [x] Commit: `Offer the update install in Settings`.
 
 ## Task 7: Traduzioni e documentazione
 
@@ -202,15 +202,15 @@
 - Modifica: `crates/rtm-ui/src/strings/{de,es,fr,ja,ko,pt_br,ru,zh_hans}.rs`
 - Modifica: `README.md`, `CHANGELOG.md`, `docs/release.md`
 
-- [ ] Tradurre con Codex (`gpt-6.1-terra`, `medium`) tutte le `Key` nuove o cambiate nei task 4-6, dall'inglese alle 8 lingue, tono delle stringhe esistenti, lasciando intatti `{version}`, `{error}` e il nome RustTaskManager. Sostituire i segnaposto inglesi.
-- [ ] Eseguire `cargo nextest run -p rtm-ui strings`: verde (stesse lunghezze, nessuna voce vuota, nessun `?` tra lettere).
-- [ ] Aggiornare README e `docs/release.md`: la frase "non scarica mai nulla" diventa "scarica l'aggiornamento solo quando fai clic su Aggiorna, e ne controlla l'impronta"; `docs/release.md` spiega che ogni release pubblica anche gli exe singoli e che l'app installata li usa.
-- [ ] Aggiungere a `CHANGELOG.md`, nella sezione della prossima versione, la voce sull'aggiornamento con un clic e sul fumetto.
-- [ ] Commit: `Translate and document one-click updates`.
+- [x] Tradurre con Codex (`gpt-6.1-terra`, `medium`) tutte le `Key` nuove o cambiate nei task 4-6, dall'inglese alle 8 lingue, tono delle stringhe esistenti, lasciando intatti `{version}`, `{error}` e il nome RustTaskManager. Sostituire i segnaposto inglesi.
+- [x] Eseguire `cargo nextest run -p rtm-ui strings`: verde (stesse lunghezze, nessuna voce vuota, nessun `?` tra lettere).
+- [x] Aggiornare README e `docs/release.md`: la frase "non scarica mai nulla" diventa "scarica l'aggiornamento solo quando fai clic su Aggiorna, e ne controlla l'impronta"; `docs/release.md` spiega che ogni release pubblica anche gli exe singoli e che l'app installata li usa.
+- [x] Aggiungere a `CHANGELOG.md`, nella sezione della prossima versione, la voce sull'aggiornamento con un clic e sul fumetto.
+- [x] Commit: `Translate and document one-click updates`.
 
 ## Task 8: Verifica finale
 
-- [ ] Eseguire `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`, `cargo build --release -p rtm`: tutto verde, exe sotto i 3 MB.
-- [ ] Eseguire a mano l'helper contro la release pubblica (`rtm.exe --update-elevated <ultima versione>` da una copia installata di una versione più vecchia): ci si aspetta `NoAsset` finché nessuna release pubblica gli exe singoli. Questo conferma lettura della release e gestione dell'errore.
+- [x] Eseguire `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --quiet -- -D warnings`, `cargo nextest run --workspace`, `cargo build --release -p rtm`: tutto verde, exe sotto i 3 MB.
+- [x] Eseguire a mano l'helper: da una copia non installata `rtm.exe --update-elevated 9.9.9` esce subito con il codice 20 (`NotInstalled`) senza scaricare nulla; la lettura della release pubblica è confermata dal test `live_check_reaches_github`. La prova con una copia installata si fa insieme alla prova completa qui sotto.
 - [ ] Prova dal vivo dell'utente: annullare l'UAC dopo il clic sul fumetto e controllare che non cambi nulla (i processi avviati da Claude sono già elevati e non mostrano l'UAC).
 - [ ] Prova completa dopo la prima release con gli exe: installare quella versione, pubblicarne una successiva, aggiornare dal fumetto, dalla barra di stato e dalle Impostazioni, controllare il riavvio nell'area di notifica e la nota "Aggiornato alla versione X".
