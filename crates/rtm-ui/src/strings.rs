@@ -452,6 +452,10 @@ strings! {
     UpdateErrorOther => ("Unexpected error (code {error}).", "Errore imprevisto (codice {error})."),
     UpdateBalloonTitle => ("RustTaskManager {version} is available", "È disponibile RustTaskManager {version}"),
     UpdateBalloonBody => ("Click here to update.", "Fai clic qui per aggiornare."),
+    UpdateInstallButton => ("Install version {version}", "Installa la versione {version}"),
+    SettingUpdateNotesTitle => ("What's new", "Novità"),
+    SettingUpdateNotesDesc => ("Open the release page with the list of changes.", "Apri la pagina della release con l'elenco delle modifiche."),
+    UpdateNotesButton => ("Open", "Apri"),
     // Review fixes
     SvcNotRestarted => ("The service restarted, but these dependent services could not be started again:", "Il servizio è stato riavviato, ma non è stato possibile riavviare questi servizi dipendenti:"),
     VtRemoveFailed => ("Could not remove the key: {error}", "Impossibile rimuovere la chiave: {error}"),

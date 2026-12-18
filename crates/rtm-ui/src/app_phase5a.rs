@@ -372,7 +372,13 @@ impl State {
     /// that row says something else.
     pub fn settings_feedback(&self, language: Language) -> Vec<(SettingId, Feedback)> {
         let mut feedback = self.feedback.clone();
-        if let Some((_, _, version)) = &self.update.available
+        if self.update.installing {
+            feedback.retain(|(id, _)| *id != SettingId::CheckUpdatesNow);
+            feedback.push((
+                SettingId::CheckUpdatesNow,
+                Feedback::new(language.get(Key::UpdateInstalling).to_owned(), Tone::Info),
+            ));
+        } else if let Some((_, _, version)) = &self.update.available
             && !feedback
                 .iter()
                 .any(|(id, _)| *id == SettingId::CheckUpdatesNow)
@@ -396,7 +402,6 @@ impl State {
         self.update.available.is_some()
     }
 
-    #[expect(dead_code, reason = "used by the Settings view in task 6")]
     pub fn update_installing(&self) -> bool {
         self.update.installing
     }

@@ -905,6 +905,13 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateErrorOther, "Unexpected error (code {error})."),
     (UpdateBalloonTitle, "RustTaskManager {version} is available"),
     (UpdateBalloonBody, "Click here to update."),
+    (UpdateInstallButton, "Install version {version}"),
+    (SettingUpdateNotesTitle, "What's new"),
+    (
+        SettingUpdateNotesDesc,
+        "Open the release page with the list of changes.",
+    ),
+    (UpdateNotesButton, "Open"),
     (
         SvcNotRestarted,
         "El servicio se ha reiniciado, pero no se pudieron volver a iniciar estos servicios dependientes:",

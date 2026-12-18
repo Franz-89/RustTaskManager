@@ -1727,7 +1727,10 @@ impl App {
             vt_key_saved: phase5a::vt_key_path().is_some_and(|path| path.exists()),
             install: install::status(),
             update_busy: self.p5.update_busy(),
+            update_installing: self.p5.update_installing(),
             update_available: self.p5.update_known(),
+            update_in_place: self.running_installed,
+            update_version: self.p5.update_version(),
             feedback: self.p5.settings_feedback(self.language),
         }
     }

@@ -851,6 +851,13 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateErrorOther, "Unexpected error (code {error})."),
     (UpdateBalloonTitle, "RustTaskManager {version} is available"),
     (UpdateBalloonBody, "Click here to update."),
+    (UpdateInstallButton, "Install version {version}"),
+    (SettingUpdateNotesTitle, "What's new"),
+    (
+        SettingUpdateNotesDesc,
+        "Open the release page with the list of changes.",
+    ),
+    (UpdateNotesButton, "Open"),
     (
         SvcNotRestarted,
         "서비스가 다시 시작되었지만 다음 종속 서비스를 다시 시작하지 못했습니다:",
