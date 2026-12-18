@@ -4,6 +4,8 @@ The section of each version becomes the notes of its release on GitHub.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
 ### Added
 - The `VirusTotal…` dialog explains how to get a free API key, and `Get a free key…` opens the VirusTotal sign-up page.
 
