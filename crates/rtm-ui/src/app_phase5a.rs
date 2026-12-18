@@ -195,8 +195,8 @@ fn should_start_install(state: &UpdateState) -> bool {
     state.available.is_some() && !state.installing
 }
 
-fn should_announce(installed: bool, version: &str, notified: &str) -> bool {
-    installed && !version.is_empty() && version != notified
+fn should_announce(installed: bool, manual: bool, version: &str, notified: &str) -> bool {
+    installed && !manual && !version.is_empty() && version != notified
 }
 
 fn format_update_note(
@@ -623,6 +623,7 @@ impl App {
                 );
                 let announce = should_announce(
                     self.running_installed,
+                    manual,
                     &release.version,
                     &self.p5.update.notified,
                 );
@@ -1698,11 +1699,12 @@ mod tests {
 
     #[test]
     fn announces_each_version_once() {
-        assert!(should_announce(true, "0.4.0", ""));
-        assert!(!should_announce(true, "0.4.0", "0.4.0"));
-        assert!(should_announce(true, "0.5.0", "0.4.0"));
-        assert!(!should_announce(false, "0.4.0", ""));
-        assert!(!should_announce(false, "0.5.0", "0.4.0"));
-        assert!(!should_announce(true, "", ""));
+        assert!(should_announce(true, false, "0.4.0", ""));
+        assert!(!should_announce(true, false, "0.4.0", "0.4.0"));
+        assert!(should_announce(true, false, "0.5.0", "0.4.0"));
+        assert!(!should_announce(false, false, "0.4.0", ""));
+        assert!(!should_announce(false, false, "0.5.0", "0.4.0"));
+        assert!(!should_announce(true, false, "", ""));
+        assert!(!should_announce(true, true, "0.4.0", ""));
     }
 }
