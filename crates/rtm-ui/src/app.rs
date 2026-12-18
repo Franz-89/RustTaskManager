@@ -333,6 +333,11 @@ impl App {
             let text = language
                 .get(Key::UpdateDone)
                 .replace("{version}", env!("CARGO_PKG_VERSION"));
+            if args.tray
+                && let Some(tray) = &mut app.tray
+            {
+                tray.show_balloon(language.get(Key::Title), &text);
+            }
             app.p5_note_set(text);
         }
         if initial_tab == Tab::Startup {
@@ -985,8 +990,10 @@ impl App {
     }
 
     pub fn balloon_clicked(&mut self) {
-        if self.p5.update_known() && self.running_installed {
-            self.execute(Command::InstallUpdate);
+        if self.p5.update_known() {
+            let command =
+                phase5a::update_click_command(self.running_installed, self.p5.update_failed());
+            self.execute(command);
         }
     }
 
@@ -1354,11 +1361,8 @@ impl App {
                 return;
             }
             if self.chrome.status_rect().contains(point) && self.p5.update_note().is_some() {
-                let command = if self.running_installed && !self.p5.update_failed() {
-                    Command::InstallUpdate
-                } else {
-                    Command::OpenUpdatePage
-                };
+                let command =
+                    phase5a::update_click_command(self.running_installed, self.p5.update_failed());
                 self.execute(command);
                 return;
             }
@@ -1730,6 +1734,7 @@ impl App {
             update_installing: self.p5.update_installing(),
             update_available: self.p5.update_known(),
             update_in_place: self.running_installed,
+            update_failed: self.p5.update_failed(),
             update_version: self.p5.update_version(),
             feedback: self.p5.settings_feedback(self.language),
         }

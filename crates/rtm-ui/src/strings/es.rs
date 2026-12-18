@@ -902,6 +902,10 @@ pub(super) static TABLE: super::Table = super::table(&[
         UpdateErrorReplace,
         "No se pudo reemplazar el archivo del programa. La versión actual sigue instalada.",
     ),
+    (
+        UpdateErrorBroken,
+        "No se pudo reemplazar ni restaurar el archivo del programa. Descarga RustTaskManager de nuevo desde la página de la versión.",
+    ),
     (UpdateErrorOther, "Error inesperado (código {error})."),
     (
         UpdateBalloonTitle,

@@ -199,6 +199,14 @@ fn should_announce(installed: bool, manual: bool, version: &str, notified: &str)
     installed && !manual && !version.is_empty() && version != notified
 }
 
+pub(super) fn update_click_command(running_installed: bool, failed: bool) -> Command {
+    if running_installed && !failed {
+        Command::InstallUpdate
+    } else {
+        Command::OpenUpdatePage
+    }
+}
+
 fn format_update_note(
     language: Language,
     version: &str,
@@ -756,7 +764,6 @@ impl App {
                         self.hwnd,
                         self.language,
                         version,
-                        self.is_hidden_to_tray(),
                     );
                 }
             }
@@ -1711,5 +1718,13 @@ mod tests {
         assert!(!should_announce(false, false, "0.5.0", "0.4.0"));
         assert!(!should_announce(true, false, "", ""));
         assert!(!should_announce(true, true, "0.4.0", ""));
+    }
+
+    #[test]
+    fn update_click_command_falls_back_to_release_page_after_failure() {
+        assert_eq!(update_click_command(true, false), Command::InstallUpdate);
+        assert_eq!(update_click_command(true, true), Command::OpenUpdatePage);
+        assert_eq!(update_click_command(false, false), Command::OpenUpdatePage);
+        assert_eq!(update_click_command(false, true), Command::OpenUpdatePage);
     }
 }

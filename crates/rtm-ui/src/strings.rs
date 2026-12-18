@@ -449,6 +449,7 @@ strings! {
     UpdateErrorVerify => ("The downloaded file did not match the release and was discarded.", "Il file scaricato non corrisponde alla release ed è stato scartato."),
     UpdateErrorVersion => ("A newer release appeared in the meantime. Check for updates again.", "Nel frattempo è uscita un'altra versione. Controlla di nuovo gli aggiornamenti."),
     UpdateErrorReplace => ("The program file could not be replaced. The current version is still installed.", "Non è stato possibile sostituire il file del programma. La versione attuale è ancora installata."),
+    UpdateErrorBroken => ("The program file could not be replaced or restored. Download RustTaskManager again from the release page.", "Non è stato possibile sostituire né ripristinare il file del programma. Scarica di nuovo RustTaskManager dalla pagina della release."),
     UpdateErrorOther => ("Unexpected error (code {error}).", "Errore imprevisto (codice {error})."),
     UpdateBalloonTitle => ("RustTaskManager {version} is available", "È disponibile RustTaskManager {version}"),
     UpdateBalloonBody => ("Click here to update.", "Fai clic qui per aggiornare."),
@@ -808,5 +809,17 @@ mod tests {
         for (id, language) in cases {
             assert_eq!(Language::from_langid(id), language, "language id {id:#06x}");
         }
+    }
+
+    #[test]
+    fn update_error_broken_text_matches_spec() {
+        assert_eq!(
+            Language::English.get(Key::UpdateErrorBroken),
+            "The program file could not be replaced or restored. Download RustTaskManager again from the release page."
+        );
+        assert_eq!(
+            Language::Italian.get(Key::UpdateErrorBroken),
+            "Non è stato possibile sostituire né ripristinare il file del programma. Scarica di nuovo RustTaskManager dalla pagina della release."
+        );
     }
 }

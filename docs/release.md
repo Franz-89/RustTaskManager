@@ -41,6 +41,10 @@ Il codice sorgente è pubblico. I log della CI sono visibili secondo le regole d
 
 ## Come arrivano gli aggiornamenti agli utenti
 
-- **Verifica aggiornamenti** (accesa di serie, si spegne dalle impostazioni): all'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager`. Scarica l'aggiornamento solo quando fai clic per aggiornare, e ne controlla l'impronta: per la copia installata, l'avviso compare una volta per versione nel fumetto dell'area di notifica, nella barra di stato e nelle Impostazioni, e con una conferma UAC scarica l'eseguibile singolo pubblicato nella release (`RustTaskManager-<versione>-x64.exe` o `RustTaskManager-<versione>-arm64.exe`), ne verifica l'impronta SHA-256, sostituisce `rtm.exe` e riavvia l'app; le copie portatili invece aprono la pagina della release nel browser.
+- **Verifica aggiornamenti** (accesa di serie, si spegne dalle impostazioni):
+  - All'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager`. Il controllo periodico non scarica nulla da solo.
+  - Per la copia installata, solo il fumetto nell'area di notifica compare una volta per versione; la barra di stato e le Impostazioni continuano invece a mostrare l'aggiornamento finché non viene installato.
+  - Quando fai clic per aggiornare (previa conferma UAC), l'app scarica da `github.com` (reindirizzato al server file di GitHub) e nient'altro l'eseguibile singolo pubblicato nella release (`RustTaskManager-<versione>-x64.exe` o `RustTaskManager-<versione>-arm64.exe`), ne verifica l'impronta SHA-256, sostituisce `rtm.exe` e riavvia l'app.
+  - Le copie portatili invece aprono la pagina della release nel browser.
 - **winget**: dopo l'accettazione dei manifest in `microsoft/winget-pkgs`, `winget install Franz-89.RustTaskManager` e `winget upgrade` installano la versione portabile con il comando `rtm`. Ogni versione richiede un nuovo invio dei manifest.
 - **Download manuale**: dalla pagina delle release del repository, verificando l'impronta `.sha256`.

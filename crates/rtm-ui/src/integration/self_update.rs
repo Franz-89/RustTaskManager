@@ -1,38 +1,90 @@
 //! Elevated self-update helper (`--update-elevated <version>`).
 
-use super::{ElevatedWork, format_win32_error, ifeo, install, post_settings_refresh};
+use super::{
+    ElevatedWork, format_win32_error, ifeo, install, post_error, post_settings_refresh,
+    show_error_dialog,
+};
 use crate::strings::{Key, Language};
 use rtm_core::update::{self, Release, UpdateError};
 use std::{
-    env, fmt, fs, io,
+    env, fmt, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU8, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND};
-
-/// How long the unelevated instance waits for the elevated update helper (it downloads up to
-/// 16 MiB before replacing the executable).
-const UPDATE_HELPER_TIMEOUT_MS: u32 = 180_000;
+use windows_sys::Win32::{
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, HWND,
+    },
+    System::Threading::INFINITE,
+    UI::WindowsAndMessaging::IsWindowVisible,
+};
 
 const OUTCOME_NONE: u8 = 0;
 const OUTCOME_DONE: u8 = 1;
 const OUTCOME_FAILED: u8 = 2;
 
-static UI_OUTCOME: AtomicU8 = AtomicU8::new(OUTCOME_NONE);
+const FINAL_RENAME_RETRIES: usize = 5;
+const FINAL_RENAME_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+struct OutcomeSlot(AtomicU8);
+
+impl OutcomeSlot {
+    const fn new() -> Self {
+        Self(AtomicU8::new(OUTCOME_NONE))
+    }
+
+    fn set(&self, failed: bool) {
+        let value = if failed { OUTCOME_FAILED } else { OUTCOME_DONE };
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<bool> {
+        match self.0.swap(OUTCOME_NONE, Ordering::AcqRel) {
+            OUTCOME_DONE => Some(false),
+            OUTCOME_FAILED => Some(true),
+            _ => None,
+        }
+    }
+}
+
+static UI_OUTCOME: OutcomeSlot = OutcomeSlot::new();
 
 fn set_ui_outcome(failed: bool) {
-    let value = if failed { OUTCOME_FAILED } else { OUTCOME_DONE };
-    UI_OUTCOME.store(value, Ordering::Release);
+    UI_OUTCOME.set(failed);
 }
 
 /// Consumes the outcome of the last UI self-update worker: `Some(true)` if an error
-/// occurred, `Some(false)` if UAC was cancelled or the worker could not start.
+/// occurred, `Some(false)` if UAC was cancelled, relaunch failed, or the worker could not start.
 pub(crate) fn take_ui_outcome() -> Option<bool> {
-    match UI_OUTCOME.swap(OUTCOME_NONE, Ordering::AcqRel) {
-        OUTCOME_DONE => Some(false),
-        OUTCOME_FAILED => Some(true),
-        _ => None,
+    UI_OUTCOME.take()
+}
+
+/// Publishes the UI self-update outcome when the worker finishes or unwinds on panic.
+struct OutcomeGuard<F: FnOnce(bool)> {
+    failed: bool,
+    publish: Option<F>,
+}
+
+impl<F: FnOnce(bool)> OutcomeGuard<F> {
+    fn new(publish: F) -> Self {
+        Self {
+            failed: true,
+            publish: Some(publish),
+        }
+    }
+
+    fn set_failed(&mut self, failed: bool) {
+        self.failed = failed;
+    }
+}
+
+impl<F: FnOnce(bool)> Drop for OutcomeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(publish) = self.publish.take() {
+            publish(self.failed);
+        }
     }
 }
 
@@ -46,6 +98,7 @@ pub enum UpdateFailure {
     Digest = 23,
     VersionChanged = 24,
     Replace = 25,
+    Broken = 26,
 }
 
 impl UpdateFailure {
@@ -63,6 +116,7 @@ impl UpdateFailure {
             23 => Some(Self::Digest),
             24 => Some(Self::VersionChanged),
             25 => Some(Self::Replace),
+            26 => Some(Self::Broken),
             _ => None,
         }
     }
@@ -118,8 +172,34 @@ fn map_download_error(err: &UpdateError) -> UpdateFailure {
     }
 }
 
+#[derive(Debug)]
+enum SwapError {
+    Replace(io::Error),
+    Broken(io::Error),
+}
+
+impl SwapError {
+    fn is_broken(&self) -> bool {
+        matches!(self, Self::Broken(_))
+    }
+
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Replace(err) | Self::Broken(err) => err,
+        }
+    }
+}
+
+impl fmt::Display for SwapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Replace(err) | Self::Broken(err) => err.fmt(f),
+        }
+    }
+}
+
 fn pick_old_path(dir: &Path) -> PathBuf {
-    let default_old = dir.join("rtm.exe.old");
+    let default_old = dir.join("rtm.old.exe");
     match fs::remove_file(&default_old) {
         Ok(()) => return default_old,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return default_old,
@@ -130,29 +210,71 @@ fn pick_old_path(dir: &Path) -> PathBuf {
         .unwrap_or_default()
         .as_secs();
     for offset in 0_u64..1000 {
-        let candidate = dir.join(format!("rtm.exe.old-{}", base_secs + offset));
+        let candidate = dir.join(format!("rtm.old.{}.exe", base_secs + offset));
         match fs::remove_file(&candidate) {
             Ok(()) => return candidate,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return candidate,
             Err(_) => continue,
         }
     }
-    dir.join(format!("rtm.exe.old-{base_secs}-{}", std::process::id()))
+    dir.join(format!("rtm.old.{}{}.exe", base_secs, std::process::id()))
 }
 
+fn write_staged_exe(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        )
+}
+
+fn rename_final_with_retry(
+    staged: &Path,
+    current: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    for retry in 0..=FINAL_RENAME_RETRIES {
+        match rename(staged, current) {
+            Ok(()) => return Ok(()),
+            Err(err) if retry < FINAL_RENAME_RETRIES && is_transient_rename_error(&err) => {
+                sleep(FINAL_RENAME_RETRY_DELAY);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns on the final retry")
+}
+
+#[cfg(test)]
 fn swap_with(
     dir: &Path,
     new_exe: &[u8],
-    rename: impl Fn(&Path, &Path) -> io::Result<()>,
-) -> io::Result<Option<PathBuf>> {
+    rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<Option<PathBuf>, SwapError> {
+    swap_with_retry(dir, new_exe, rename, |_| {})
+}
+
+fn swap_with_retry(
+    dir: &Path,
+    new_exe: &[u8],
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    sleep: impl FnMut(Duration),
+) -> Result<Option<PathBuf>, SwapError> {
     let staging_dir = dir.join("update");
-    fs::create_dir_all(&staging_dir)?;
+    fs::create_dir_all(&staging_dir).map_err(SwapError::Replace)?;
 
     let staged = staging_dir.join("rtm.exe.new");
-    if let Err(err) = fs::write(&staged, new_exe) {
+    if let Err(err) = write_staged_exe(&staged, new_exe) {
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_dir(&staging_dir);
-        return Err(err);
+        return Err(SwapError::Replace(err));
     }
 
     let current = dir.join(install::EXE_NAME);
@@ -162,12 +284,12 @@ fn swap_with(
         if let Err(err) = rename(&current, &old_target) {
             let _ = fs::remove_file(&staged);
             let _ = fs::remove_dir(&staging_dir);
-            return Err(err);
+            return Err(SwapError::Replace(err));
         }
         old_moved = Some(old_target);
     }
 
-    if let Err(err) = rename(&staged, &current) {
+    if let Err(err) = rename_final_with_retry(&staged, &current, &mut rename, sleep) {
         // Restore the previous executable if putting the new one in place failed.
         if let Some(old_path) = &old_moved
             && let Err(restore_err) = rename(old_path, &current)
@@ -177,14 +299,14 @@ fn swap_with(
                 current.display(),
                 old_path.display()
             );
-            return Err(io::Error::new(
+            return Err(SwapError::Broken(io::Error::new(
                 err.kind(),
                 format!("replace failed ({err}); restore failed ({restore_err})"),
-            ));
+            )));
         }
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_dir(&staging_dir);
-        return Err(err);
+        return Err(SwapError::Replace(err));
     }
 
     let _ = fs::remove_dir_all(&staging_dir);
@@ -192,16 +314,23 @@ fn swap_with(
 }
 
 /// Replaces `dir\rtm.exe` with `new_exe` via `dir\update\rtm.exe.new`, keeping the
-/// previous executable as `dir\rtm.exe.old` (or `rtm.exe.old-<unix_secs>`).
+/// previous executable as `dir\rtm.old.exe` (or `rtm.old.<n>.exe`).
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "public module API tested directly; run_update_elevated uses swap_with to get the .old path"
+        reason = "public module API tested directly; run_update_elevated uses swap_with_retry to get the .old path"
     )
 )]
 pub fn swap_exe(dir: &Path, new_exe: &[u8]) -> io::Result<()> {
-    swap_with(dir, new_exe, |from, to| fs::rename(from, to)).map(|_| ())
+    swap_with_retry(
+        dir,
+        new_exe,
+        |from, to| fs::rename(from, to),
+        std::thread::sleep,
+    )
+    .map(|_| ())
+    .map_err(SwapError::into_io)
 }
 
 /// Runs the elevated self-update helper for `version`. Returns `0` on success or an
@@ -251,8 +380,14 @@ pub fn run_update_elevated(version: &str) -> i32 {
     };
 
     log_step("swapping executable");
-    let old_path = match swap_with(&dir, &bytes, |from, to| fs::rename(from, to)) {
+    let old_path = match swap_with_retry(
+        &dir,
+        &bytes,
+        |from, to| fs::rename(from, to),
+        std::thread::sleep,
+    ) {
         Ok(old_path) => old_path,
+        Err(err) if err.is_broken() => return fail(UpdateFailure::Broken, err),
         Err(err) => return fail(UpdateFailure::Replace, err),
     };
 
@@ -270,6 +405,7 @@ fn failure_message_key(code: u32) -> Key {
         Some(UpdateFailure::NoAsset | UpdateFailure::Digest) => Key::UpdateErrorVerify,
         Some(UpdateFailure::VersionChanged) => Key::UpdateErrorVersion,
         Some(UpdateFailure::Replace) => Key::UpdateErrorReplace,
+        Some(UpdateFailure::Broken) => Key::UpdateErrorBroken,
         Some(UpdateFailure::NotInstalled) | None => Key::UpdateErrorOther,
     }
 }
@@ -280,11 +416,22 @@ fn failure_message(language: Language, code: u32) -> String {
         .replace("{error}", &code.to_string())
 }
 
+fn launch_failure_message(language: Language, error: &io::Error) -> String {
+    language
+        .get(Key::InstallLaunchFailed)
+        .replace("{error}", &error.to_string())
+}
+
+fn relaunch_in_tray(owner_id: isize) -> bool {
+    // SAFETY: `IsWindowVisible` accepts any HWND; a null handle has no window hidden to tray.
+    owner_id != 0 && unsafe { IsWindowVisible(owner_id as HWND) } == 0
+}
+
 /// Installs the advertised `version` from the UI: runs the elevated helper on a worker
 /// thread, relaunches the installed copy unelevated with `--updated`, and closes this
 /// window. A cancelled UAC prompt changes nothing; any other failure shows an error and
 /// leaves the UI in the failed state so alerts open the release page.
-pub fn install_update_from_ui(owner: HWND, language: Language, version: String, in_tray: bool) {
+pub fn install_update_from_ui(owner: HWND, language: Language, version: String) {
     let Some(work) = ElevatedWork::try_begin() else {
         if !owner.is_null() {
             set_ui_outcome(false);
@@ -293,8 +440,7 @@ pub fn install_update_from_ui(owner: HWND, language: Language, version: String, 
         return;
     };
     let started = install::run_flow(owner, "rtm-self-update", work, move |owner_id| {
-        set_ui_outcome(false);
-        install_update_flow(owner_id, language, &version, in_tray);
+        install_update_flow(owner_id, language, &version);
     });
     if !started && !owner.is_null() {
         set_ui_outcome(false);
@@ -302,14 +448,19 @@ pub fn install_update_from_ui(owner: HWND, language: Language, version: String, 
     }
 }
 
-fn install_update_flow(owner_id: isize, language: Language, version: &str, in_tray: bool) {
+fn install_update_flow(owner_id: isize, language: Language, version: &str) {
+    let mut outcome = OutcomeGuard::new(set_ui_outcome);
     let args = format!("--update-elevated {version}");
-    match ifeo::run_elevated_helper_with_timeout(owner_id as HWND, &args, UPDATE_HELPER_TIMEOUT_MS)
-    {
+    // Every network step in the helper is bounded by WinHTTP timeouts; waiting without a UI
+    // timeout prevents reporting an error while the helper still finishes swapping the exe.
+    match ifeo::run_elevated_helper_with_timeout(owner_id as HWND, &args, INFINITE) {
         Ok(()) => {}
-        Err(code) if code == ERROR_CANCELLED => return,
+        Err(code) if code == ERROR_CANCELLED => {
+            outcome.set_failed(false);
+            return;
+        }
         Err(code) => {
-            set_ui_outcome(true);
+            outcome.set_failed(true);
             install::report(
                 owner_id,
                 language,
@@ -321,7 +472,7 @@ fn install_update_flow(owner_id: isize, language: Language, version: &str, in_tr
     }
 
     let Some(installed) = install::installed_exe() else {
-        set_ui_outcome(true);
+        outcome.set_failed(true);
         install::report(
             owner_id,
             language,
@@ -330,23 +481,35 @@ fn install_update_flow(owner_id: isize, language: Language, version: &str, in_tr
         );
         return;
     };
+    let in_tray = relaunch_in_tray(owner_id);
     let launched = rtm_core::actions::current_key().and_then(|key| {
         let relaunch = format!("{} --updated", install::relaunch_arguments(key, in_tray));
         install::launch_installed(&installed, &relaunch)
     });
     match launched {
         // The new copy waits for this one to release the single-instance lock.
-        Ok(()) if owner_id != 0 => crate::window::post_close(owner_id as HWND),
-        Ok(()) => {}
+        Ok(()) if owner_id != 0 => {
+            outcome.set_failed(false);
+            crate::window::post_close(owner_id as HWND);
+        }
+        Ok(()) => {
+            outcome.set_failed(false);
+        }
         Err(error) => {
-            set_ui_outcome(true);
-            let code = error.raw_os_error().map_or(1, |c| c as u32);
-            install::report(
-                owner_id,
-                language,
-                Key::UpdateInstallFailedTitle,
-                &failure_message(language, code),
-            );
+            // The new executable is already installed; only the relaunch failed.
+            outcome.set_failed(false);
+            let heading = language.get(Key::UpdateDone).replace("{version}", version);
+            let content = launch_failure_message(language, &error);
+            if owner_id == 0 {
+                show_error_dialog(
+                    std::ptr::null_mut(),
+                    language.get(Key::Title),
+                    &heading,
+                    &content,
+                );
+            } else {
+                post_error(owner_id, language.get(Key::Title), &heading, &content);
+            }
         }
     }
 }
@@ -398,7 +561,7 @@ mod tests {
         swap_exe(dir, b"MZnew").unwrap();
 
         assert_eq!(fs::read(dir.join("rtm.exe")).unwrap(), b"MZnew");
-        assert_eq!(fs::read(dir.join("rtm.exe.old")).unwrap(), b"MZold");
+        assert_eq!(fs::read(dir.join("rtm.old.exe")).unwrap(), b"MZold");
         assert!(!dir.join("update").exists());
     }
 
@@ -407,7 +570,7 @@ mod tests {
         let temp = TempDir::new("stale_old");
         let dir = temp.path();
         fs::write(dir.join("rtm.exe"), b"MZcurrent").unwrap();
-        let stale_old = dir.join("rtm.exe.old");
+        let stale_old = dir.join("rtm.old.exe");
         fs::write(&stale_old, b"MZstale").unwrap();
         let _lock = OpenOptions::new()
             .read(true)
@@ -426,10 +589,18 @@ mod tests {
                 entry
                     .file_name()
                     .to_str()
-                    .and_then(|name| name.strip_prefix("rtm.exe.old-"))
+                    .and_then(|name| name.strip_prefix("rtm.old."))
+                    .and_then(|rest| rest.strip_suffix(".exe"))
                     .is_some_and(|suffix| !suffix.is_empty() && suffix.parse::<u64>().is_ok())
             })
-            .expect("expected rtm.exe.old-<unix_secs>");
+            .expect("expected rtm.old.<n>.exe");
+        assert!(
+            crate::integration::single_instance::is_install_dir_image(
+                &numbered_old.path().display().to_string(),
+                dir
+            ),
+            "expected numbered old exe to be recognised as install-dir image"
+        );
         assert_eq!(fs::read(numbered_old.path()).unwrap(), b"MZcurrent");
         assert!(!dir.join("update").exists());
     }
@@ -464,9 +635,10 @@ mod tests {
         })
         .unwrap_err();
 
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!err.is_broken());
+        assert_eq!(err.into_io().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read(&current).unwrap(), b"MZoriginal");
-        assert!(!dir.join("rtm.exe.old").exists());
+        assert!(!dir.join("rtm.old.exe").exists());
         assert!(!dir.join("update").exists());
     }
 
@@ -495,7 +667,8 @@ mod tests {
         })
         .unwrap_err();
 
-        let msg = err.to_string();
+        assert!(err.is_broken());
+        let msg = err.into_io().to_string();
         assert!(msg.contains("restore"), "unexpected error: {msg}");
         assert!(
             msg.contains("simulated replace failure"),
@@ -507,7 +680,63 @@ mod tests {
         );
         assert!(!current.exists());
         assert!(staged.exists());
-        assert!(dir.join("rtm.exe.old").exists());
+        assert!(dir.join("rtm.old.exe").exists());
+    }
+
+    #[test]
+    fn swap_retries_transient_final_rename_errors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = TempDir::new("retry_transient");
+        let dir = temp.path();
+        let current = dir.join("rtm.exe");
+        let staged = dir.join("update").join("rtm.exe.new");
+        fs::write(&current, b"MZoriginal").unwrap();
+
+        let attempts = AtomicUsize::new(0);
+        let mut sleeps = Vec::new();
+        swap_with_retry(
+            dir,
+            b"MZnew",
+            |from, to| {
+                if from == staged && to == current {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    if n < 5 {
+                        return Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32));
+                    }
+                }
+                fs::rename(from, to)
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        assert_eq!(sleeps, vec![FINAL_RENAME_RETRY_DELAY; 5]);
+        assert_eq!(fs::read(&current).unwrap(), b"MZnew");
+        assert_eq!(fs::read(dir.join("rtm.old.exe")).unwrap(), b"MZoriginal");
+
+        // Exhausting all 5 retries rolls back and reports Replace (not Broken).
+        fs::write(&current, b"MZoriginal2").unwrap();
+        let exhausted_attempts = AtomicUsize::new(0);
+        let mut exhausted_sleeps = Vec::new();
+        let err = swap_with_retry(
+            dir,
+            b"MZnew2",
+            |from, to| {
+                if from == staged && to == current {
+                    exhausted_attempts.fetch_add(1, Ordering::SeqCst);
+                    return Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32));
+                }
+                fs::rename(from, to)
+            },
+            |delay| exhausted_sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert!(!err.is_broken());
+        assert_eq!(exhausted_attempts.load(Ordering::SeqCst), 6);
+        assert_eq!(exhausted_sleeps, vec![FINAL_RENAME_RETRY_DELAY; 5]);
+        assert_eq!(fs::read(&current).unwrap(), b"MZoriginal2");
     }
 
     #[test]
@@ -519,6 +748,7 @@ mod tests {
             UpdateFailure::Digest,
             UpdateFailure::VersionChanged,
             UpdateFailure::Replace,
+            UpdateFailure::Broken,
         ];
         for failure in all {
             assert_eq!(
@@ -526,6 +756,7 @@ mod tests {
                 Some(failure)
             );
         }
+        assert_eq!(UpdateFailure::Broken.code(), 26);
         assert_eq!(UpdateFailure::from_code(0), None);
         assert_eq!(UpdateFailure::from_code(99), None);
     }
@@ -606,9 +837,52 @@ mod tests {
             Key::UpdateErrorReplace
         );
         assert_eq!(
+            failure_message_key(UpdateFailure::Broken.code() as u32),
+            Key::UpdateErrorBroken
+        );
+        assert_eq!(
             failure_message_key(UpdateFailure::NotInstalled.code() as u32),
             Key::UpdateErrorOther
         );
         assert_eq!(failure_message_key(99), Key::UpdateErrorOther);
+    }
+
+    #[test]
+    fn outcome_guard_publishes_only_on_drop_and_on_panic() {
+        let slot = OutcomeSlot::new();
+        {
+            let mut guard = OutcomeGuard::new(|failed| slot.set(failed));
+            // Nothing published while the work is still running.
+            assert_eq!(slot.take(), None);
+            guard.set_failed(false);
+            assert_eq!(slot.take(), None);
+        }
+        assert_eq!(slot.take(), Some(false));
+        assert_eq!(slot.take(), None);
+
+        {
+            let mut guard = OutcomeGuard::new(|failed| slot.set(failed));
+            guard.set_failed(true);
+            assert_eq!(slot.take(), None);
+        }
+        assert_eq!(slot.take(), Some(true));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = OutcomeGuard::new(|failed| slot.set(failed));
+            panic!("simulated worker panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(slot.take(), Some(true));
+    }
+
+    #[test]
+    fn launch_failure_uses_install_launch_failed_message() {
+        let err = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let msg = launch_failure_message(Language::English, &err);
+        assert!(
+            msg.contains("couldn't be launched"),
+            "unexpected launch failure message: {msg}"
+        );
+        assert!(!relaunch_in_tray(0));
     }
 }

@@ -400,6 +400,8 @@ pub struct SettingsState {
     pub update_available: bool,
     /// Running from the installed copy in Program Files (offers one-click install).
     pub update_in_place: bool,
+    /// A previous one-click update install failed: fall back to opening the release page.
+    pub update_failed: bool,
     /// The version of a known newer release, if any.
     pub update_version: Option<String>,
     /// What the rows tell about their last use, in place of their description.
@@ -522,7 +524,7 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         SettingId::ManageRules => Control::Button(Key::SettingRulesButton),
         SettingId::CheckUpdates => Control::Toggle(state.check_updates),
         SettingId::CheckUpdatesNow => Control::Button(if state.update_available {
-            if state.update_in_place {
+            if state.update_in_place && !state.update_failed {
                 Key::UpdateInstallButton
             } else {
                 Key::UpdateDownload
@@ -630,7 +632,9 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::RecordInBackground => Command::ToggleRecordInBackground,
         SettingId::ManageRules => Command::ShowRules,
         SettingId::CheckUpdates => Command::ToggleCheckUpdates,
-        SettingId::CheckUpdatesNow if state.update_available && state.update_in_place => {
+        SettingId::CheckUpdatesNow
+            if state.update_available && state.update_in_place && !state.update_failed =>
+        {
             Command::InstallUpdate
         }
         SettingId::CheckUpdatesNow if state.update_available => Command::OpenUpdatePage,
@@ -2409,6 +2413,32 @@ mod tests {
         let rect = control_of(&view, SettingId::CheckUpdatesNow);
         assert_eq!(
             click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
+    }
+
+    #[test]
+    fn failed_install_offers_release_page() {
+        let state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_failed: true,
+            update_version: Some("1.2.3".to_owned()),
+            ..SettingsState::default()
+        };
+        assert_eq!(
+            control_for(SettingId::CheckUpdatesNow, &state),
+            Control::Button(Key::UpdateDownload)
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
+        assert_eq!(
+            view.command_for(SettingId::CheckUpdatesNow, None),
             Some(Command::OpenUpdatePage)
         );
     }

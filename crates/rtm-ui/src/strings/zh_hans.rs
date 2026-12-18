@@ -719,6 +719,10 @@ pub(super) static TABLE: super::Table = super::table(&[
         UpdateErrorReplace,
         "无法替换程序文件。当前版本仍处于安装状态。",
     ),
+    (
+        UpdateErrorBroken,
+        "无法替换或恢复程序文件。请从版本发布页面重新下载 RustTaskManager。",
+    ),
     (UpdateErrorOther, "意外错误（代码 {error}）。"),
     (UpdateBalloonTitle, "RustTaskManager {version} 已发布"),
     (UpdateBalloonBody, "单击此处更新。"),

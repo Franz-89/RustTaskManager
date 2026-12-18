@@ -845,6 +845,10 @@ pub(super) static TABLE: super::Table = super::table(&[
         UpdateErrorReplace,
         "프로그램 파일을 바꿀 수 없습니다. 현재 버전이 계속 설치되어 있습니다.",
     ),
+    (
+        UpdateErrorBroken,
+        "프로그램 파일을 바꾸거나 복원할 수 없습니다. 릴리스 페이지에서 RustTaskManager를 다시 다운로드하세요.",
+    ),
     (UpdateErrorOther, "예기치 않은 오류(코드 {error})입니다."),
     (
         UpdateBalloonTitle,
