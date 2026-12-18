@@ -10,6 +10,7 @@ pub mod ifeo;
 pub mod install;
 pub mod launch;
 pub mod run_task;
+pub mod self_update;
 pub mod single_instance;
 pub mod tray;
 

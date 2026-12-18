@@ -114,6 +114,7 @@ pub enum SettingId {
     ManageRules,
     CheckUpdates,
     CheckUpdatesNow,
+    UpdateNotes,
     VirusTotalStatus,
     VirusTotal,
     AboutLicense,
@@ -233,6 +234,12 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         SettingId::CheckUpdatesNow,
         Key::SettingUpdatesNowTitle,
         Key::SettingUpdatesNowDesc,
+    ),
+    (
+        Section::Privacy,
+        SettingId::UpdateNotes,
+        Key::SettingUpdateNotesTitle,
+        Key::SettingUpdateNotesDesc,
     ),
     (
         Section::Privacy,
@@ -387,8 +394,16 @@ pub struct SettingsState {
     pub install: InstallStatus,
     /// An update check is running.
     pub update_busy: bool,
-    /// A newer release is known: "Check now" becomes "Download…".
+    /// An elevated one-click update install is running.
+    pub update_installing: bool,
+    /// A newer release is known: "Check now" becomes "Download…" or "Install version …".
     pub update_available: bool,
+    /// Running from the installed copy in Program Files (offers one-click install).
+    pub update_in_place: bool,
+    /// A previous one-click update install failed: fall back to opening the release page.
+    pub update_failed: bool,
+    /// The version of a known newer release, if any.
+    pub update_version: Option<String>,
     /// What the rows tell about their last use, in place of their description.
     pub feedback: Vec<(SettingId, Feedback)>,
 }
@@ -509,10 +524,15 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         SettingId::ManageRules => Control::Button(Key::SettingRulesButton),
         SettingId::CheckUpdates => Control::Toggle(state.check_updates),
         SettingId::CheckUpdatesNow => Control::Button(if state.update_available {
-            Key::UpdateDownload
+            if state.update_in_place && !state.update_failed {
+                Key::UpdateInstallButton
+            } else {
+                Key::UpdateDownload
+            }
         } else {
             Key::UpdateCheckNow
         }),
+        SettingId::UpdateNotes => Control::Button(Key::UpdateNotesButton),
         SettingId::VirusTotal => Control::Button(if state.vt_key_saved {
             Key::SettingVtEdit
         } else {
@@ -528,6 +548,17 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         | SettingId::OfferStartMenu
         | SettingId::OfferInstall
         | SettingId::OfferDismiss => Control::Status,
+    }
+}
+
+/// The label a `Control::Button` shows, filling any `{version}` placeholder from `state`.
+fn button_label(key: Key, state: &SettingsState, language: Language) -> String {
+    let text = language.get(key);
+    if key == Key::UpdateInstallButton {
+        let version = state.update_version.as_deref().unwrap_or_default();
+        text.replace("{version}", version)
+    } else {
+        text.to_owned()
     }
 }
 
@@ -561,8 +592,11 @@ fn is_enabled(id: SettingId, state: &SettingsState) -> bool {
     match id {
         SettingId::ReplaceTaskManager => state.replace_tm != IntegrationState::Unavailable,
         SettingId::StartWithWindows => state.start_with_windows != IntegrationState::Unavailable,
-        // A check in flight cannot be repeated; the download is always possible.
-        SettingId::CheckUpdatesNow => !state.update_busy || state.update_available,
+        // A check in flight cannot be repeated; an install in flight disables the row.
+        SettingId::CheckUpdatesNow => {
+            !state.update_installing && (!state.update_busy || state.update_available)
+        }
+        SettingId::UpdateNotes => state.update_available,
         _ => true,
     }
 }
@@ -598,8 +632,14 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::RecordInBackground => Command::ToggleRecordInBackground,
         SettingId::ManageRules => Command::ShowRules,
         SettingId::CheckUpdates => Command::ToggleCheckUpdates,
+        SettingId::CheckUpdatesNow
+            if state.update_available && state.update_in_place && !state.update_failed =>
+        {
+            Command::InstallUpdate
+        }
         SettingId::CheckUpdatesNow if state.update_available => Command::OpenUpdatePage,
         SettingId::CheckUpdatesNow => Command::CheckUpdatesNow,
+        SettingId::UpdateNotes => Command::OpenUpdatePage,
         SettingId::VirusTotal => Command::VirusTotalSettings,
         SettingId::AboutApp => Command::About,
         SettingId::AboutRepo => Command::OpenRepository,
@@ -953,6 +993,7 @@ pub struct SettingsView {
     hover: Option<Hit>,
     focus: Option<SettingId>,
     nav_focus: Option<Section>,
+    measured_version: Option<String>,
     /// Toggles that changed lately, with the moment they did.
     animations: Vec<(SettingId, Instant)>,
 }
@@ -1017,9 +1058,22 @@ impl SettingsView {
                 replace_tm: IntegrationState::Broken { repairable: false },
                 ..SettingsState::default()
             },
-            // A known newer release: the "Download…" button.
+            // A known newer release: the "Download…" button (portable copy).
             SettingsState {
                 update_available: true,
+                ..SettingsState::default()
+            },
+            // A known newer release on an installed copy: the "Install version …" button.
+            SettingsState {
+                update_available: true,
+                update_in_place: true,
+                update_version: Some(
+                    self.state
+                        .update_version
+                        .as_deref()
+                        .unwrap_or("00.00.00")
+                        .to_owned(),
+                ),
                 ..SettingsState::default()
             },
         ];
@@ -1033,7 +1087,8 @@ impl SettingsView {
                 if let Control::Button(key) = control_for(id, state)
                     && !buttons.iter().any(|(other, _)| *other == key)
                 {
-                    buttons.push((key, gfx.measure(language.get(key), TextStyle::Body)?));
+                    let label = button_label(key, state, language);
+                    buttons.push((key, gfx.measure(&label, TextStyle::Body)?));
                 }
                 title = title.max(gfx.measure(&row_title(id, state, language), TextStyle::Body)?);
                 if shows_warning(id, state) {
@@ -1051,8 +1106,15 @@ impl SettingsView {
             ));
         }
         self.texts = metrics;
+        self.measured_version = self.state.update_version.clone();
         self.relayout();
         Ok(())
+    }
+
+    /// Whether `update_version` changed since the last [`Self::measure`], so the install button
+    /// width and layout need re-measuring.
+    pub fn needs_measure(&self) -> bool {
+        !self.texts.rows.is_empty() && self.measured_version != self.state.update_version
     }
 
     /// Called when the page opens: the next `set_state` is a fresh start, not a change.
@@ -1417,12 +1479,16 @@ impl SettingsView {
                 row.control.height() / 2.0
             }
             Control::Button(key) => {
-                gfx.button(row.control, self.hover == Some(Hit::Control(row.id)));
+                gfx.button(
+                    row.control,
+                    enabled && self.hover == Some(Hit::Control(row.id)),
+                );
+                let label = button_label(key, &self.state, context.language);
                 gfx.text(
-                    context.language.get(key),
+                    &label,
                     row.control,
                     TextStyle::Center,
-                    theme.text,
+                    if enabled { theme.text } else { theme.secondary },
                 )?;
                 8.0
             }
@@ -2302,6 +2368,184 @@ mod tests {
             SettingId::CheckUpdatesNow,
             &updates_state(true, true)
         ));
+    }
+
+    #[test]
+    fn installed_copy_offers_install_button() {
+        let mut state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: Some("1.2.3".to_owned()),
+            ..SettingsState::default()
+        };
+        assert_eq!(
+            control_for(SettingId::CheckUpdatesNow, &state),
+            Control::Button(Key::UpdateInstallButton)
+        );
+        assert_eq!(
+            button_label(Key::UpdateInstallButton, &state, Language::English),
+            "Install version 1.2.3"
+        );
+        assert_eq!(
+            button_label(Key::UpdateInstallButton, &state, Language::Italian),
+            "Installa la versione 1.2.3"
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state.clone());
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(click(&mut view, rect).command, Some(Command::InstallUpdate));
+        // Disabled while an update install is in progress.
+        state.update_installing = true;
+        assert!(!is_enabled(SettingId::CheckUpdatesNow, &state));
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(click(&mut view, rect).command, None);
+        assert_eq!(view.command_for(SettingId::CheckUpdatesNow, None), None);
+    }
+
+    #[test]
+    fn portable_copy_keeps_release_page() {
+        let state = SettingsState {
+            update_available: true,
+            update_in_place: false,
+            update_version: Some("1.2.3".to_owned()),
+            ..SettingsState::default()
+        };
+        assert_eq!(
+            control_for(SettingId::CheckUpdatesNow, &state),
+            Control::Button(Key::UpdateDownload)
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
+    }
+
+    #[test]
+    fn failed_install_offers_release_page() {
+        let state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_failed: true,
+            update_version: Some("1.2.3".to_owned()),
+            ..SettingsState::default()
+        };
+        assert_eq!(
+            control_for(SettingId::CheckUpdatesNow, &state),
+            Control::Button(Key::UpdateDownload)
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
+        assert_eq!(
+            view.command_for(SettingId::CheckUpdatesNow, None),
+            Some(Command::OpenUpdatePage)
+        );
+    }
+
+    #[test]
+    fn install_button_measures_real_update_version_without_placeholder_bias() {
+        let mut gfx = Graphics::new(
+            windows::Win32::Foundation::HWND::default(),
+            (900, 700),
+            Dpi::new(96),
+        )
+        .expect("direct2d context");
+        let mut view = view(900.0, 3000.0);
+        let placeholder_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: None,
+            ..SettingsState::default()
+        };
+        let short_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: Some("1.0.0".to_owned()),
+            ..SettingsState::default()
+        };
+        let long_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: Some("10.20.300".to_owned()),
+            ..SettingsState::default()
+        };
+
+        // Baseline measurement with no known version uses the fallback placeholder ("00.00.00").
+        view.set_state(placeholder_state);
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let placeholder_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+
+        // A shorter real version ("1.0.0") marks the view for re-measurement and measures narrower
+        // than the placeholder ("00.00.00").
+        view.set_state(short_state);
+        assert!(view.needs_measure());
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let short_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+        assert!(
+            short_width < placeholder_width,
+            "expected short version width ({short_width}) < placeholder width ({placeholder_width})"
+        );
+
+        // A longer real version ("10.20.300") marks the view for re-measurement and measures wider
+        // than the placeholder.
+        view.set_state(long_state);
+        assert!(view.needs_measure());
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let long_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+        assert!(
+            long_width > placeholder_width,
+            "expected long version width ({long_width}) > placeholder width ({placeholder_width})"
+        );
+    }
+
+    #[test]
+    fn release_notes_row_needs_an_update() {
+        let privacy_rows: Vec<_> = ROWS
+            .iter()
+            .filter(|row| row.0 == Section::Privacy)
+            .map(|row| row.1)
+            .collect();
+        let check_pos = privacy_rows
+            .iter()
+            .position(|&id| id == SettingId::CheckUpdatesNow)
+            .expect("CheckUpdatesNow in Privacy");
+        assert_eq!(
+            privacy_rows.get(check_pos + 1),
+            Some(&SettingId::UpdateNotes)
+        );
+
+        let mut state = SettingsState::default();
+        assert_eq!(
+            control_for(SettingId::UpdateNotes, &state),
+            Control::Button(Key::UpdateNotesButton)
+        );
+        assert!(!is_enabled(SettingId::UpdateNotes, &state));
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state.clone());
+        let rect = control_of(&view, SettingId::UpdateNotes);
+        assert_eq!(click(&mut view, rect).command, None);
+        assert_eq!(view.command_for(SettingId::UpdateNotes, None), None);
+        assert!(!view.focusable().contains(&SettingId::UpdateNotes));
+
+        state.update_available = true;
+        assert!(is_enabled(SettingId::UpdateNotes, &state));
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::UpdateNotes);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
     }
 
     #[test]

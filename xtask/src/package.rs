@@ -1,5 +1,6 @@
 //! `cargo xtask package`: builds the release `rtm.exe`, zips it with the documentation and
-//! licences, writes a `.sha256` file and optionally fills the winget manifest templates.
+//! licences, writes the bare executable and a `.sha256` file and optionally fills the winget
+//! manifest templates.
 //!
 //! Only the standard library is used. The zip is written by `tar.exe` (bsdtar, shipped with
 //! Windows 10 1803 and later) with `-a`, which picks the zip format from the `.zip` extension.
@@ -19,7 +20,8 @@ pub const PACKAGE_HELP: &str = "\
 
 Builds the release rtm.exe for the target (default x86_64), then writes
 target/package/RustTaskManager-<version>-<arch>.zip (rtm.exe, README.md, LICENSE-MIT,
-LICENSE-APACHE) and a .sha256 file next to it. <arch> is x64 or arm64.
+LICENSE-APACHE), a .sha256 file and the bare RustTaskManager-<version>-<arch>.exe next to it.
+<arch> is x64 or arm64.
   --target X        x86_64 (x64) or aarch64 (arm64). The ARM64 build only cross-compiles on x64
                     when the MSVC ARM64 tools and the Rust target are installed.
   --version X       Package version (default: the workspace version in Cargo.toml).
@@ -145,6 +147,10 @@ pub fn normalize_version(text: &str) -> Result<String, String> {
 
 pub fn zip_name(version: &str, arch: Arch) -> String {
     format!("RustTaskManager-{version}-{}.zip", arch.label())
+}
+
+pub fn exe_name(version: &str, arch: Arch) -> String {
+    format!("RustTaskManager-{version}-{}.exe", arch.label())
 }
 
 /// The version of `[workspace.package]` in the root `Cargo.toml`.
@@ -361,6 +367,9 @@ fn build_package(
     if !status.success() {
         return Err("tar.exe failed to create the zip".into());
     }
+    let bare_exe = out_dir.join(exe_name(version, arch));
+    fs::copy(stage.join("rtm.exe"), &bare_exe)
+        .map_err(|error| format!("could not copy {}: {error}", bare_exe.display()))?;
     fs::remove_dir_all(&stage)?;
 
     let hash = sha256_hex(&fs::read(&zip)?);
@@ -369,6 +378,7 @@ fn build_package(
         out_dir.join(format!("{name}.sha256")),
         format!("{hash} *{name}\n"),
     )?;
+    println!("exe: {}", bare_exe.display());
     println!("sha256: {hash}");
     Ok(zip)
 }
@@ -478,6 +488,18 @@ mod tests {
         );
         assert_eq!(Arch::Arm64.triple(), "aarch64-pc-windows-msvc");
         assert_eq!(Arch::parse("x86_64"), Some(Arch::X64));
+    }
+
+    #[test]
+    fn exe_name_matches_the_updater() {
+        assert_eq!(
+            exe_name("0.4.0", Arch::X64),
+            "RustTaskManager-0.4.0-x64.exe"
+        );
+        assert_eq!(
+            exe_name("0.4.0", Arch::Arm64),
+            "RustTaskManager-0.4.0-arm64.exe"
+        );
     }
 
     #[test]

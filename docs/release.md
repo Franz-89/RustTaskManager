@@ -1,6 +1,6 @@
 # Pubblicare una release
 
-Il repository del codice (`Franz-89/RustTaskManager`) è **pubblico** e ospita anche le release. La CI compila, impacchetta e pubblica gli zip direttamente qui, con il `GITHUB_TOKEN` integrato di GitHub Actions: non servono repository separati, token personali né secret.
+Il repository del codice (`Franz-89/RustTaskManager`) è **pubblico** e ospita anche le release. La CI compila, impacchetta e pubblica gli zip e gli eseguibili singoli direttamente qui, con il `GITHUB_TOKEN` integrato di GitHub Actions: non servono repository separati, token personali né secret.
 
 Il nome del repository compare in pochi punti, da cambiare insieme se serve:
 
@@ -32,6 +32,7 @@ Le note sono generate dal workflow: la sezione di `CHANGELOG.md` per quella vers
 ## Cosa contiene una release
 
 - gli zip x64 e ARM64 con `rtm.exe`, `README.md` e le licenze;
+- gli eseguibili singoli `RustTaskManager-<versione>-x64.exe` e `RustTaskManager-<versione>-arm64.exe`, usati dall'aggiornamento con un clic della copia installata;
 - le impronte SHA-256;
 - le note di release (testo di `CHANGELOG.md` e l'elenco dei file);
 - il nome del tag e la data.
@@ -40,6 +41,10 @@ Il codice sorgente è pubblico. I log della CI sono visibili secondo le regole d
 
 ## Come arrivano gli aggiornamenti agli utenti
 
-- **Verifica aggiornamenti** (accesa di serie, si spegne dalle impostazioni): all'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager` e, se è più recente, mostra un avviso con il link alla pagina della release. Non scarica né installa nulla.
+- **Verifica aggiornamenti** (accesa di serie, si spegne dalle impostazioni):
+  - All'avvio e al massimo una volta al giorno il programma chiede a `api.github.com` l'ultima release di `Franz-89/RustTaskManager`. Il controllo periodico non scarica nulla da solo.
+  - Per la copia installata, solo il fumetto nell'area di notifica compare una volta per versione; la barra di stato e le Impostazioni continuano invece a mostrare l'aggiornamento finché non viene installato.
+  - Quando fai clic per aggiornare (previa conferma UAC), l'app scarica da `github.com` (reindirizzato al server file di GitHub) e nient'altro l'eseguibile singolo pubblicato nella release (`RustTaskManager-<versione>-x64.exe` o `RustTaskManager-<versione>-arm64.exe`), ne verifica l'impronta SHA-256, sostituisce `rtm.exe` e riavvia l'app.
+  - Le copie portatili invece aprono la pagina della release nel browser.
 - **winget**: dopo l'accettazione dei manifest in `microsoft/winget-pkgs`, `winget install Franz-89.RustTaskManager` e `winget upgrade` installano la versione portabile con il comando `rtm`. Ogni versione richiede un nuovo invio dei manifest.
 - **Download manuale**: dalla pagina delle release del repository, verificando l'impronta `.sha256`.

@@ -154,7 +154,7 @@ strings! {
     SettingRulesTitle => ("Persistent rules", "Regole persistenti"),
     SettingRulesDesc => ("Priority and affinity settings reapplied to a program whenever it starts.", "Priorità e affinità che l'app riapplica a un programma ogni volta che si avvia."),
     SettingRulesButton => ("Manage rules…", "Gestisci regole…"),
-    SettingUpdatesDesc => ("Periodically checks GitHub for a new version. Disabled until you turn it on.", "Contatta ogni tanto GitHub per cercare una nuova versione. Resta disattivato finché non lo attivi."),
+    SettingUpdatesDesc => ("Periodically checks GitHub for a new version. It downloads an update only when you click to install it.", "Contatta ogni tanto GitHub per cercare una nuova versione. Scarica un aggiornamento solo quando fai clic per installarlo."),
     SettingUpdatesNowTitle => ("Check now", "Controlla ora"),
     SettingUpdatesNowDesc => ("Check for a new version now.", "Cerca subito una nuova versione."),
     SettingVtTitle => ("VirusTotal", "VirusTotal"),
@@ -441,6 +441,22 @@ strings! {
     UpdateUnavailable => ("Update information not available", "Informazioni sugli aggiornamenti non disponibili"),
     UiaPaneTabs => ("Details tabs", "Schede dettagli"),
     UpdateFailed => ("Update check failed: {error}", "Verifica aggiornamenti non riuscita: {error}"),
+    UpdateAvailableInstall => ("Version {version} is available: click here to update", "Versione {version} disponibile: fai clic qui per aggiornare"),
+    UpdateInstalling => ("Updating…", "Aggiornamento in corso…"),
+    UpdateDone => ("Updated to version {version}", "Aggiornato alla versione {version}"),
+    UpdateInstallFailedTitle => ("The update could not be installed", "Non è stato possibile installare l'aggiornamento"),
+    UpdateErrorNetwork => ("The download failed. Check the connection and try again.", "Il download non è riuscito. Controlla la connessione e riprova."),
+    UpdateErrorVerify => ("The downloaded file did not match the release and was discarded.", "Il file scaricato non corrisponde alla release ed è stato scartato."),
+    UpdateErrorVersion => ("A newer release appeared in the meantime. Check for updates again.", "Nel frattempo è uscita un'altra versione. Controlla di nuovo gli aggiornamenti."),
+    UpdateErrorReplace => ("The program file could not be replaced. The current version is still installed.", "Non è stato possibile sostituire il file del programma. La versione attuale è ancora installata."),
+    UpdateErrorBroken => ("The program file could not be replaced or restored. Download RustTaskManager again from the release page.", "Non è stato possibile sostituire né ripristinare il file del programma. Scarica di nuovo RustTaskManager dalla pagina della release."),
+    UpdateErrorOther => ("Unexpected error (code {error}).", "Errore imprevisto (codice {error})."),
+    UpdateBalloonTitle => ("RustTaskManager {version} is available", "È disponibile RustTaskManager {version}"),
+    UpdateBalloonBody => ("Click here to update.", "Fai clic qui per aggiornare."),
+    UpdateInstallButton => ("Install version {version}", "Installa la versione {version}"),
+    SettingUpdateNotesTitle => ("What's new", "Novità"),
+    SettingUpdateNotesDesc => ("Open the release page with the list of changes.", "Apri la pagina della release con l'elenco delle modifiche."),
+    UpdateNotesButton => ("Open", "Apri"),
     // Review fixes
     SvcNotRestarted => ("The service restarted, but these dependent services could not be started again:", "Il servizio è stato riavviato, ma non è stato possibile riavviare questi servizi dipendenti:"),
     VtRemoveFailed => ("Could not remove the key: {error}", "Impossibile rimuovere la chiave: {error}"),
@@ -793,5 +809,17 @@ mod tests {
         for (id, language) in cases {
             assert_eq!(Language::from_langid(id), language, "language id {id:#06x}");
         }
+    }
+
+    #[test]
+    fn update_error_broken_text_matches_spec() {
+        assert_eq!(
+            Language::English.get(Key::UpdateErrorBroken),
+            "The program file could not be replaced or restored. Download RustTaskManager again from the release page."
+        );
+        assert_eq!(
+            Language::Italian.get(Key::UpdateErrorBroken),
+            "Non è stato possibile sostituire né ripristinare il file del programma. Scarica di nuovo RustTaskManager dalla pagina della release."
+        );
     }
 }

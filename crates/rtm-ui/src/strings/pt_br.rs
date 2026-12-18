@@ -312,7 +312,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Gerenciar regras…"),
     (
         SettingUpdatesDesc,
-        "Verifica periodicamente se há uma nova versão no GitHub. Fica desativado até você ativar.",
+        "Verifica periodicamente se há uma nova versão no GitHub. Só baixa uma atualização quando você clica para instalá-la.",
     ),
     (SettingUpdatesNowTitle, "Verificar agora"),
     (
@@ -885,6 +885,49 @@ pub(super) static TABLE: super::Table = super::table(&[
     ),
     (UiaPaneTabs, "Abas de detalhes"),
     (UpdateFailed, "Falha ao verificar atualizações: {error}"),
+    (
+        UpdateAvailableInstall,
+        "A versão {version} está disponível: clique aqui para atualizar",
+    ),
+    (UpdateInstalling, "Atualizando…"),
+    (UpdateDone, "Atualizado para a versão {version}"),
+    (
+        UpdateInstallFailedTitle,
+        "Não foi possível instalar a atualização",
+    ),
+    (
+        UpdateErrorNetwork,
+        "Falha no download. Verifique a conexão e tente novamente.",
+    ),
+    (
+        UpdateErrorVerify,
+        "O arquivo baixado não corresponde à versão publicada e foi descartado.",
+    ),
+    (
+        UpdateErrorVersion,
+        "Uma versão mais recente foi publicada nesse meio-tempo. Verifique se há atualizações novamente.",
+    ),
+    (
+        UpdateErrorReplace,
+        "Não foi possível substituir o arquivo do programa. A versão atual continua instalada.",
+    ),
+    (
+        UpdateErrorBroken,
+        "Não foi possível substituir nem restaurar o arquivo do programa. Baixe o RustTaskManager novamente na página da versão.",
+    ),
+    (UpdateErrorOther, "Erro inesperado (código {error})."),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} está disponível",
+    ),
+    (UpdateBalloonBody, "Clique aqui para atualizar."),
+    (UpdateInstallButton, "Instalar a versão {version}"),
+    (SettingUpdateNotesTitle, "Novidades"),
+    (
+        SettingUpdateNotesDesc,
+        "Abrir a página da versão com a lista de alterações.",
+    ),
+    (UpdateNotesButton, "Abrir"),
     (
         SvcNotRestarted,
         "O serviço foi reiniciado, mas estes serviços dependentes não puderam ser iniciados novamente:",

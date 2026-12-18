@@ -6,7 +6,7 @@ use crate::{
     integration::{
         self, about, args,
         compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
-        ifeo, install, run_task,
+        ifeo, install, run_task, self_update,
         single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
         tray::{self, TrayAction},
     },
@@ -78,6 +78,7 @@ const MAX_SEARCH: usize = 1024;
 const MAX_DROPPED: usize = 32;
 const WHEEL_PAGESCROLL: u32 = u32::MAX;
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 thread_local! {
     static WINDOW_THEME: Cell<Option<Theme>> = const { Cell::new(None) };
@@ -155,6 +156,9 @@ pub fn run() -> Result<()> {
     // `--uninstall --dry-run` only prints the steps, as `--uninstall-elevated --dry-run` does.
     if launch_args.uninstall_elevated || (launch_args.uninstall && launch_args.dry_run) {
         std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
+    }
+    if let Some(version) = &launch_args.update_elevated {
+        std::process::exit(self_update::run_update_elevated(version));
     }
     // "Uninstall" in Installed apps: the dialogs and the helper, never the main window.
     if launch_args.uninstall {
@@ -770,6 +774,9 @@ extern "system" fn window_proc(
             match event {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT => {
                     with_app(hwnd, App::restore_from_tray);
+                }
+                NIN_BALLOONUSERCLICK => {
+                    with_app(hwnd, App::balloon_clicked);
                 }
                 WM_CONTEXTMENU => {
                     post(hwnd, SHOW_TRAY_MENU);

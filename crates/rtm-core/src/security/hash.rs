@@ -108,6 +108,11 @@ fn sha256_reader(reader: &mut impl Read) -> io::Result<[u8; 32]> {
     Ok(digest)
 }
 
+/// The SHA-256 of an in-memory byte slice.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    sha256_reader(&mut io::Cursor::new(data)).expect("CNG SHA-256 on in-memory slice failed")
+}
+
 /// The SHA-256 of a file, read in 1 MiB chunks.
 pub fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
     sha256_reader(&mut File::open(path)?)
@@ -164,6 +169,14 @@ mod tests {
         assert_eq!(
             sha256_reader(&mut Dribble(&zeros)).unwrap(),
             sha256_reader(&mut &zeros[..]).unwrap()
+        );
+    }
+
+    #[test]
+    fn sha256_of_abc() {
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

@@ -309,7 +309,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Gérer les règles…"),
     (
         SettingUpdatesDesc,
-        "Recherche régulièrement une nouvelle version sur GitHub. Désactivé jusqu’à son activation.",
+        "Recherche régulièrement une nouvelle version sur GitHub. Une mise à jour n’est téléchargée que lorsque vous cliquez pour l’installer.",
     ),
     (SettingUpdatesNowTitle, "Rechercher maintenant"),
     (
@@ -885,6 +885,49 @@ pub(super) static TABLE: super::Table = super::table(&[
         UpdateFailed,
         "Échec de la recherche de mises à jour : {error}",
     ),
+    (
+        UpdateAvailableInstall,
+        "La version {version} est disponible : cliquez ici pour mettre à jour",
+    ),
+    (UpdateInstalling, "Mise à jour…"),
+    (UpdateDone, "Mis à jour vers la version {version}"),
+    (
+        UpdateInstallFailedTitle,
+        "La mise à jour n’a pas pu être installée",
+    ),
+    (
+        UpdateErrorNetwork,
+        "Le téléchargement a échoué. Vérifiez la connexion et réessayez.",
+    ),
+    (
+        UpdateErrorVerify,
+        "Le fichier téléchargé ne correspondait pas à la publication et a été rejeté.",
+    ),
+    (
+        UpdateErrorVersion,
+        "Une nouvelle version est parue entre-temps. Recherchez à nouveau les mises à jour.",
+    ),
+    (
+        UpdateErrorReplace,
+        "Le fichier du programme n’a pas pu être remplacé. La version actuelle reste installée.",
+    ),
+    (
+        UpdateErrorBroken,
+        "Le fichier du programme n’a pas pu être remplacé ni restauré. Téléchargez à nouveau RustTaskManager depuis la page de la version.",
+    ),
+    (UpdateErrorOther, "Erreur inattendue (code {error})."),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} est disponible",
+    ),
+    (UpdateBalloonBody, "Cliquez ici pour mettre à jour."),
+    (UpdateInstallButton, "Installer la version {version}"),
+    (SettingUpdateNotesTitle, "Nouveautés"),
+    (
+        SettingUpdateNotesDesc,
+        "Ouvrir la page de la version avec la liste des modifications.",
+    ),
+    (UpdateNotesButton, "Ouvrir"),
     (
         SvcNotRestarted,
         "Le service a redémarré, mais ces services dépendants n'ont pas pu être redémarrés :",

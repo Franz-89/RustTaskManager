@@ -291,7 +291,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Управление правилами…"),
     (
         SettingUpdatesDesc,
-        "Периодически проверяет наличие новой версии на GitHub. Отключено до включения пользователем.",
+        "Периодически проверяет наличие новой версии на GitHub. Скачивает обновление только при нажатии на установку.",
     ),
     (SettingUpdatesNowTitle, "Проверить сейчас"),
     (
@@ -840,6 +840,46 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateUnavailable, "Сведения об обновлениях недоступны"),
     (UiaPaneTabs, "Вкладки подробностей"),
     (UpdateFailed, "Не удалось проверить обновления: {error}"),
+    (
+        UpdateAvailableInstall,
+        "Доступна версия {version}: нажмите здесь, чтобы обновить",
+    ),
+    (UpdateInstalling, "Обновление…"),
+    (UpdateDone, "Обновлено до версии {version}"),
+    (UpdateInstallFailedTitle, "Не удалось установить обновление"),
+    (
+        UpdateErrorNetwork,
+        "Не удалось скачать обновление. Проверьте подключение и повторите попытку.",
+    ),
+    (
+        UpdateErrorVerify,
+        "Скачанный файл не соответствует выпуску и был отклонён.",
+    ),
+    (
+        UpdateErrorVersion,
+        "Тем временем вышел более новый выпуск. Проверьте обновления ещё раз.",
+    ),
+    (
+        UpdateErrorReplace,
+        "Не удалось заменить файл программы. Текущая версия осталась установленной.",
+    ),
+    (
+        UpdateErrorBroken,
+        "Не удалось заменить или восстановить файл программы. Скачайте RustTaskManager снова со страницы выпуска.",
+    ),
+    (UpdateErrorOther, "Непредвиденная ошибка (код {error})."),
+    (
+        UpdateBalloonTitle,
+        "Доступна версия RustTaskManager {version}",
+    ),
+    (UpdateBalloonBody, "Нажмите здесь, чтобы обновить."),
+    (UpdateInstallButton, "Установить версию {version}"),
+    (SettingUpdateNotesTitle, "Что нового"),
+    (
+        SettingUpdateNotesDesc,
+        "Открыть страницу выпуска со списком изменений.",
+    ),
+    (UpdateNotesButton, "Открыть"),
     (
         SvcNotRestarted,
         "Служба перезапущена, но не удалось снова запустить следующие зависимые службы:",

@@ -258,7 +258,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "管理规则…"),
     (
         SettingUpdatesDesc,
-        "定期在 GitHub 上检查新版本。默认关闭，需手动启用。",
+        "定期在 GitHub 上检查新版本。仅在你点击安装时才会下载更新。",
     ),
     (SettingUpdatesNowTitle, "立即检查"),
     (SettingUpdatesNowDesc, "立即检查新版本。"),
@@ -702,6 +702,34 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateUnavailable, "无法获取更新信息"),
     (UiaPaneTabs, "详细信息选项卡"),
     (UpdateFailed, "检查更新失败：{error}"),
+    (
+        UpdateAvailableInstall,
+        "版本 {version} 已发布：单击此处更新",
+    ),
+    (UpdateInstalling, "正在更新…"),
+    (UpdateDone, "已更新至版本 {version}"),
+    (UpdateInstallFailedTitle, "无法安装更新"),
+    (UpdateErrorNetwork, "下载失败。请检查网络连接并重试。"),
+    (UpdateErrorVerify, "下载的文件与发布版本不匹配，已丢弃。"),
+    (
+        UpdateErrorVersion,
+        "在此期间发布了更新的版本。请重新检查更新。",
+    ),
+    (
+        UpdateErrorReplace,
+        "无法替换程序文件。当前版本仍处于安装状态。",
+    ),
+    (
+        UpdateErrorBroken,
+        "无法替换或恢复程序文件。请从版本发布页面重新下载 RustTaskManager。",
+    ),
+    (UpdateErrorOther, "意外错误（代码 {error}）。"),
+    (UpdateBalloonTitle, "RustTaskManager {version} 已发布"),
+    (UpdateBalloonBody, "单击此处更新。"),
+    (UpdateInstallButton, "安装版本 {version}"),
+    (SettingUpdateNotesTitle, "更新内容"),
+    (SettingUpdateNotesDesc, "打开包含更改列表的版本发布页面。"),
+    (UpdateNotesButton, "打开"),
     (
         SvcNotRestarted,
         "服务已重新启动，但无法再次启动以下依赖服务：",

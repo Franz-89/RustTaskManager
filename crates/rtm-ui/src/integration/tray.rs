@@ -19,9 +19,9 @@ use windows_sys::{
         },
         UI::{
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-                NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
-                Shell_NotifyIconW,
+                NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO,
+                NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+                NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu,
@@ -191,7 +191,7 @@ impl TrayIcon {
             let mut nid = self.base_data();
             nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             nid.hIcon = self.icon;
-            write_tip(&mut nid.szTip, &self.tip);
+            write_wide(&mut nid.szTip, &self.tip);
             // SAFETY: `nid` is fully initialized with valid cbSize and live HWND/HICON.
             let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
             if ok == 0 {
@@ -205,6 +205,24 @@ impl TrayIcon {
             // SAFETY: `old_icon` was previously replaced in Shell_NotifyIconW and is owned here.
             unsafe { DestroyIcon(old_icon) };
         }
+    }
+
+    /// Displays a notification balloon attached to the tray icon. Returns `true` when the shell
+    /// accepted the notification.
+    pub fn show_balloon(&mut self, title: &str, text: &str) -> bool {
+        if !self.added {
+            self.add();
+        }
+        if !self.added {
+            return false;
+        }
+        let mut nid = self.base_data();
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        write_wide(&mut nid.szInfoTitle, title);
+        write_wide(&mut nid.szInfo, text);
+        // SAFETY: `nid` is initialized with valid cbSize, live HWND, and NUL-terminated UTF-16 buffers.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
     }
 
     /// Re-adds the icon after receiving `TaskbarCreated` (e.g. when Windows Explorer restarts).
@@ -221,7 +239,7 @@ impl TrayIcon {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid.uCallbackMessage = self.callback_msg;
         nid.hIcon = self.icon;
-        write_tip(&mut nid.szTip, &self.tip);
+        write_wide(&mut nid.szTip, &self.tip);
 
         // SAFETY: `nid` is initialized and references the live window and owned icon.
         if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0 {
@@ -261,15 +279,20 @@ impl Drop for TrayIcon {
     }
 }
 
-fn write_tip(dest: &mut [u16; 128], text: &str) {
+fn write_wide(dest: &mut [u16], text: &str) {
     dest.fill(0);
+    if dest.is_empty() {
+        return;
+    }
     let mut i = 0;
-    for unit in text.encode_utf16() {
-        if i + 1 >= dest.len() {
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if i + encoded.len() >= dest.len() {
             break;
         }
-        dest[i] = unit;
-        i += 1;
+        dest[i..i + encoded.len()].copy_from_slice(encoded);
+        i += encoded.len();
     }
     dest[i] = 0;
 }
@@ -524,5 +547,27 @@ mod tests {
         let fmt = NumberFormat::current(Language::English);
         let tip = format_tooltip(12.4, 60.8, Language::English, &fmt);
         assert_eq!(tip, "CPU 12% · Memory 61%");
+    }
+
+    #[test]
+    fn write_wide_truncates_and_nul_terminates() {
+        let mut buf = [0xffffu16; 6];
+        write_wide(&mut buf, "abcdefghi");
+        assert_eq!(
+            buf,
+            [
+                b'a' as u16,
+                b'b' as u16,
+                b'c' as u16,
+                b'd' as u16,
+                b'e' as u16,
+                0
+            ]
+        );
+
+        // Surrogate pair (U+1F680 takes 2 UTF-16 code units) must not be split.
+        let mut emoji_buf = [0xffffu16; 4];
+        write_wide(&mut emoji_buf, "ab🚀");
+        assert_eq!(emoji_buf, [b'a' as u16, b'b' as u16, 0, 0]);
     }
 }

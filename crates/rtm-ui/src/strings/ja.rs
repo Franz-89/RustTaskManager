@@ -297,7 +297,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "ルールを管理…"),
     (
         SettingUpdatesDesc,
-        "GitHub で新しいバージョンを定期的に確認します。オンにするまで無効です。",
+        "GitHub で新しいバージョンを定期的に確認します。インストールをクリックしたときのみ更新プログラムをダウンロードします。",
     ),
     (SettingUpdatesNowTitle, "今すぐ確認"),
     (
@@ -861,6 +861,49 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateUnavailable, "更新情報を取得できません"),
     (UiaPaneTabs, "詳細タブ"),
     (UpdateFailed, "更新の確認に失敗しました: {error}"),
+    (
+        UpdateAvailableInstall,
+        "バージョン {version} を利用できます: ここをクリックして更新",
+    ),
+    (UpdateInstalling, "更新中…"),
+    (UpdateDone, "バージョン {version} に更新しました"),
+    (
+        UpdateInstallFailedTitle,
+        "更新をインストールできませんでした",
+    ),
+    (
+        UpdateErrorNetwork,
+        "ダウンロードに失敗しました。接続を確認してもう一度お試しください。",
+    ),
+    (
+        UpdateErrorVerify,
+        "ダウンロードしたファイルはリリースと一致しなかったため破棄されました。",
+    ),
+    (
+        UpdateErrorVersion,
+        "その間に新しいリリースが公開されました。更新をもう一度確認してください。",
+    ),
+    (
+        UpdateErrorReplace,
+        "プログラム ファイルを置き換えられませんでした。現在のバージョンが引き続きインストールされています。",
+    ),
+    (
+        UpdateErrorBroken,
+        "プログラム ファイルを置き換えることも復元することもできませんでした。リリース ページから RustTaskManager をもう一度ダウンロードしてください。",
+    ),
+    (UpdateErrorOther, "予期しないエラー (コード {error})。"),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} を利用できます",
+    ),
+    (UpdateBalloonBody, "ここをクリックして更新してください。"),
+    (UpdateInstallButton, "バージョン {version} をインストール"),
+    (SettingUpdateNotesTitle, "新機能"),
+    (
+        SettingUpdateNotesDesc,
+        "変更点の一覧があるリリース ページを開きます。",
+    ),
+    (UpdateNotesButton, "開く"),
     (
         SvcNotRestarted,
         "サービスは再起動しましたが、次の依存サービスを再開できませんでした:",

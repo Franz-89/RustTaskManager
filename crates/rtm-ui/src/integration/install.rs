@@ -56,14 +56,14 @@ use windows_sys::{
 };
 
 const FOLDER_NAME: &str = "RustTaskManager";
-const EXE_NAME: &str = "rtm.exe";
+pub(super) const EXE_NAME: &str = "rtm.exe";
 const UNINSTALL_SUBKEY: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager");
 const UNINSTALL_SUBKEY_DISPLAY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The version of this exe, compared with the installed copy's.
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(super) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code bit of the install helper: everything was installed except the IFEO step, whose
 /// Win32 error is in the low 16 bits. It is the "customer" bit, which no Win32 error or
 /// HRESULT sets on its own.
@@ -423,7 +423,7 @@ fn io_code(error: &std::io::Error) -> u32 {
     error.raw_os_error().map_or(1, |code| code as u32)
 }
 
-fn schedule_delete_at_reboot(path: &Path) {
+pub(super) fn schedule_delete_at_reboot(path: &Path) {
     let path = wide_path(path);
     // SAFETY: `path` is NUL-terminated; a null destination asks for deletion at reboot.
     unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
@@ -605,7 +605,7 @@ fn system_cmd() -> Option<PathBuf> {
 
 /// Moves an elevated helper out of the folder it was started from, which may be the one it
 /// is about to replace or delete.
-fn leave_current_dir() {
+pub(super) fn leave_current_dir() {
     if let Some(system) = system_dir() {
         let _ = env::set_current_dir(system);
     }
@@ -801,7 +801,7 @@ pub fn run_uninstall_elevated(dry_run: bool) -> i32 {
 
 /// Shows an error of an install or uninstall: through the window when there is one, else
 /// right away (a launch without a window, such as `--uninstall`).
-fn report(owner_id: isize, language: Language, instruction: Key, content: &str) {
+pub(super) fn report(owner_id: isize, language: Language, instruction: Key, content: &str) {
     let title = language.get(Key::Title);
     if owner_id == 0 {
         show_error_dialog(null_mut(), title, language.get(instruction), content);
@@ -823,12 +823,12 @@ fn failure_text(code: u32, language: Language, cancelled: Key) -> String {
 /// window; the Settings page reads everything again when it ends. Without an owner window
 /// (a launch that never opens one) the caller waits for the worker, or the process would end
 /// under it. `work` is held until the flow ends, however it ends (a panic included).
-fn run_flow(
+pub(super) fn run_flow(
     owner: HWND,
     name: &str,
     work: ElevatedWork,
     flow: impl FnOnce(isize) + Send + 'static,
-) {
+) -> bool {
     let owner_id = owner as isize;
     let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
         let _com = ComGuard::init();
@@ -840,12 +840,14 @@ fn run_flow(
             super::post_settings_refresh(owner_id);
         }
     });
+    let ok = spawned.is_ok();
     // A failed spawn drops the closure, and the lock with it.
     if let Ok(worker) = spawned
         && owner.is_null()
     {
         let _ = worker.join();
     }
+    ok
 }
 
 /// The running instance that must give way: the installed copy, under its own name or a
@@ -901,7 +903,7 @@ fn capture_installed_peer() -> Option<Peer> {
 
 /// Starts the installed exe without elevation (an elevated window would hand its rights to
 /// everything the user opens from it).
-fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
+pub(super) fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
     let dir = exe.parent().unwrap_or(exe);
     if is_elevated() {
         let path = wide_path(exe);

@@ -206,6 +206,8 @@ pub enum Command {
     ToggleCheckUpdates,
     CheckUpdatesNow,
     OpenUpdatePage,
+    /// Download and install the available update via the elevated helper.
+    InstallUpdate,
     /// Open the project page in the browser.
     OpenRepository,
     /// Install (or update) the copy in Program Files with these integrations.

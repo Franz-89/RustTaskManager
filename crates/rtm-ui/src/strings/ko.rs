@@ -285,7 +285,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "규칙 관리…"),
     (
         SettingUpdatesDesc,
-        "GitHub에서 새 버전을 주기적으로 확인합니다. 직접 켜기 전까지는 꺼져 있습니다.",
+        "GitHub에서 새 버전을 주기적으로 확인합니다. 설치를 클릭할 때만 업데이트를 다운로드합니다.",
     ),
     (SettingUpdatesNowTitle, "지금 확인"),
     (SettingUpdatesNowDesc, "지금 새 버전을 확인합니다."),
@@ -822,6 +822,46 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateUnavailable, "업데이트 정보를 사용할 수 없습니다"),
     (UiaPaneTabs, "세부 정보 탭"),
     (UpdateFailed, "업데이트 확인 실패: {error}"),
+    (
+        UpdateAvailableInstall,
+        "버전 {version}을 사용할 수 있습니다: 업데이트하려면 여기를 클릭하세요",
+    ),
+    (UpdateInstalling, "업데이트하는 중…"),
+    (UpdateDone, "버전 {version}(으)로 업데이트됨"),
+    (UpdateInstallFailedTitle, "업데이트를 설치할 수 없습니다"),
+    (
+        UpdateErrorNetwork,
+        "다운로드하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+    ),
+    (
+        UpdateErrorVerify,
+        "다운로드한 파일이 릴리스와 일치하지 않아 삭제되었습니다.",
+    ),
+    (
+        UpdateErrorVersion,
+        "그사이에 새 릴리스가 출시되었습니다. 업데이트를 다시 확인하세요.",
+    ),
+    (
+        UpdateErrorReplace,
+        "프로그램 파일을 바꿀 수 없습니다. 현재 버전이 계속 설치되어 있습니다.",
+    ),
+    (
+        UpdateErrorBroken,
+        "프로그램 파일을 바꾸거나 복원할 수 없습니다. 릴리스 페이지에서 RustTaskManager를 다시 다운로드하세요.",
+    ),
+    (UpdateErrorOther, "예기치 않은 오류(코드 {error})입니다."),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version}을 사용할 수 있습니다",
+    ),
+    (UpdateBalloonBody, "업데이트하려면 여기를 클릭하세요."),
+    (UpdateInstallButton, "버전 {version} 설치"),
+    (SettingUpdateNotesTitle, "새로운 기능"),
+    (
+        SettingUpdateNotesDesc,
+        "변경 목록이 있는 릴리스 페이지를 엽니다.",
+    ),
+    (UpdateNotesButton, "열기"),
     (
         SvcNotRestarted,
         "서비스가 다시 시작되었지만 다음 종속 서비스를 다시 시작하지 못했습니다:",

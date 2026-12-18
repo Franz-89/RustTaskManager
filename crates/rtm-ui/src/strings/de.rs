@@ -297,7 +297,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Regeln verwalten…"),
     (
         SettingUpdatesDesc,
-        "Sucht regelmäßig auf GitHub nach einer neuen Version. Bleibt deaktiviert, bis du die Option aktivierst.",
+        "Sucht regelmäßig auf GitHub nach einer neuen Version. Ein Update wird nur heruntergeladen, wenn du zum Installieren klickst.",
     ),
     (SettingUpdatesNowTitle, "Jetzt suchen"),
     (
@@ -897,6 +897,49 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateUnavailable, "Updateinformationen nicht verfügbar"),
     (UiaPaneTabs, "Detailregisterkarten"),
     (UpdateFailed, "Suche nach Updates fehlgeschlagen: {error}"),
+    (
+        UpdateAvailableInstall,
+        "Version {version} ist verfügbar: hier klicken, um zu aktualisieren",
+    ),
+    (UpdateInstalling, "Wird aktualisiert…"),
+    (UpdateDone, "Auf Version {version} aktualisiert"),
+    (
+        UpdateInstallFailedTitle,
+        "Das Update konnte nicht installiert werden",
+    ),
+    (
+        UpdateErrorNetwork,
+        "Der Download ist fehlgeschlagen. Prüfe die Verbindung und versuche es erneut.",
+    ),
+    (
+        UpdateErrorVerify,
+        "Die heruntergeladene Datei entsprach nicht dem Release und wurde verworfen.",
+    ),
+    (
+        UpdateErrorVersion,
+        "Inzwischen ist eine neuere Version erschienen. Suche erneut nach Updates.",
+    ),
+    (
+        UpdateErrorReplace,
+        "Die Programmdatei konnte nicht ersetzt werden. Die aktuelle Version ist weiterhin installiert.",
+    ),
+    (
+        UpdateErrorBroken,
+        "Die Programmdatei konnte nicht ersetzt oder wiederhergestellt werden. Lade RustTaskManager erneut von der Versionsseite herunter.",
+    ),
+    (UpdateErrorOther, "Unerwarteter Fehler (Code {error})."),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} ist verfügbar",
+    ),
+    (UpdateBalloonBody, "Hier klicken, um zu aktualisieren."),
+    (UpdateInstallButton, "Version {version} installieren"),
+    (SettingUpdateNotesTitle, "Neuigkeiten"),
+    (
+        SettingUpdateNotesDesc,
+        "Versionsseite mit der Liste der Änderungen öffnen.",
+    ),
+    (UpdateNotesButton, "Öffnen"),
     (
         SvcNotRestarted,
         "Der Dienst wurde neu gestartet, aber diese abhängigen Dienste konnten nicht erneut gestartet werden:",

@@ -42,6 +42,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// Unix time of the last update check (0 = never).
     pub last_update_check: u64,
+    /// Version already announced with a tray balloon notification (empty = none).
+    pub update_notified: String,
     /// The version for which "Not now" hid the install card.
     pub install_prompt_dismissed: Option<String>,
 }
@@ -66,6 +68,7 @@ impl Default for Settings {
             details_height: 0,
             check_updates: true,
             last_update_check: 0,
+            update_notified: String::new(),
             install_prompt_dismissed: None,
         }
     }
@@ -170,6 +173,9 @@ impl Settings {
                         settings.last_update_check = time;
                     }
                 }
+                ("updates", "notified") => {
+                    settings.update_notified = parse_version(value).unwrap_or_default();
+                }
                 ("services", "non_microsoft") => {
                     set_bool(&mut settings.services_non_microsoft, value);
                 }
@@ -231,7 +237,7 @@ impl Settings {
         };
         let _ = writeln!(
             text,
-            "[view]\ntab={tab}\ntheme={}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\ninstall_dismissed={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\n\n[columns]",
+            "[view]\ntab={tab}\ntheme={}\nmode={}\nsort={}\ndescending={}\nrefresh_ms={}\ncpu_per_core={}\ndetails_height={}\n\n[actions]\nskip_end_task_confirmation={}\n\n[integration]\nalways_on_top={}\ncompact_mode={}\nminimize_to_tray={}\ninstall_dismissed={}\n\n[history]\nrecord_in_background={}\n\n[services]\nnon_microsoft={}\n\n[updates]\ncheck={}\nlast_check={}\nnotified={}\n\n[columns]",
             self.theme.id(),
             self.mode.id(),
             self.sort.column.id(),
@@ -248,6 +254,7 @@ impl Settings {
             u8::from(self.services_non_microsoft),
             u8::from(self.check_updates),
             self.last_update_check,
+            self.update_notified,
         );
         for ColumnSetting {
             column,
@@ -353,13 +360,16 @@ mod tests {
             details_height: 312,
             check_updates: true,
             last_update_check: 1_800_000_000,
+            update_notified: "0.4.0".to_owned(),
             install_prompt_dismissed: Some("0.2.0".to_owned()),
             ..Settings::default()
         };
         settings.columns.swap(0, 3);
         settings.columns[0].width = 131;
         settings.columns[1].visible = false;
-        assert_eq!(Settings::parse(&settings.serialize()), settings);
+        let serialized = settings.serialize();
+        assert!(serialized.contains("[updates]\ncheck=1\nlast_check=1800000000\nnotified=0.4.0\n"));
+        assert_eq!(Settings::parse(&serialized), settings);
         assert_eq!(
             Settings::parse(&Settings::default().serialize()),
             Settings::default()
