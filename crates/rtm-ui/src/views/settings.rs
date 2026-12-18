@@ -753,7 +753,7 @@ fn description_lines_of_text(
         };
         return wrap_widths(words, text.space, width).len();
     }
-    let chars = [Language::English, Language::Italian]
+    let chars = Language::ALL
         .iter()
         .map(|&language| {
             let base = language.get(row_keys(id).1).chars().count();
@@ -1627,7 +1627,7 @@ mod tests {
     #[test]
     fn every_row_has_title_and_description() {
         for (_, _, title, description) in ROWS {
-            for language in [Language::English, Language::Italian] {
+            for language in Language::ALL {
                 assert!(!language.get(*title).trim().is_empty());
                 assert!(!language.get(*description).trim().is_empty());
             }
