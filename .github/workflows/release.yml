@@ -187,6 +187,7 @@ jobs:
           path: |
             target/package/RustTaskManager-*.zip
             target/package/RustTaskManager-*.sha256
+            target/package/RustTaskManager-*.exe
           if-no-files-found: error
 
   release:
@@ -231,6 +232,8 @@ jobs:
             echo
             echo "- \`RustTaskManager-$version-x64.zip\`: Windows 10/11 on Intel and AMD (x64)."
             echo "- \`RustTaskManager-$version-arm64.zip\`: Windows 11 on ARM64."
+            echo "- \`RustTaskManager-$version-x64.exe\`: standalone executable for x64 (used by the built-in updater)."
+            echo "- \`RustTaskManager-$version-arm64.exe\`: standalone executable for ARM64 (used by the built-in updater)."
             echo "- The \`.sha256\` file next to each zip holds its SHA-256 checksum."
             echo
             echo "The zip is portable: unpack it and run \`rtm.exe\`. The executable is not code-signed, so Windows SmartScreen may show a warning on first run."
@@ -255,7 +258,7 @@ jobs:
             if [ "$MODE" = "draft" ]; then draft="--draft"; fi
           fi
           ls -l dist
-          gh release create "$tag" dist/*.zip dist/*.sha256 \
+          gh release create "$tag" dist/*.zip dist/*.sha256 dist/*.exe \
             --repo "$GITHUB_REPOSITORY" \
             --title "RustTaskManager ${tag#v}" \
             --notes-file release-notes.md \
