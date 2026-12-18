@@ -52,7 +52,7 @@ Nelle copie portatili gli avvisi restano quelli di oggi (aprono la pagina della 
 1. Il processo normale avvia l'helper elevato (`rtm.exe --update-elevated <versione>`), con la conferma UAC, e aspetta il risultato.
 2. L'helper elevato rilegge la release da GitHub, sceglie l'exe per l'architettura giusta, lo scarica in una cartella accessibile solo agli amministratori, ne controlla dimensione massima, indirizzo (solo `github.com/Franz-89/RustTaskManager/releases/download/`) e impronta SHA-256. Poi rinomina l'exe in esecuzione in `rtm.exe.old` (Windows lo consente anche mentre gira) e mette il nuovo al suo posto. Se un passaggio fallisce, ripristina il vecchio exe.
 3. Di nuovo nel processo normale: se l'helper ha finito con successo, avvia il nuovo exe non elevato (con `--tray` se l'app era solo nell'area di notifica) e si chiude.
-4. Il nuovo exe, all'avvio, cancella `rtm.exe.old` se c'è e mostra "Aggiornato alla versione X".
+4. Il nuovo exe, all'avvio, mostra "Aggiornato alla versione X". `rtm.exe.old` lo elimina l'helper elevato, al riavvio di Windows e all'inizio dell'aggiornamento successivo: il processo non elevato non può cancellare file in Program Files.
 
 Durante il download l'avviso mostra "Aggiornamento in corso…". Se l'UAC viene annullato non succede nulla e l'avviso resta. In caso di errore l'avviso mostra il motivo e offre di aprire la pagina della release.
 
