@@ -862,6 +862,33 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UiaPaneTabs, "詳細タブ"),
     (UpdateFailed, "更新の確認に失敗しました: {error}"),
     (
+        UpdateAvailableInstall,
+        "Version {version} is available: click here to update",
+    ),
+    (UpdateInstalling, "Updating…"),
+    (UpdateDone, "Updated to version {version}"),
+    (
+        UpdateInstallFailedTitle,
+        "The update could not be installed",
+    ),
+    (
+        UpdateErrorNetwork,
+        "The download failed. Check the connection and try again.",
+    ),
+    (
+        UpdateErrorVerify,
+        "The downloaded file did not match the release and was discarded.",
+    ),
+    (
+        UpdateErrorVersion,
+        "A newer release appeared in the meantime. Check for updates again.",
+    ),
+    (
+        UpdateErrorReplace,
+        "The program file could not be replaced. The current version is still installed.",
+    ),
+    (UpdateErrorOther, "Unexpected error (code {error})."),
+    (
         SvcNotRestarted,
         "サービスは再起動しましたが、次の依存サービスを再開できませんでした:",
     ),

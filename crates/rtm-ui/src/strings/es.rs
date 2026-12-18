@@ -877,6 +877,33 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UiaPaneTabs, "Pestañas de detalles"),
     (UpdateFailed, "Error al buscar actualizaciones: {error}"),
     (
+        UpdateAvailableInstall,
+        "Version {version} is available: click here to update",
+    ),
+    (UpdateInstalling, "Updating…"),
+    (UpdateDone, "Updated to version {version}"),
+    (
+        UpdateInstallFailedTitle,
+        "The update could not be installed",
+    ),
+    (
+        UpdateErrorNetwork,
+        "The download failed. Check the connection and try again.",
+    ),
+    (
+        UpdateErrorVerify,
+        "The downloaded file did not match the release and was discarded.",
+    ),
+    (
+        UpdateErrorVersion,
+        "A newer release appeared in the meantime. Check for updates again.",
+    ),
+    (
+        UpdateErrorReplace,
+        "The program file could not be replaced. The current version is still installed.",
+    ),
+    (UpdateErrorOther, "Unexpected error (code {error})."),
+    (
         SvcNotRestarted,
         "El servicio se ha reiniciado, pero no se pudieron volver a iniciar estos servicios dependientes:",
     ),

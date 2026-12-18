@@ -1137,6 +1137,17 @@ fn launch_elevated_helper(owner: HWND, mode: IfeoMode, force: bool) -> Result<()
 /// [`HELPER_TIMEOUT_MS`] after the user consented. `Ok` only for exit code 0; a cancelled UAC
 /// prompt is `ERROR_CANCELLED`. Runs on a worker thread.
 pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u32> {
+    run_elevated_helper_with_timeout(owner, arguments, HELPER_TIMEOUT_MS)
+}
+
+/// Runs this exe elevated (`runas`) with `arguments` and waits for it, at most `timeout_ms`
+/// after the user consented. `Ok` only for exit code 0; a cancelled UAC prompt is
+/// `ERROR_CANCELLED`, and waiting past `timeout_ms` is `ERROR_TIMEOUT`. Runs on a worker thread.
+pub(super) fn run_elevated_helper_with_timeout(
+    owner: HWND,
+    arguments: &str,
+    timeout_ms: u32,
+) -> Result<(), u32> {
     let exe = env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
     let mut file = strip_verbatim_wide(&exe.as_os_str().encode_wide().collect::<Vec<_>>());
     file.push(0);
@@ -1171,7 +1182,7 @@ pub(super) fn run_elevated_helper(owner: HWND, arguments: &str) -> Result<(), u3
     // SAFETY: SEE_MASK_NOCLOSEPROCESS grants ownership of `info.hProcess`; we wait for the
     // elevated helper for a bounded time, read its exit code, and close the handle.
     let outcome = unsafe {
-        let outcome = if WaitForSingleObject(info.hProcess, HELPER_TIMEOUT_MS) == WAIT_OBJECT_0 {
+        let outcome = if WaitForSingleObject(info.hProcess, timeout_ms) == WAIT_OBJECT_0 {
             let mut code = 1u32;
             GetExitCodeProcess(info.hProcess, &mut code);
             code

@@ -183,6 +183,34 @@ struct UpdateState {
     /// "Check now" was used while an automatic check was running: that check's outcome is
     /// reported too.
     manual_waiting: bool,
+    /// An elevated one-click self-update is currently running.
+    installing: bool,
+    /// A previous one-click self-update failed (not UAC cancelled): alerts open the release page.
+    failed: bool,
+}
+
+fn should_start_install(state: &UpdateState) -> bool {
+    state.available.is_some() && !state.installing
+}
+
+fn format_update_note(
+    language: Language,
+    version: &str,
+    installed: bool,
+    installing: bool,
+    failed: bool,
+) -> String {
+    if installing {
+        language.get(Key::UpdateInstalling).to_owned()
+    } else if installed && !failed {
+        language
+            .get(Key::UpdateAvailableInstall)
+            .replace("{version}", version)
+    } else {
+        language
+            .get(Key::UpdateAvailable)
+            .replace("{version}", version)
+    }
 }
 
 enum ModulesError {
@@ -362,6 +390,15 @@ impl State {
         self.update.available.is_some()
     }
 
+    #[expect(dead_code, reason = "used by the Settings view in task 6")]
+    pub fn update_installing(&self) -> bool {
+        self.update.installing
+    }
+
+    pub fn update_failed(&self) -> bool {
+        self.update.failed
+    }
+
     /// The page opens again: what the rows said before is stale, except a running check.
     pub fn reset_settings_feedback(&mut self) {
         let busy = self.update.busy;
@@ -430,6 +467,7 @@ pub(super) fn handles(command: Command) -> bool {
             | Command::ToggleCheckUpdates
             | Command::CheckUpdatesNow
             | Command::OpenUpdatePage
+            | Command::InstallUpdate
             | Command::OpenRepository
     )
 }
@@ -555,16 +593,30 @@ impl App {
         let manual = manual || std::mem::take(&mut self.p5.update.manual_waiting);
         let feedback = match result {
             Ok(update::Outcome::Newer(release)) => {
-                let note = self
-                    .language
-                    .get(Key::UpdateAvailable)
-                    .replace("{version}", &release.version);
+                if self
+                    .p5
+                    .update
+                    .available
+                    .as_ref()
+                    .map(|(_, _, version)| version.as_str())
+                    != Some(release.version.as_str())
+                {
+                    self.p5.update.failed = false;
+                }
+                let note = format_update_note(
+                    self.language,
+                    &release.version,
+                    self.running_installed,
+                    self.p5.update.installing,
+                    self.p5.update.failed,
+                );
                 self.p5.update.available = Some((note, release.url, release.version));
                 // The row shows the release by itself (see `settings_feedback`).
                 None
             }
             Ok(update::Outcome::UpToDate) => {
                 self.p5.update.available = None;
+                self.p5.update.failed = false;
                 let text = self
                     .language
                     .get(Key::UpdateLatest)
@@ -588,9 +640,29 @@ impl App {
         self.p5_set_feedback(SettingId::CheckUpdatesNow, feedback);
     }
 
-    fn p5_note_set(&mut self, text: String) {
+    pub(super) fn p5_note_set(&mut self, text: String) {
         self.p5.note = Some((text, Instant::now()));
         self.request_paint();
+    }
+
+    fn p5_refresh_update_note(&mut self) {
+        let installed = self.running_installed;
+        let installing = self.p5.update.installing;
+        let failed = self.p5.update.failed;
+        if let Some((note, _, version)) = &mut self.p5.update.available {
+            *note = format_update_note(self.language, version, installed, installing, failed);
+        }
+    }
+
+    /// Updates `UpdateState` after the UI self-update worker finishes (cancelled or failed).
+    pub(super) fn p5_finish_update_install(&mut self, failed: bool) {
+        self.p5.update.installing = false;
+        if failed {
+            self.p5.update.failed = true;
+        }
+        self.p5_refresh_update_note();
+        self.request_paint();
+        self.sync_uia(false);
     }
 
     pub(super) fn p5_execute(&mut self, command: Command) {
@@ -637,6 +709,22 @@ impl App {
             Command::OpenUpdatePage => {
                 if let Some(url) = self.p5.update_url() {
                     open_url(url.to_owned());
+                }
+            }
+            Command::InstallUpdate => {
+                if should_start_install(&self.p5.update)
+                    && let Some(version) = self.p5.update_version()
+                {
+                    self.p5.update.installing = true;
+                    self.p5_refresh_update_note();
+                    self.request_paint();
+                    self.sync_uia(false);
+                    crate::integration::self_update::install_update_from_ui(
+                        self.hwnd,
+                        self.language,
+                        version,
+                        self.is_hidden_to_tray(),
+                    );
                 }
             }
             Command::OpenRepository => open_url(REPOSITORY_URL.to_owned()),
@@ -1534,5 +1622,50 @@ mod tests {
     #[test]
     fn hashes_are_shown_in_lower_case_hex() {
         assert_eq!(hex_of(&[0xab; 32]), "ab".repeat(32));
+    }
+
+    #[test]
+    fn install_update_marks_installing_once() {
+        let mut state = UpdateState::default();
+        assert!(!should_start_install(&state));
+
+        state.available = Some((
+            "note".to_owned(),
+            "https://github.com/Franz-89/RustTaskManager/releases/tag/v0.4.0".to_owned(),
+            "0.4.0".to_owned(),
+        ));
+        assert!(should_start_install(&state));
+
+        state.installing = true;
+        assert!(!should_start_install(&state));
+
+        state.installing = false;
+        assert!(should_start_install(&state));
+    }
+
+    #[test]
+    fn update_note_reflects_install_state() {
+        assert_eq!(
+            format_update_note(Language::English, "0.4.0", false, false, false),
+            Language::English
+                .get(Key::UpdateAvailable)
+                .replace("{version}", "0.4.0")
+        );
+        assert_eq!(
+            format_update_note(Language::English, "0.4.0", true, false, false),
+            Language::English
+                .get(Key::UpdateAvailableInstall)
+                .replace("{version}", "0.4.0")
+        );
+        assert_eq!(
+            format_update_note(Language::English, "0.4.0", true, true, false),
+            Language::English.get(Key::UpdateInstalling)
+        );
+        assert_eq!(
+            format_update_note(Language::English, "0.4.0", true, false, true),
+            Language::English
+                .get(Key::UpdateAvailable)
+                .replace("{version}", "0.4.0")
+        );
     }
 }

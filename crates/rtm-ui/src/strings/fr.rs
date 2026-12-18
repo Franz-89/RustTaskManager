@@ -886,6 +886,33 @@ pub(super) static TABLE: super::Table = super::table(&[
         "Échec de la recherche de mises à jour : {error}",
     ),
     (
+        UpdateAvailableInstall,
+        "Version {version} is available: click here to update",
+    ),
+    (UpdateInstalling, "Updating…"),
+    (UpdateDone, "Updated to version {version}"),
+    (
+        UpdateInstallFailedTitle,
+        "The update could not be installed",
+    ),
+    (
+        UpdateErrorNetwork,
+        "The download failed. Check the connection and try again.",
+    ),
+    (
+        UpdateErrorVerify,
+        "The downloaded file did not match the release and was discarded.",
+    ),
+    (
+        UpdateErrorVersion,
+        "A newer release appeared in the meantime. Check for updates again.",
+    ),
+    (
+        UpdateErrorReplace,
+        "The program file could not be replaced. The current version is still installed.",
+    ),
+    (UpdateErrorOther, "Unexpected error (code {error})."),
+    (
         SvcNotRestarted,
         "Le service a redémarré, mais ces services dépendants n'ont pas pu être redémarrés :",
     ),

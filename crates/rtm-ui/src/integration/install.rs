@@ -801,7 +801,7 @@ pub fn run_uninstall_elevated(dry_run: bool) -> i32 {
 
 /// Shows an error of an install or uninstall: through the window when there is one, else
 /// right away (a launch without a window, such as `--uninstall`).
-fn report(owner_id: isize, language: Language, instruction: Key, content: &str) {
+pub(super) fn report(owner_id: isize, language: Language, instruction: Key, content: &str) {
     let title = language.get(Key::Title);
     if owner_id == 0 {
         show_error_dialog(null_mut(), title, language.get(instruction), content);
@@ -823,12 +823,12 @@ fn failure_text(code: u32, language: Language, cancelled: Key) -> String {
 /// window; the Settings page reads everything again when it ends. Without an owner window
 /// (a launch that never opens one) the caller waits for the worker, or the process would end
 /// under it. `work` is held until the flow ends, however it ends (a panic included).
-fn run_flow(
+pub(super) fn run_flow(
     owner: HWND,
     name: &str,
     work: ElevatedWork,
     flow: impl FnOnce(isize) + Send + 'static,
-) {
+) -> bool {
     let owner_id = owner as isize;
     let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
         let _com = ComGuard::init();
@@ -840,12 +840,14 @@ fn run_flow(
             super::post_settings_refresh(owner_id);
         }
     });
+    let ok = spawned.is_ok();
     // A failed spawn drops the closure, and the lock with it.
     if let Ok(worker) = spawned
         && owner.is_null()
     {
         let _ = worker.join();
     }
+    ok
 }
 
 /// The running instance that must give way: the installed copy, under its own name or a
@@ -901,7 +903,7 @@ fn capture_installed_peer() -> Option<Peer> {
 
 /// Starts the installed exe without elevation (an elevated window would hand its rights to
 /// everything the user opens from it).
-fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
+pub(super) fn launch_installed(exe: &Path, arguments: &str) -> std::io::Result<()> {
     let dir = exe.parent().unwrap_or(exe);
     if is_elevated() {
         let path = wide_path(exe);

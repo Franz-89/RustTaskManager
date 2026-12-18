@@ -1,12 +1,40 @@
 //! Elevated self-update helper (`--update-elevated <version>`).
 
-use super::install;
+use super::{ElevatedWork, format_win32_error, ifeo, install, post_settings_refresh};
+use crate::strings::{Key, Language};
 use rtm_core::update::{self, Release, UpdateError};
 use std::{
     env, fmt, fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HWND};
+
+/// How long the unelevated instance waits for the elevated update helper (it downloads up to
+/// 16 MiB before replacing the executable).
+const UPDATE_HELPER_TIMEOUT_MS: u32 = 180_000;
+
+const OUTCOME_NONE: u8 = 0;
+const OUTCOME_DONE: u8 = 1;
+const OUTCOME_FAILED: u8 = 2;
+
+static UI_OUTCOME: AtomicU8 = AtomicU8::new(OUTCOME_NONE);
+
+fn set_ui_outcome(failed: bool) {
+    let value = if failed { OUTCOME_FAILED } else { OUTCOME_DONE };
+    UI_OUTCOME.store(value, Ordering::Release);
+}
+
+/// Consumes the outcome of the last UI self-update worker: `Some(true)` if an error
+/// occurred, `Some(false)` if UAC was cancelled or the worker could not start.
+pub(crate) fn take_ui_outcome() -> Option<bool> {
+    match UI_OUTCOME.swap(OUTCOME_NONE, Ordering::AcqRel) {
+        OUTCOME_DONE => Some(false),
+        OUTCOME_FAILED => Some(true),
+        _ => None,
+    }
+}
 
 /// Exit codes returned by the elevated update helper (`--update-elevated`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +55,6 @@ impl UpdateFailure {
     }
 
     /// Maps a helper exit code back to an [`UpdateFailure`], if recognized.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the UI caller in task 4")
-    )]
     pub const fn from_code(code: u32) -> Option<Self> {
         match code {
             20 => Some(Self::NotInstalled),
@@ -238,6 +262,93 @@ pub fn run_update_elevated(version: &str) -> i32 {
     }
     log_step("update complete");
     0
+}
+
+fn failure_message_key(code: u32) -> Key {
+    match UpdateFailure::from_code(code) {
+        Some(UpdateFailure::Network) => Key::UpdateErrorNetwork,
+        Some(UpdateFailure::NoAsset | UpdateFailure::Digest) => Key::UpdateErrorVerify,
+        Some(UpdateFailure::VersionChanged) => Key::UpdateErrorVersion,
+        Some(UpdateFailure::Replace) => Key::UpdateErrorReplace,
+        Some(UpdateFailure::NotInstalled) | None => Key::UpdateErrorOther,
+    }
+}
+
+fn failure_message(language: Language, code: u32) -> String {
+    language
+        .get(failure_message_key(code))
+        .replace("{error}", &code.to_string())
+}
+
+/// Installs the advertised `version` from the UI: runs the elevated helper on a worker
+/// thread, relaunches the installed copy unelevated with `--updated`, and closes this
+/// window. A cancelled UAC prompt changes nothing; any other failure shows an error and
+/// leaves the UI in the failed state so alerts open the release page.
+pub fn install_update_from_ui(owner: HWND, language: Language, version: String, in_tray: bool) {
+    let Some(work) = ElevatedWork::try_begin() else {
+        if !owner.is_null() {
+            set_ui_outcome(false);
+            post_settings_refresh(owner as isize);
+        }
+        return;
+    };
+    let started = install::run_flow(owner, "rtm-self-update", work, move |owner_id| {
+        set_ui_outcome(false);
+        install_update_flow(owner_id, language, &version, in_tray);
+    });
+    if !started && !owner.is_null() {
+        set_ui_outcome(false);
+        post_settings_refresh(owner as isize);
+    }
+}
+
+fn install_update_flow(owner_id: isize, language: Language, version: &str, in_tray: bool) {
+    let args = format!("--update-elevated {version}");
+    match ifeo::run_elevated_helper_with_timeout(owner_id as HWND, &args, UPDATE_HELPER_TIMEOUT_MS)
+    {
+        Ok(()) => {}
+        Err(code) if code == ERROR_CANCELLED => return,
+        Err(code) => {
+            set_ui_outcome(true);
+            install::report(
+                owner_id,
+                language,
+                Key::UpdateInstallFailedTitle,
+                &failure_message(language, code),
+            );
+            return;
+        }
+    }
+
+    let Some(installed) = install::installed_exe() else {
+        set_ui_outcome(true);
+        install::report(
+            owner_id,
+            language,
+            Key::UpdateInstallFailedTitle,
+            &format_win32_error(ERROR_FILE_NOT_FOUND),
+        );
+        return;
+    };
+    let launched = rtm_core::actions::current_key().and_then(|key| {
+        let relaunch = format!("{} --updated", install::relaunch_arguments(key, in_tray));
+        install::launch_installed(&installed, &relaunch)
+    });
+    match launched {
+        // The new copy waits for this one to release the single-instance lock.
+        Ok(()) if owner_id != 0 => crate::window::post_close(owner_id as HWND),
+        Ok(()) => {}
+        Err(error) => {
+            set_ui_outcome(true);
+            let code = error.raw_os_error().map_or(1, |c| c as u32);
+            install::report(
+                owner_id,
+                language,
+                Key::UpdateInstallFailedTitle,
+                &failure_message(language, code),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -470,5 +581,34 @@ mod tests {
             map_download_error(&UpdateError::Status(404)),
             UpdateFailure::Network
         );
+    }
+
+    #[test]
+    fn failure_messages_cover_every_code() {
+        assert_eq!(
+            failure_message_key(UpdateFailure::Network.code() as u32),
+            Key::UpdateErrorNetwork
+        );
+        assert_eq!(
+            failure_message_key(UpdateFailure::NoAsset.code() as u32),
+            Key::UpdateErrorVerify
+        );
+        assert_eq!(
+            failure_message_key(UpdateFailure::Digest.code() as u32),
+            Key::UpdateErrorVerify
+        );
+        assert_eq!(
+            failure_message_key(UpdateFailure::VersionChanged.code() as u32),
+            Key::UpdateErrorVersion
+        );
+        assert_eq!(
+            failure_message_key(UpdateFailure::Replace.code() as u32),
+            Key::UpdateErrorReplace
+        );
+        assert_eq!(
+            failure_message_key(UpdateFailure::NotInstalled.code() as u32),
+            Key::UpdateErrorOther
+        );
+        assert_eq!(failure_message_key(99), Key::UpdateErrorOther);
     }
 }

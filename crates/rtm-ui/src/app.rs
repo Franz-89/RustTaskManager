@@ -158,6 +158,8 @@ pub(crate) struct App {
     banner: InstallBanner,
     /// The version for which "Not now" hid the install card.
     install_dismissed: Option<String>,
+    /// Whether this process is the copy installed in Program Files.
+    running_installed: bool,
 }
 
 pub(crate) use handles::{
@@ -249,10 +251,12 @@ impl App {
         ));
         let performance = PerformanceView::default();
         let diagnosis = DiagnosisView::new(performance.shared_history());
+        let running_installed = is_running_installed_copy();
         let mut banner = InstallBanner::default();
         banner.set_offer(install_offer(
             &args,
             settings.install_prompt_dismissed.as_deref(),
+            running_installed,
         ));
         let mut app = Self {
             motion: Motion::default(),
@@ -310,6 +314,7 @@ impl App {
             p5: phase5a::State::new(hwnd, SearchEdit::details_filter(hwnd, language)?),
             banner,
             install_dismissed: settings.install_prompt_dismissed,
+            running_installed,
         };
         app.processes
             .pane
@@ -321,6 +326,12 @@ impl App {
         app.p4_read_sessions();
         app.begin_impact_check(args.tray);
         app.p5_init_updates(check_updates, last_update_check);
+        if args.updated {
+            let text = language
+                .get(Key::UpdateDone)
+                .replace("{version}", env!("CARGO_PKG_VERSION"));
+            app.p5_note_set(text);
+        }
         if initial_tab == Tab::Startup {
             app.refresh_startup();
         }
@@ -1333,7 +1344,12 @@ impl App {
                 return;
             }
             if self.chrome.status_rect().contains(point) && self.p5.update_note().is_some() {
-                self.execute(Command::OpenUpdatePage);
+                let command = if self.running_installed && !self.p5.update_failed() {
+                    Command::InstallUpdate
+                } else {
+                    Command::OpenUpdatePage
+                };
+                self.execute(command);
                 return;
             }
         }
@@ -1708,6 +1724,9 @@ impl App {
 
     /// Reads the settings again into the Settings page and redraws it.
     pub(crate) fn refresh_settings(&mut self) {
+        if let Some(failed) = crate::integration::self_update::take_ui_outcome() {
+            self.p5_finish_update_install(failed);
+        }
         if self.tab != Tab::Settings {
             return;
         }
@@ -2757,11 +2776,18 @@ impl App {
     }
 }
 
-/// What the install card offers at startup: compares this exe with the installed copy.
-fn install_offer(args: &LaunchArgs, dismissed: Option<&str>) -> install::Offer {
+fn is_running_installed_copy() -> bool {
     let installed = install::installed_exe();
-    let running_installed = std::env::current_exe()
-        .is_ok_and(|exe| install::is_running_installed(&exe, installed.as_deref()));
+    std::env::current_exe()
+        .is_ok_and(|exe| install::is_running_installed(&exe, installed.as_deref()))
+}
+
+/// What the install card offers at startup: compares this exe with the installed copy.
+fn install_offer(
+    args: &LaunchArgs,
+    dismissed: Option<&str>,
+    running_installed: bool,
+) -> install::Offer {
     install::offer(
         crate::integration::about::APP_VERSION,
         running_installed,
