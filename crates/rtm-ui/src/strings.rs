@@ -1,5 +1,14 @@
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
+mod de;
+mod es;
+mod fr;
+mod ja;
+mod ko;
+mod pt_br;
+mod ru;
+mod zh_hans;
+
 macro_rules! strings {
     ($($key:ident => ($english:literal, $italian:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +16,8 @@ macro_rules! strings {
         pub enum Key { $($key),+ }
         const ENGLISH: &[&str] = &[$($english),+];
         const ITALIAN: &[&str] = &[$($italian),+];
+        #[cfg(test)]
+        const KEY_NAMES: &[&str] = &[$(stringify!($key)),+];
     };
 }
 
@@ -568,30 +579,101 @@ strings! {
     HelpSvcNonMicrosoft => ("Hides Windows services and shows only those added by other programs.", "Nasconde i servizi di Windows e mostra solo quelli aggiunti da altri programmi."),
 }
 
+const KEY_COUNT: usize = ENGLISH.len();
+
+/// The strings of one language, indexed by `Key`.
+type Table = [&'static str; KEY_COUNT];
+
+/// Builds a language's table from `(key, text)` pairs. A key left out stays empty and
+/// falls back to English; the tests name any such key.
+const fn table(entries: &[(Key, &'static str)]) -> Table {
+    let mut table = [""; KEY_COUNT];
+    let mut index = 0;
+    while index < entries.len() {
+        let (key, text) = entries[index];
+        assert!(table[key as usize].is_empty(), "a key is translated twice");
+        table[key as usize] = text;
+        index += 1;
+    }
+    table
+}
+
+/// The interface languages, picked from the Windows display language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
     #[default]
     English,
     Italian,
+    Spanish,
+    French,
+    German,
+    BrazilianPortuguese,
+    Russian,
+    SimplifiedChinese,
+    Japanese,
+    Korean,
 }
 
 impl Language {
+    pub const ALL: [Self; 10] = [
+        Self::English,
+        Self::Italian,
+        Self::Spanish,
+        Self::French,
+        Self::German,
+        Self::BrazilianPortuguese,
+        Self::Russian,
+        Self::SimplifiedChinese,
+        Self::Japanese,
+        Self::Korean,
+    ];
+
     pub fn current() -> Self {
         // SAFETY: This function takes no arguments and returns a language identifier.
-        let id = unsafe { GetUserDefaultUILanguage() };
-        if id & 0x03ff == 0x10 {
-            Self::Italian
-        } else {
-            Self::English
+        Self::from_langid(unsafe { GetUserDefaultUILanguage() })
+    }
+
+    /// Maps a Windows language identifier to an interface language: the primary language
+    /// decides (any Portuguese gets the Brazilian strings), Traditional Chinese and
+    /// languages without a translation get English.
+    fn from_langid(id: u16) -> Self {
+        let sublanguage = id >> 10;
+        match id & 0x03ff {
+            0x10 => Self::Italian,
+            0x0a => Self::Spanish,
+            0x0c => Self::French,
+            0x07 => Self::German,
+            0x16 => Self::BrazilianPortuguese,
+            0x19 => Self::Russian,
+            // Neutral (zh-Hans), PRC and Singapore; Taiwan, Hong Kong, Macao and
+            // zh-Hant use Traditional characters.
+            0x04 if matches!(sublanguage, 0x00 | 0x02 | 0x04) => Self::SimplifiedChinese,
+            0x11 => Self::Japanese,
+            0x12 => Self::Korean,
+            _ => Self::English,
+        }
+    }
+
+    fn table(self) -> &'static [&'static str] {
+        match self {
+            Self::English => ENGLISH,
+            Self::Italian => ITALIAN,
+            Self::Spanish => &es::TABLE,
+            Self::French => &fr::TABLE,
+            Self::German => &de::TABLE,
+            Self::BrazilianPortuguese => &pt_br::TABLE,
+            Self::Russian => &ru::TABLE,
+            Self::SimplifiedChinese => &zh_hans::TABLE,
+            Self::Japanese => &ja::TABLE,
+            Self::Korean => &ko::TABLE,
         }
     }
 
     pub fn get(self, key: Key) -> &'static str {
-        let table = match self {
-            Self::English => ENGLISH,
-            Self::Italian => ITALIAN,
-        };
-        table[key as usize]
+        match self.table()[key as usize] {
+            "" => ENGLISH[key as usize],
+            text => text,
+        }
     }
 }
 
@@ -601,52 +683,76 @@ pub fn wide(text: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENGLISH, ITALIAN};
+    use super::{ENGLISH, KEY_NAMES, Key, Language};
 
     #[test]
-    fn italian_strings_have_no_question_marks_between_letters() {
-        for italian in ITALIAN {
-            let chars: Vec<_> = italian.chars().collect();
-            for window in chars.windows(3) {
-                assert!(
-                    !(window[0].is_alphabetic() && window[1] == '?' && window[2].is_alphabetic()),
-                    "Question mark between letters in {italian:?}"
-                );
+    fn translations_have_no_question_marks_between_letters() {
+        for language in Language::ALL {
+            for text in language.table() {
+                let chars: Vec<_> = text.chars().collect();
+                for window in chars.windows(3) {
+                    assert!(
+                        !(window[0].is_alphabetic()
+                            && window[1] == '?'
+                            && window[2].is_alphabetic()),
+                        "Question mark between letters in {language:?}: {text:?}"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    fn every_language_translates_every_key() {
+        for language in Language::ALL {
+            let table = language.table();
+            assert_eq!(table.len(), ENGLISH.len());
+            let missing: Vec<_> = (0..ENGLISH.len())
+                .filter(|&index| table[index].is_empty() && !ENGLISH[index].is_empty())
+                .map(|index| KEY_NAMES[index])
+                .collect();
+            assert!(missing.is_empty(), "{language:?} misses {missing:?}");
         }
     }
 
     #[test]
     fn strings_have_matching_placeholders() {
-        assert_eq!(ENGLISH.len(), ITALIAN.len());
-        for (english, italian) in ENGLISH.iter().zip(ITALIAN) {
-            let mut remaining = *english;
-            while let Some(start) = remaining.find('{') {
-                let Some(end) = remaining[start..].find('}') else {
-                    panic!("Unclosed placeholder in {english:?}");
-                };
-                let placeholder = &remaining[start..=start + end];
-                assert!(
-                    italian.contains(placeholder),
-                    "{placeholder} missing from {italian:?} (English: {english:?})"
-                );
-                remaining = &remaining[start + end + 1..];
+        for language in Language::ALL {
+            for (english, translated) in ENGLISH.iter().zip(language.table()) {
+                let mut remaining = *english;
+                while let Some(start) = remaining.find('{') {
+                    let Some(end) = remaining[start..].find('}') else {
+                        panic!("Unclosed placeholder in {english:?}");
+                    };
+                    let placeholder = &remaining[start..=start + end];
+                    assert!(
+                        translated.contains(placeholder),
+                        "{placeholder} missing from {language:?} {translated:?} (English: {english:?})"
+                    );
+                    remaining = &remaining[start + end + 1..];
+                }
+                for separator in ['\n', '\t'] {
+                    assert_eq!(
+                        translated.matches(separator).count(),
+                        english.matches(separator).count(),
+                        "{separator:?} count differs in {language:?} {translated:?} (English: {english:?})"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn help_texts_exist_in_both_languages_and_fit() {
-        use super::{Key, Language};
+    fn help_texts_exist_in_every_language_and_fit() {
         let first = Key::HelpPid as usize;
         let last = Key::HelpSvcNonMicrosoft as usize;
         assert!(last > first);
-        for index in first..=last {
-            for text in [ENGLISH[index], ITALIAN[index]] {
-                assert!(!text.is_empty(), "Empty help text at {index}");
+        for language in Language::ALL {
+            for text in &language.table()[first..=last] {
+                assert!(!text.is_empty(), "Empty {language:?} help text");
                 assert!(
                     text.chars().count() <= 160,
-                    "Help text longer than 160 characters: {text:?}"
+                    "{language:?} help text longer than 160 characters: {text:?}"
                 );
             }
         }
@@ -654,5 +760,38 @@ mod tests {
             Language::Italian.get(Key::HelpPid).chars().next(),
             Some('N')
         );
+    }
+
+    #[test]
+    fn windows_language_ids_pick_the_interface_language() {
+        let cases = [
+            (0x0409, Language::English),
+            (0x0809, Language::English),
+            (0x0410, Language::Italian),
+            (0x0810, Language::Italian),
+            (0x0c0a, Language::Spanish),
+            (0x080a, Language::Spanish),
+            (0x040c, Language::French),
+            (0x0c0c, Language::French),
+            (0x0407, Language::German),
+            (0x0807, Language::German),
+            (0x0416, Language::BrazilianPortuguese),
+            (0x0816, Language::BrazilianPortuguese),
+            (0x0419, Language::Russian),
+            (0x0804, Language::SimplifiedChinese),
+            (0x1004, Language::SimplifiedChinese),
+            (0x0004, Language::SimplifiedChinese),
+            (0x0404, Language::English),
+            (0x0c04, Language::English),
+            (0x1404, Language::English),
+            (0x7c04, Language::English),
+            (0x0411, Language::Japanese),
+            (0x0412, Language::Korean),
+            (0x0413, Language::English),
+            (0x041f, Language::English),
+        ];
+        for (id, language) in cases {
+            assert_eq!(Language::from_langid(id), language, "language id {id:#06x}");
+        }
     }
 }
