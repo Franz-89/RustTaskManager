@@ -17,8 +17,10 @@ use crate::{
     details_pane::{ModState, NetState, SubTab},
     etw_host::Demand,
     export_ui::{self, ExportFormat},
+    requests::Request,
     strings::Key,
     view_model::SecurityMap,
+    views::settings::{Feedback, Tone, section_of},
     vt_ui::{self, VtAction},
 };
 use rtm_core::security::virustotal::report_url;
@@ -178,6 +180,9 @@ struct UpdateState {
     busy: bool,
     /// A newer release: the status text, the page that shows it and its version.
     available: Option<(String, String, String)>,
+    /// "Check now" was used while an automatic check was running: that check's outcome is
+    /// reported too.
+    manual_waiting: bool,
 }
 
 enum ModulesError {
@@ -264,6 +269,8 @@ pub(super) struct State {
     net: NetFeed,
     vt: VtHost,
     note: Option<(String, Instant)>,
+    /// What the Settings rows say about the last use of their control.
+    feedback: Vec<(SettingId, Feedback)>,
     exporting: bool,
     update: UpdateState,
 }
@@ -294,6 +301,7 @@ impl State {
             net: NetFeed::default(),
             vt: VtHost::default(),
             note: None,
+            feedback: Vec::new(),
             exporting: false,
             update: UpdateState::default(),
         }
@@ -324,6 +332,41 @@ impl State {
             .available
             .as_ref()
             .map(|(_, url, _)| url.as_str())
+    }
+
+    /// The feedback of the Settings rows, with the known newer release on "Check now" unless
+    /// that row says something else.
+    pub fn settings_feedback(&self, language: Language) -> Vec<(SettingId, Feedback)> {
+        let mut feedback = self.feedback.clone();
+        if let Some((_, _, version)) = &self.update.available
+            && !feedback
+                .iter()
+                .any(|(id, _)| *id == SettingId::CheckUpdatesNow)
+        {
+            feedback.push((
+                SettingId::CheckUpdatesNow,
+                Feedback::new(
+                    language.get(Key::UpdateNewer).replace("{version}", version),
+                    Tone::Info,
+                ),
+            ));
+        }
+        feedback
+    }
+
+    pub fn update_busy(&self) -> bool {
+        self.update.busy
+    }
+
+    pub fn update_known(&self) -> bool {
+        self.update.available.is_some()
+    }
+
+    /// The page opens again: what the rows said before is stale, except a running check.
+    pub fn reset_settings_feedback(&mut self) {
+        let busy = self.update.busy;
+        self.feedback
+            .retain(|(id, _)| busy && *id == SettingId::CheckUpdatesNow);
     }
 
     pub fn check_updates(&self) -> bool {
@@ -466,12 +509,32 @@ impl App {
         }
     }
 
-    /// One request on a worker. `manual` is "Check now": its outcome is always reported.
+    /// Says something on the Settings row `id` (or, with `None`, clears it) and redraws.
+    pub(super) fn p5_set_feedback(&mut self, id: SettingId, feedback: Option<Feedback>) {
+        self.p5.feedback.retain(|(other, _)| *other != id);
+        if let Some(feedback) = feedback {
+            self.p5.feedback.push((id, feedback));
+        }
+        self.refresh_settings();
+        self.request_paint();
+    }
+
+    /// One request on a worker. `manual` is "Check now": its outcome is always reported, on
+    /// its row of the Settings page.
     fn p5_start_update_check(&mut self, manual: bool) {
+        if manual {
+            let text = self.language.get(Key::UpdateChecking).to_owned();
+            self.p5_set_feedback(
+                SettingId::CheckUpdatesNow,
+                Some(Feedback::new(text, Tone::Info)),
+            );
+        }
         if self.p5.update.busy {
+            self.p5.update.manual_waiting |= manual;
             return;
         }
         self.p5.update.busy = true;
+        self.refresh_settings();
         self.p5.update.last_check = unix_now();
         self.schedule_save();
         let mailbox = self.p5.mailbox.clone();
@@ -489,32 +552,40 @@ impl App {
         result: Result<update::Outcome, update::UpdateError>,
     ) {
         self.p5.update.busy = false;
-        let text = match result {
+        let manual = manual || std::mem::take(&mut self.p5.update.manual_waiting);
+        let feedback = match result {
             Ok(update::Outcome::Newer(release)) => {
                 let note = self
                     .language
                     .get(Key::UpdateAvailable)
                     .replace("{version}", &release.version);
                 self.p5.update.available = Some((note, release.url, release.version));
+                // The row shows the release by itself (see `settings_feedback`).
                 None
             }
             Ok(update::Outcome::UpToDate) => {
                 self.p5.update.available = None;
-                manual.then(|| self.language.get(Key::UpdateNone).to_owned())
+                let text = self
+                    .language
+                    .get(Key::UpdateLatest)
+                    .replace("{version}", crate::integration::about::APP_VERSION);
+                Some(Feedback::new(text, Tone::Success))
             }
-            Err(update::UpdateError::NotAvailable) => {
-                manual.then(|| self.language.get(Key::UpdateUnavailable).to_owned())
-            }
-            Err(error) => manual.then(|| {
+            Err(update::UpdateError::NotAvailable) => Some(Feedback::new(
+                self.language.get(Key::UpdateUnavailable).to_owned(),
+                Tone::Error,
+            )),
+            Err(error) => Some(Feedback::new(
                 self.language
                     .get(Key::UpdateFailed)
-                    .replace("{error}", &error.to_string())
-            }),
+                    .replace("{error}", &error.to_string()),
+                Tone::Error,
+            )),
         };
-        match text {
-            Some(text) => self.p5_note_set(text),
-            None => self.request_paint(),
-        }
+        // An automatic check only has something to say about a newer release; a manual one
+        // always answers on its row (the "Checking…" line is replaced).
+        let feedback = feedback.filter(|_| manual);
+        self.p5_set_feedback(SettingId::CheckUpdatesNow, feedback);
     }
 
     fn p5_note_set(&mut self, text: String) {
@@ -550,7 +621,19 @@ impl App {
                     self.p5_start_update_check(false);
                 }
             }
-            Command::CheckUpdatesNow => self.p5_start_update_check(true),
+            Command::CheckUpdatesNow => {
+                // Its answer shows on its row: open the page there when asked from elsewhere
+                // (the menu).
+                if self.tab != Tab::Settings {
+                    self.execute(Command::OpenSettings);
+                    if self.tab == Tab::Settings
+                        && let Some(section) = section_of(SettingId::CheckUpdatesNow)
+                    {
+                        self.settings_view.open_section(section);
+                    }
+                }
+                self.p5_start_update_check(true);
+            }
             Command::OpenUpdatePage => {
                 if let Some(url) = self.p5.update_url() {
                     open_url(url.to_owned());
@@ -1027,8 +1110,8 @@ impl App {
 
     fn p5_check_virustotal(&mut self) {
         if self.p5.vt.saved == Some(false) {
-            let text = self.language.get(Key::VtNeedsKey).to_owned();
-            self.p5_note_set(text);
+            // No key yet: ask for it right away.
+            self.queue_dialog(PendingDialog::VirusTotal);
             return;
         }
         if !self.on_processes_tab() {
@@ -1113,7 +1196,20 @@ impl App {
                 .language
                 .get(Key::VtSaveFailed)
                 .replace("{error}", "no worker thread");
-            self.p5_note_set(text);
+            self.p5_vt_failed(text);
+        }
+    }
+
+    /// A key could not be saved or removed: said on the VirusTotal row of the Settings page
+    /// when it is open, otherwise in a dialog so that it is not missed.
+    fn p5_vt_failed(&mut self, text: String) {
+        if self.tab == Tab::Settings {
+            self.p5_set_feedback(
+                SettingId::VirusTotal,
+                Some(Feedback::new(text, Tone::Error)),
+            );
+        } else {
+            self.p4_request(Request::Failed(Key::VtTitle, text));
         }
     }
 
@@ -1133,7 +1229,7 @@ impl App {
     pub fn start_export(&mut self, path: PathBuf, format: ExportFormat) {
         let Some(snapshot) = self.process_snapshot().cloned() else {
             let text = self.language.get(Key::ExportNoData).to_owned();
-            self.p5_note_set(text);
+            self.p4_request(Request::Failed(Key::ExportTitle, text));
             return;
         };
         if self.p5.exporting {
@@ -1245,13 +1341,16 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(()) => set_vt_saved(&mut self.p5.vt, true),
+                    Ok(()) => {
+                        set_vt_saved(&mut self.p5.vt, true);
+                        self.p5_set_feedback(SettingId::VirusTotal, None);
+                    }
                     Err(error) => {
                         let text = self
                             .language
                             .get(Key::VtSaveFailed)
                             .replace("{error}", &error.to_string());
-                        self.p5_note_set(text);
+                        self.p5_vt_failed(text);
                     }
                 }
             }
@@ -1260,30 +1359,38 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(()) => set_vt_saved(&mut self.p5.vt, false),
+                    Ok(()) => {
+                        set_vt_saved(&mut self.p5.vt, false);
+                        self.p5_set_feedback(SettingId::VirusTotal, None);
+                    }
                     Err(error) => {
                         let text = self
                             .language
                             .get(Key::VtRemoveFailed)
                             .replace("{error}", &error.to_string());
-                        self.p5_note_set(text);
+                        self.p5_vt_failed(text);
                     }
                 }
             }
             Event::Update { manual, result } => self.p5_update_result(manual, result),
             Event::Exported(result) => {
                 self.p5.exporting = false;
-                let text = match result {
-                    Ok(path) => self
-                        .language
-                        .get(Key::ExportDone)
-                        .replace("{path}", &path.display().to_string()),
-                    Err(error) => self
-                        .language
-                        .get(Key::ExportFailed)
-                        .replace("{error}", &error),
-                };
-                self.p5_note_set(text);
+                match result {
+                    Ok(path) => {
+                        let text = self
+                            .language
+                            .get(Key::ExportDone)
+                            .replace("{path}", &path.display().to_string());
+                        self.p5_note_set(text);
+                    }
+                    Err(error) => {
+                        let text = self
+                            .language
+                            .get(Key::ExportFailed)
+                            .replace("{error}", &error);
+                        self.p4_request(Request::Failed(Key::ExportTitle, text));
+                    }
+                }
             }
         }
     }

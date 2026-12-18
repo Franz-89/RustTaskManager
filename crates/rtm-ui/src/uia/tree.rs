@@ -2803,13 +2803,13 @@ mod tests {
     #[test]
     fn settings_status_rows_carry_their_text_in_the_name() {
         let tree = settings_tree();
-        let version = NodeId::SettingsControl(SettingId::AboutVersion);
-        assert_eq!(tree.control_type(version), UIA_TextControlTypeId);
+        let license = NodeId::SettingsControl(SettingId::AboutLicense);
+        assert_eq!(tree.control_type(license), UIA_TextControlTypeId);
         assert!(
-            tree.name(version)
-                .ends_with(crate::integration::about::APP_VERSION)
+            tree.name(license)
+                .ends_with(crate::integration::about::APP_LICENSE)
         );
-        assert!(tree.help_text(version).is_some());
+        assert!(tree.help_text(license).is_some());
     }
 
     #[test]

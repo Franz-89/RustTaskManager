@@ -14,7 +14,7 @@ use crate::{
     metrics::{Dpi, Point, Rect},
     strings::{Key, Language},
     table::{Modifiers, MouseEvent, PaintContext, Response},
-    theme::ThemePreference,
+    theme::{Color, Theme, ThemePreference},
     uia::{UiaSegment, UiaSettingKind, UiaSettingNav, UiaSettingRow, UiaSettings, clip_rect},
 };
 use rtm_core::model::{ProcessKey, Snapshot};
@@ -105,7 +105,6 @@ pub enum SettingId {
     CpuPerCore,
     Theme,
     ThemeActive,
-    AccentInfo,
     /// The install status card: "Installed in …" or "Not installed", with Install, Update or
     /// Uninstall.
     Install,
@@ -117,7 +116,6 @@ pub enum SettingId {
     CheckUpdatesNow,
     VirusTotalStatus,
     VirusTotal,
-    AboutVersion,
     AboutLicense,
     AboutRepo,
     AboutApp,
@@ -195,12 +193,6 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         Key::SettingThemeActiveDesc,
     ),
     (
-        Section::Appearance,
-        SettingId::AccentInfo,
-        Key::SettingAccentTitle,
-        Key::SettingAccentDesc,
-    ),
-    (
         Section::Windows,
         SettingId::Install,
         Key::SettingInstallNotInstalled,
@@ -253,12 +245,6 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         SettingId::VirusTotal,
         Key::SettingVtTitle,
         Key::SettingVtDesc,
-    ),
-    (
-        Section::About,
-        SettingId::AboutVersion,
-        Key::SettingVersionTitle,
-        Key::SettingVersionDesc,
     ),
     (
         Section::About,
@@ -352,6 +338,36 @@ pub fn replace_tm_state(available: bool, status: &IfeoStatus) -> IntegrationStat
     }
 }
 
+/// How a line of feedback on a row reads: it picks the colour of the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Info,
+    Success,
+    Error,
+}
+
+/// The outcome of using a row's control, shown in place of the row's description.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Feedback {
+    pub text: String,
+    pub tone: Tone,
+}
+
+impl Feedback {
+    pub fn new(text: String, tone: Tone) -> Self {
+        Self { text, tone }
+    }
+
+    /// The colour of the text in `theme`: the warning colour, the accent, or the normal text.
+    fn color(&self, theme: &Theme) -> Color {
+        match self.tone {
+            Tone::Error => theme.warning,
+            Tone::Success => theme.accent_text,
+            Tone::Info => theme.text,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsState {
     pub refresh: Refresh,
@@ -369,6 +385,26 @@ pub struct SettingsState {
     pub check_updates: bool,
     pub vt_key_saved: bool,
     pub install: InstallStatus,
+    /// An update check is running.
+    pub update_busy: bool,
+    /// A newer release is known: "Check now" becomes "Download…".
+    pub update_available: bool,
+    /// What the rows tell about their last use, in place of their description.
+    pub feedback: Vec<(SettingId, Feedback)>,
+}
+
+impl SettingsState {
+    fn feedback_for(&self, id: SettingId) -> Option<&Feedback> {
+        self.feedback
+            .iter()
+            .find(|(other, _)| *other == id)
+            .map(|(_, feedback)| feedback)
+    }
+}
+
+/// The section whose card holds the row `id`.
+pub fn section_of(id: SettingId) -> Option<Section> {
+    ROWS.iter().find(|row| row.1 == id).map(|row| row.0)
 }
 
 /// The button of the install row, for `status`.
@@ -423,6 +459,9 @@ fn shows_warning(id: SettingId, state: &SettingsState) -> bool {
 
 /// The description of the row `id`, for `state`.
 fn row_description(id: SettingId, state: &SettingsState, language: Language) -> String {
+    if let Some(feedback) = state.feedback_for(id) {
+        return feedback.text.clone();
+    }
     let (_, key) = row_keys(id);
     let text = language.get(key);
     if shows_warning(id, state) {
@@ -469,7 +508,11 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         SettingId::RecordInBackground => Control::Toggle(state.record_in_background),
         SettingId::ManageRules => Control::Button(Key::SettingRulesButton),
         SettingId::CheckUpdates => Control::Toggle(state.check_updates),
-        SettingId::CheckUpdatesNow => Control::Button(Key::UpdateCheckNow),
+        SettingId::CheckUpdatesNow => Control::Button(if state.update_available {
+            Key::UpdateDownload
+        } else {
+            Key::UpdateCheckNow
+        }),
         SettingId::VirusTotal => Control::Button(if state.vt_key_saved {
             Key::SettingVtEdit
         } else {
@@ -478,9 +521,7 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         SettingId::AboutApp => Control::Button(Key::About),
         SettingId::AboutRepo => Control::Button(Key::SettingRepoButton),
         SettingId::ThemeActive
-        | SettingId::AccentInfo
         | SettingId::VirusTotalStatus
-        | SettingId::AboutVersion
         | SettingId::AboutLicense
         | SettingId::OfferReplaceTm
         | SettingId::OfferAutostart
@@ -511,7 +552,6 @@ fn status_text(id: SettingId, state: &SettingsState, language: Language) -> Stri
                 Key::SettingVtKeyNone
             })
             .to_owned(),
-        SettingId::AboutVersion => crate::integration::about::APP_VERSION.to_owned(),
         SettingId::AboutLicense => crate::integration::about::APP_LICENSE.to_owned(),
         _ => String::new(),
     }
@@ -521,6 +561,8 @@ fn is_enabled(id: SettingId, state: &SettingsState) -> bool {
     match id {
         SettingId::ReplaceTaskManager => state.replace_tm != IntegrationState::Unavailable,
         SettingId::StartWithWindows => state.start_with_windows != IntegrationState::Unavailable,
+        // A check in flight cannot be repeated; the download is always possible.
+        SettingId::CheckUpdatesNow => !state.update_busy || state.update_available,
         _ => true,
     }
 }
@@ -556,14 +598,13 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::RecordInBackground => Command::ToggleRecordInBackground,
         SettingId::ManageRules => Command::ShowRules,
         SettingId::CheckUpdates => Command::ToggleCheckUpdates,
+        SettingId::CheckUpdatesNow if state.update_available => Command::OpenUpdatePage,
         SettingId::CheckUpdatesNow => Command::CheckUpdatesNow,
         SettingId::VirusTotal => Command::VirusTotalSettings,
         SettingId::AboutApp => Command::About,
         SettingId::AboutRepo => Command::OpenRepository,
         SettingId::ThemeActive
-        | SettingId::AccentInfo
         | SettingId::VirusTotalStatus
-        | SettingId::AboutVersion
         | SettingId::AboutLicense
         | SettingId::OfferReplaceTm
         | SettingId::OfferAutostart
@@ -687,6 +728,22 @@ fn description_lines(
     text: &TextMetrics,
     state: &SettingsState,
 ) -> usize {
+    // The feedback is not measured (it changes while the page is open): its lines are guessed,
+    // and the row keeps the room of its description so that it does not jump.
+    let guessed = state.feedback_for(id).map_or(0, |feedback| {
+        let per_line = (width / CHAR_WIDTH).floor().max(8.0) as usize;
+        feedback.text.chars().count().div_ceil(per_line)
+    });
+    description_lines_of_text(id, width, text, state).max(guessed)
+}
+
+/// The lines of the description itself (not of the feedback shown in its place).
+fn description_lines_of_text(
+    id: SettingId,
+    width: f32,
+    text: &TextMetrics,
+    state: &SettingsState,
+) -> usize {
     let warned = shows_warning(id, state);
     if let Some(row) = text.row(id) {
         let words = if warned && !row.warning_words.is_empty() {
@@ -698,7 +755,14 @@ fn description_lines(
     }
     let chars = [Language::English, Language::Italian]
         .iter()
-        .map(|&language| row_description(id, state, language).chars().count())
+        .map(|&language| {
+            let base = language.get(row_keys(id).1).chars().count();
+            if warned {
+                base + language.get(Key::SettingReplaceBroken).chars().count() + 1
+            } else {
+                base
+            }
+        })
         .max()
         .unwrap_or(0);
     let per_line = (width / CHAR_WIDTH).floor().max(8.0) as usize;
@@ -953,6 +1017,11 @@ impl SettingsView {
                 replace_tm: IntegrationState::Broken { repairable: false },
                 ..SettingsState::default()
             },
+            // A known newer release: the "Download…" button.
+            SettingsState {
+                update_available: true,
+                ..SettingsState::default()
+            },
         ];
         for &(_, id, _, description) in ROWS {
             let (words, space) = gfx.word_widths(language.get(description))?;
@@ -1070,7 +1139,10 @@ impl SettingsView {
                 UiaSettingRow {
                     id: row.id,
                     name,
-                    help: language.get(description).to_owned(),
+                    help: self.state.feedback_for(row.id).map_or_else(
+                        || language.get(description).to_owned(),
+                        |feedback| feedback.text.clone(),
+                    ),
                     kind,
                     rect: clip_rect(row.control, viewport),
                     enabled: is_enabled(row.id, &self.state),
@@ -1219,15 +1291,20 @@ impl SettingsView {
         self.sync_selected();
     }
 
-    /// The section whose card is at the top of the viewport.
+    /// The section whose card is at the top of the viewport, or the last one once the page is
+    /// scrolled to its end: a short last card can never reach the top.
     fn sync_selected(&mut self) {
-        let scroll = self.page.scroll;
-        if let Some(index) = self
-            .page
-            .card_offsets
-            .iter()
-            .rposition(|&offset| offset <= scroll + 1.0)
-        {
+        let page = &self.page;
+        let scroll = page.scroll;
+        let at_end = page.max_scroll > 0.0 && scroll >= page.max_scroll - 1.0;
+        let index = if at_end {
+            page.card_offsets.len().checked_sub(1)
+        } else {
+            page.card_offsets
+                .iter()
+                .rposition(|&offset| offset <= scroll + 1.0)
+        };
+        if let Some(index) = index {
             self.selected = Section::ALL[index];
         }
     }
@@ -1309,6 +1386,9 @@ impl SettingsView {
             row.text,
             &row_title(row.id, &self.state, context.language),
             Some(&row_description(row.id, &self.state, context.language)),
+            self.state
+                .feedback_for(row.id)
+                .map(|feedback| feedback.color(theme)),
             false,
         )?;
         let ring = match control_for(row.id, &self.state) {
@@ -1348,7 +1428,8 @@ impl SettingsView {
             }
             Control::Status => {
                 let text = status_text(row.id, &self.state, context.language);
-                return gfx.text(&text, row.control, TextStyle::Center, theme.text);
+                // Right-aligned, on the edge where the buttons and toggles end.
+                return gfx.text(&text, row.control, TextStyle::Numeric, theme.text);
             }
         };
         if gfx.keyboard_focus && self.focus == Some(row.id) {
@@ -1660,6 +1741,17 @@ mod tests {
         let at_top = (card.rect.top - view.page.viewport.top).abs() < 0.5;
         assert!(at_top || view.page.scroll == view.page.max_scroll);
         assert_eq!(view.selected, Section::Privacy);
+    }
+
+    #[test]
+    fn scrolling_to_the_end_selects_the_last_section() {
+        let mut view = view(900.0, 400.0);
+        assert!(view.page.max_scroll > 0.0);
+        view.scroll_by(view.page.max_scroll);
+        assert_eq!(view.page.scroll, view.page.max_scroll);
+        assert_eq!(view.selected, Section::About);
+        view.scroll_by(-SCROLL_STEP);
+        assert_ne!(view.selected, Section::About);
     }
 
     #[test]
@@ -2093,10 +2185,6 @@ mod tests {
         assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
         state.effective_dark = false;
         assert_eq!(text(SettingId::ThemeActive, &state), "Chiaro");
-        assert_eq!(
-            text(SettingId::AboutVersion, &state),
-            env!("CARGO_PKG_VERSION")
-        );
         assert_eq!(text(SettingId::AboutLicense, &state), "MIT OR Apache-2.0");
         let mut view = view(900.0, 3000.0);
         let rect = control_of(&view, SettingId::AboutRepo);
@@ -2104,8 +2192,116 @@ mod tests {
             click(&mut view, rect).command,
             Some(Command::OpenRepository)
         );
-        let rect = control_of(&view, SettingId::AboutVersion);
+        let rect = control_of(&view, SettingId::AboutLicense);
         assert_eq!(click(&mut view, rect).command, None);
+    }
+
+    fn updates_state(update_available: bool, update_busy: bool) -> SettingsState {
+        SettingsState {
+            update_available,
+            update_busy,
+            ..SettingsState::default()
+        }
+    }
+
+    #[test]
+    fn feedback_replaces_the_description() {
+        let mut state = SettingsState::default();
+        let plain = row_description(SettingId::CheckUpdatesNow, &state, Language::English);
+        assert_eq!(plain, Language::English.get(Key::SettingUpdatesNowDesc));
+        state.feedback = vec![(
+            SettingId::CheckUpdatesNow,
+            Feedback::new(
+                "You have the latest version (1.0.0).".to_owned(),
+                Tone::Success,
+            ),
+        )];
+        let shown = row_description(SettingId::CheckUpdatesNow, &state, Language::English);
+        assert_eq!(shown, "You have the latest version (1.0.0).");
+        // Other rows keep their description.
+        assert_eq!(
+            row_description(SettingId::VirusTotal, &state, Language::English),
+            Language::English.get(Key::SettingVtDesc)
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state);
+        let help = view
+            .uia(Language::English)
+            .rows
+            .into_iter()
+            .find(|row| row.id == SettingId::CheckUpdatesNow)
+            .map(|row| row.help);
+        assert_eq!(
+            help.as_deref(),
+            Some("You have the latest version (1.0.0).")
+        );
+    }
+
+    #[test]
+    fn long_feedback_makes_the_row_taller() {
+        let height = |state: &SettingsState| {
+            layout_page(
+                Rect::new(0.0, 0.0, 900.0, 3000.0),
+                Dpi::new(96),
+                0.0,
+                &TextMetrics::default(),
+                state,
+            )
+            .cards
+            .iter()
+            .flat_map(|card| &card.rows)
+            .find(|row| row.id == SettingId::VirusTotal)
+            .map(|row| row.rect.height())
+            .unwrap_or_default()
+        };
+        let long = SettingsState {
+            feedback: vec![(
+                SettingId::VirusTotal,
+                Feedback::new("Could not save the key: ".repeat(12), Tone::Error),
+            )],
+            ..SettingsState::default()
+        };
+        assert!(height(&long) > height(&SettingsState::default()));
+    }
+
+    #[test]
+    fn newer_release_turns_the_button_into_a_download() {
+        let state = updates_state(true, false);
+        assert_eq!(
+            control_for(SettingId::CheckUpdatesNow, &state),
+            Control::Button(Key::UpdateDownload)
+        );
+        let mut view = view(900.0, 3000.0);
+        view.set_state(state);
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::OpenUpdatePage)
+        );
+        view.set_state(updates_state(false, false));
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(
+            click(&mut view, rect).command,
+            Some(Command::CheckUpdatesNow)
+        );
+    }
+
+    #[test]
+    fn a_running_check_disables_its_button() {
+        let mut view = view(900.0, 3000.0);
+        view.set_state(updates_state(false, true));
+        assert!(!is_enabled(
+            SettingId::CheckUpdatesNow,
+            &updates_state(false, true)
+        ));
+        let rect = control_of(&view, SettingId::CheckUpdatesNow);
+        assert_eq!(click(&mut view, rect).command, None);
+        assert_eq!(view.command_for(SettingId::CheckUpdatesNow, None), None);
+        // A known release can still be downloaded while an automatic check runs.
+        assert!(is_enabled(
+            SettingId::CheckUpdatesNow,
+            &updates_state(true, true)
+        ));
     }
 
     #[test]

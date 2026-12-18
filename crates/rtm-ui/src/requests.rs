@@ -45,6 +45,8 @@ pub(crate) enum Request {
     },
     EditRules(RuleSet),
     RuleSaveFailed(String),
+    /// An action failed: the dialog's heading and the reason, already worded.
+    Failed(Key, String),
 }
 
 pub(crate) enum Followup {
@@ -230,6 +232,10 @@ pub(crate) fn run(ui: &Ui, request: Request) -> Followup {
         },
         Request::RuleSaveFailed(error) => {
             ui.dialog(language.get(Key::RuleSaveFailed), &error, None, None, true);
+            Followup::None
+        }
+        Request::Failed(title, message) => {
+            ui.dialog(language.get(title), &message, None, None, true);
             Followup::None
         }
     }

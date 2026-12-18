@@ -1700,6 +1700,9 @@ impl App {
             check_updates: self.p5.check_updates(),
             vt_key_saved: phase5a::vt_key_path().is_some_and(|path| path.exists()),
             install: install::status(),
+            update_busy: self.p5.update_busy(),
+            update_available: self.p5.update_known(),
+            feedback: self.p5.settings_feedback(self.language),
         }
     }
 
@@ -1841,6 +1844,7 @@ impl App {
                 }
                 if self.tab != Tab::Settings {
                     self.settings_view.reopen();
+                    self.p5.reset_settings_feedback();
                     self.settings_return = self.tab;
                     self.execute(Command::SwitchTab(Tab::Settings));
                 }
