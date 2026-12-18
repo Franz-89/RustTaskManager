@@ -56,14 +56,14 @@ use windows_sys::{
 };
 
 const FOLDER_NAME: &str = "RustTaskManager";
-const EXE_NAME: &str = "rtm.exe";
+pub(super) const EXE_NAME: &str = "rtm.exe";
 const UNINSTALL_SUBKEY: PCWSTR =
     w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager");
 const UNINSTALL_SUBKEY_DISPLAY: &str =
     r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\RustTaskManager";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The version of this exe, compared with the installed copy's.
-const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(super) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Exit code bit of the install helper: everything was installed except the IFEO step, whose
 /// Win32 error is in the low 16 bits. It is the "customer" bit, which no Win32 error or
 /// HRESULT sets on its own.
@@ -423,7 +423,7 @@ fn io_code(error: &std::io::Error) -> u32 {
     error.raw_os_error().map_or(1, |code| code as u32)
 }
 
-fn schedule_delete_at_reboot(path: &Path) {
+pub(super) fn schedule_delete_at_reboot(path: &Path) {
     let path = wide_path(path);
     // SAFETY: `path` is NUL-terminated; a null destination asks for deletion at reboot.
     unsafe { MoveFileExW(path.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
@@ -605,7 +605,7 @@ fn system_cmd() -> Option<PathBuf> {
 
 /// Moves an elevated helper out of the folder it was started from, which may be the one it
 /// is about to replace or delete.
-fn leave_current_dir() {
+pub(super) fn leave_current_dir() {
     if let Some(system) = system_dir() {
         let _ = env::set_current_dir(system);
     }

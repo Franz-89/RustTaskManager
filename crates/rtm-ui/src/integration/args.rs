@@ -80,6 +80,10 @@ pub struct LaunchArgs {
     pub uninstall_elevated: bool,
     /// `--uninstall`: the user-side uninstall flow.
     pub uninstall: bool,
+    /// `--update-elevated <version>`: the elevated one-click update helper.
+    pub update_elevated: Option<String>,
+    /// `--updated`: relaunched after a successful one-click update.
+    pub updated: bool,
 }
 
 /// Formats a process identity the way `--select` and `--restart-from` expect it.
@@ -143,6 +147,18 @@ where
             "--start-menu" => parsed.start_menu = true,
             "--uninstall-elevated" => parsed.uninstall_elevated = true,
             "--uninstall" => parsed.uninstall = true,
+            "--updated" => parsed.updated = true,
+            "--update-elevated" => {
+                if let Some(value) = iter.peek() {
+                    let text = value.to_string_lossy();
+                    let version = text.trim();
+                    if !version.is_empty() && !version.starts_with('-') && !version.starts_with('/')
+                    {
+                        parsed.update_elevated = Some(version.to_owned());
+                        iter.next();
+                    }
+                }
+            }
             "--select" => {
                 if let Some(value) = iter.peek()
                     && let Some(key) = parse_key(&value.to_string_lossy())
@@ -180,6 +196,11 @@ where
                     && let Some(mode) = parse_ifeo_mode(mode_str)
                 {
                     parsed.ifeo = Some(mode);
+                } else if lower.starts_with("--update-elevated=") {
+                    let version = trimmed["--update-elevated=".len()..].trim();
+                    if !version.is_empty() {
+                        parsed.update_elevated = Some(version.to_owned());
+                    }
                 }
                 // Any other flags are ignored so sibling features (or future switches)
                 // never break startup.
@@ -199,6 +220,8 @@ where
         parsed.start_menu = false;
         parsed.uninstall_elevated = false;
         parsed.uninstall = false;
+        parsed.update_elevated = None;
+        parsed.updated = false;
     }
     parsed
 }
@@ -416,5 +439,44 @@ mod tests {
                 && !args.uninstall_elevated
                 && !args.uninstall
         );
+    }
+
+    #[test]
+    fn parses_update_helper_flags() {
+        let args = parse_args(os(&["--update-elevated", "0.4.0", "--updated"]));
+        assert_eq!(args.update_elevated.as_deref(), Some("0.4.0"));
+        assert!(args.updated);
+
+        let args = parse_args(os(&["--update-elevated=0.4.0"]));
+        assert_eq!(args.update_elevated.as_deref(), Some("0.4.0"));
+        assert!(!args.updated);
+
+        let args = parse_args(os(&["--update-elevated", "--updated"]));
+        assert_eq!(args.update_elevated, None);
+        assert!(args.updated);
+
+        assert_eq!(parse_args(os(&["--update-elevated"])).update_elevated, None);
+        assert_eq!(
+            parse_args(os(&["--update-elevated="])).update_elevated,
+            None
+        );
+    }
+
+    #[test]
+    fn ifeo_launch_ignores_update_flags() {
+        let args = parse_args(os(&[
+            r"C:\Windows\system32\taskmgr.exe",
+            "--update-elevated",
+            "0.4.0",
+            "--updated",
+        ]));
+        assert!(args.via_ifeo);
+        assert_eq!(args.update_elevated, None);
+        assert!(!args.updated);
+
+        let args = parse_args(os(&["taskmgr.exe", "--update-elevated=0.4.0", "--updated"]));
+        assert!(args.via_ifeo);
+        assert_eq!(args.update_elevated, None);
+        assert!(!args.updated);
     }
 }

@@ -6,7 +6,7 @@ use crate::{
     integration::{
         self, about, args,
         compact::{COMPACT_HEIGHT, COMPACT_MIN_HEIGHT, COMPACT_MIN_WIDTH, COMPACT_WIDTH},
-        ifeo, install, run_task,
+        ifeo, install, run_task, self_update,
         single_instance::{self, AcquireResult, CopyDataEvent, InstanceGuard},
         tray::{self, TrayAction},
     },
@@ -155,6 +155,9 @@ pub fn run() -> Result<()> {
     // `--uninstall --dry-run` only prints the steps, as `--uninstall-elevated --dry-run` does.
     if launch_args.uninstall_elevated || (launch_args.uninstall && launch_args.dry_run) {
         std::process::exit(install::run_uninstall_elevated(launch_args.dry_run));
+    }
+    if let Some(version) = &launch_args.update_elevated {
+        std::process::exit(self_update::run_update_elevated(version));
     }
     // "Uninstall" in Installed apps: the dialogs and the helper, never the main window.
     if launch_args.uninstall {
