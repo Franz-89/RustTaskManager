@@ -1742,14 +1742,20 @@ impl App {
 
     /// Reads the settings again into the Settings page and redraws it.
     pub(crate) fn refresh_settings(&mut self) {
-        if let Some(failed) = crate::integration::self_update::take_ui_outcome() {
-            self.p5_finish_update_install(failed);
+        if let Some(outcome) = crate::integration::self_update::take_ui_outcome() {
+            self.p5_finish_update_install(outcome);
         }
         if self.tab != Tab::Settings {
             return;
         }
         let state = self.settings_state();
         self.settings_view.set_state(state);
+        if self.settings_view.needs_measure()
+            && let Some(graphics) = &mut self.graphics
+            && let Err(error) = self.settings_view.measure(graphics, self.language)
+        {
+            eprintln!("{error}");
+        }
         if self.settings_view.animating() {
             self.animate();
         }

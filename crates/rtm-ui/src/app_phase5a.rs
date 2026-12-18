@@ -199,6 +199,30 @@ fn should_announce(installed: bool, manual: bool, version: &str, notified: &str)
     installed && !manual && !version.is_empty() && version != notified
 }
 
+fn record_balloon_shown(state: &mut UpdateState, shown: bool, version: String) -> bool {
+    if shown {
+        state.notified = version;
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_ui_outcome(state: &mut UpdateState, outcome: crate::integration::self_update::UiOutcome) {
+    use crate::integration::self_update::UiOutcome;
+    state.installing = false;
+    match outcome {
+        UiOutcome::Installed => {
+            state.available = None;
+            state.failed = false;
+        }
+        UiOutcome::Failed => {
+            state.failed = true;
+        }
+        UiOutcome::NotFailed => {}
+    }
+}
+
 pub(super) fn update_click_command(running_installed: bool, failed: bool) -> Command {
     if running_installed && !failed {
         Command::InstallUpdate
@@ -648,9 +672,13 @@ impl App {
                         .get(Key::UpdateBalloonTitle)
                         .replace("{version}", &version);
                     let body = self.language.get(Key::UpdateBalloonBody);
-                    tray.show_balloon(&title, body);
-                    self.p5.update.notified = version;
-                    self.schedule_save();
+                    if record_balloon_shown(
+                        &mut self.p5.update,
+                        tray.show_balloon(&title, body),
+                        version,
+                    ) {
+                        self.schedule_save();
+                    }
                 }
                 // The row shows the release by itself (see `settings_feedback`).
                 None
@@ -695,12 +723,12 @@ impl App {
         }
     }
 
-    /// Updates `UpdateState` after the UI self-update worker finishes (cancelled or failed).
-    pub(super) fn p5_finish_update_install(&mut self, failed: bool) {
-        self.p5.update.installing = false;
-        if failed {
-            self.p5.update.failed = true;
-        }
+    /// Updates `UpdateState` after the UI self-update worker finishes (installed, cancelled, or failed).
+    pub(super) fn p5_finish_update_install(
+        &mut self,
+        outcome: crate::integration::self_update::UiOutcome,
+    ) {
+        apply_ui_outcome(&mut self.p5.update, outcome);
         self.p5_refresh_update_note();
         self.request_paint();
         self.sync_uia(false);
@@ -1726,5 +1754,49 @@ mod tests {
         assert_eq!(update_click_command(true, true), Command::OpenUpdatePage);
         assert_eq!(update_click_command(false, false), Command::OpenUpdatePage);
         assert_eq!(update_click_command(false, true), Command::OpenUpdatePage);
+    }
+
+    #[test]
+    fn failed_balloon_does_not_mark_version_notified() {
+        let mut state = UpdateState::default();
+        assert!(!record_balloon_shown(&mut state, false, "0.4.0".to_owned()));
+        assert!(state.notified.is_empty());
+
+        assert!(record_balloon_shown(&mut state, true, "0.4.0".to_owned()));
+        assert_eq!(state.notified, "0.4.0");
+    }
+
+    #[test]
+    fn apply_ui_outcome_clears_known_update_only_when_installed() {
+        use crate::integration::self_update::UiOutcome;
+
+        let mut state = UpdateState {
+            installing: true,
+            failed: true,
+            available: Some((
+                "note".to_owned(),
+                "https://github.com/Franz-89/RustTaskManager/releases/tag/v0.4.0".to_owned(),
+                "0.4.0".to_owned(),
+            )),
+            ..UpdateState::default()
+        };
+
+        apply_ui_outcome(&mut state, UiOutcome::NotFailed);
+        assert!(!state.installing);
+        assert!(state.failed);
+        assert!(state.available.is_some());
+
+        state.installing = true;
+        state.failed = false;
+        apply_ui_outcome(&mut state, UiOutcome::Failed);
+        assert!(!state.installing);
+        assert!(state.failed);
+        assert!(state.available.is_some());
+
+        state.installing = true;
+        apply_ui_outcome(&mut state, UiOutcome::Installed);
+        assert!(!state.installing);
+        assert!(!state.failed);
+        assert!(state.available.is_none());
     }
 }

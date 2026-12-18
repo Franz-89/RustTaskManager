@@ -297,7 +297,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Regeln verwalten…"),
     (
         SettingUpdatesDesc,
-        "Sucht regelmäßig auf GitHub nach einer neuen Version. Bleibt deaktiviert, bis du die Option aktivierst. Ein Update wird nur heruntergeladen, wenn du zum Installieren klickst.",
+        "Sucht regelmäßig auf GitHub nach einer neuen Version. Ein Update wird nur heruntergeladen, wenn du zum Installieren klickst.",
     ),
     (SettingUpdatesNowTitle, "Jetzt suchen"),
     (

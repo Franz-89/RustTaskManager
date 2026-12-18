@@ -21,9 +21,21 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::IsWindowVisible,
 };
 
+/// Result published by the UI self-update worker to update `UpdateState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiOutcome {
+    /// The executable was replaced (even if relaunching it subsequently failed).
+    Installed,
+    /// The update did not proceed (e.g. UAC cancelled or worker could not start).
+    NotFailed,
+    /// The update helper failed before replacing the executable.
+    Failed,
+}
+
 const OUTCOME_NONE: u8 = 0;
-const OUTCOME_DONE: u8 = 1;
-const OUTCOME_FAILED: u8 = 2;
+const OUTCOME_INSTALLED: u8 = 1;
+const OUTCOME_NOT_FAILED: u8 = 2;
+const OUTCOME_FAILED: u8 = 3;
 
 const FINAL_RENAME_RETRIES: usize = 5;
 const FINAL_RENAME_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -35,15 +47,20 @@ impl OutcomeSlot {
         Self(AtomicU8::new(OUTCOME_NONE))
     }
 
-    fn set(&self, failed: bool) {
-        let value = if failed { OUTCOME_FAILED } else { OUTCOME_DONE };
+    fn set(&self, outcome: UiOutcome) {
+        let value = match outcome {
+            UiOutcome::Installed => OUTCOME_INSTALLED,
+            UiOutcome::NotFailed => OUTCOME_NOT_FAILED,
+            UiOutcome::Failed => OUTCOME_FAILED,
+        };
         self.0.store(value, Ordering::Release);
     }
 
-    fn take(&self) -> Option<bool> {
+    fn take(&self) -> Option<UiOutcome> {
         match self.0.swap(OUTCOME_NONE, Ordering::AcqRel) {
-            OUTCOME_DONE => Some(false),
-            OUTCOME_FAILED => Some(true),
+            OUTCOME_INSTALLED => Some(UiOutcome::Installed),
+            OUTCOME_NOT_FAILED => Some(UiOutcome::NotFailed),
+            OUTCOME_FAILED => Some(UiOutcome::Failed),
             _ => None,
         }
     }
@@ -51,39 +68,38 @@ impl OutcomeSlot {
 
 static UI_OUTCOME: OutcomeSlot = OutcomeSlot::new();
 
-fn set_ui_outcome(failed: bool) {
-    UI_OUTCOME.set(failed);
+fn set_ui_outcome(outcome: UiOutcome) {
+    UI_OUTCOME.set(outcome);
 }
 
-/// Consumes the outcome of the last UI self-update worker: `Some(true)` if an error
-/// occurred, `Some(false)` if UAC was cancelled, relaunch failed, or the worker could not start.
-pub(crate) fn take_ui_outcome() -> Option<bool> {
+/// Consumes the outcome of the last UI self-update worker.
+pub(crate) fn take_ui_outcome() -> Option<UiOutcome> {
     UI_OUTCOME.take()
 }
 
 /// Publishes the UI self-update outcome when the worker finishes or unwinds on panic.
-struct OutcomeGuard<F: FnOnce(bool)> {
-    failed: bool,
+struct OutcomeGuard<F: FnOnce(UiOutcome)> {
+    outcome: UiOutcome,
     publish: Option<F>,
 }
 
-impl<F: FnOnce(bool)> OutcomeGuard<F> {
+impl<F: FnOnce(UiOutcome)> OutcomeGuard<F> {
     fn new(publish: F) -> Self {
         Self {
-            failed: true,
+            outcome: UiOutcome::Failed,
             publish: Some(publish),
         }
     }
 
-    fn set_failed(&mut self, failed: bool) {
-        self.failed = failed;
+    fn set(&mut self, outcome: UiOutcome) {
+        self.outcome = outcome;
     }
 }
 
-impl<F: FnOnce(bool)> Drop for OutcomeGuard<F> {
+impl<F: FnOnce(UiOutcome)> Drop for OutcomeGuard<F> {
     fn drop(&mut self) {
         if let Some(publish) = self.publish.take() {
-            publish(self.failed);
+            publish(self.outcome);
         }
     }
 }
@@ -145,25 +161,10 @@ fn validate_release_version(
     Ok(())
 }
 
-fn map_fetch_error(err: &UpdateError) -> UpdateFailure {
+fn map_update_error(err: &UpdateError) -> UpdateFailure {
     match err {
         UpdateError::NoAsset => UpdateFailure::NoAsset,
-        UpdateError::DigestMismatch => UpdateFailure::Digest,
-        UpdateError::VersionChanged(_) => UpdateFailure::VersionChanged,
-        UpdateError::NotAvailable
-        | UpdateError::Status(_)
-        | UpdateError::Network(_)
-        | UpdateError::BadResponse(_) => UpdateFailure::Network,
-    }
-}
-
-fn map_download_error(err: &UpdateError) -> UpdateFailure {
-    match err {
-        UpdateError::NoAsset => UpdateFailure::NoAsset,
-        UpdateError::DigestMismatch => UpdateFailure::Digest,
-        UpdateError::BadResponse(reason) if reason.contains("not a Windows executable") => {
-            UpdateFailure::Digest
-        }
+        UpdateError::DigestMismatch | UpdateError::NotExecutable => UpdateFailure::Digest,
         UpdateError::VersionChanged(_) => UpdateFailure::VersionChanged,
         UpdateError::NotAvailable
         | UpdateError::Status(_)
@@ -194,6 +195,31 @@ impl fmt::Display for SwapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Replace(err) | Self::Broken(err) => err.fmt(f),
+        }
+    }
+}
+
+fn is_old_exe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "rtm.old.exe" {
+        return true;
+    }
+    lower
+        .strip_prefix("rtm.old.")
+        .and_then(|rest| rest.strip_suffix(".exe"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn cleanup_stale_old_exes(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && is_old_exe_name(name)
+        {
+            // Locked leftovers are already scheduled for deletion at reboot.
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -267,6 +293,8 @@ fn swap_with_retry(
     mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
     sleep: impl FnMut(Duration),
 ) -> Result<Option<PathBuf>, SwapError> {
+    cleanup_stale_old_exes(dir);
+
     let staging_dir = dir.join("update");
     fs::create_dir_all(&staging_dir).map_err(SwapError::Replace)?;
 
@@ -333,30 +361,59 @@ pub fn swap_exe(dir: &Path, new_exe: &[u8]) -> io::Result<()> {
     .map_err(SwapError::into_io)
 }
 
+fn preflight_check(
+    install_dir: Option<PathBuf>,
+    current_exe: Option<&Path>,
+    installed_exe: Option<&Path>,
+    elevated: bool,
+) -> Result<PathBuf, (UpdateFailure, String)> {
+    let Some(dir) = install_dir else {
+        return Err((
+            UpdateFailure::NotInstalled,
+            "install directory not found".to_owned(),
+        ));
+    };
+    let Some(current) = current_exe else {
+        return Err((
+            UpdateFailure::NotInstalled,
+            "cannot resolve current exe".to_owned(),
+        ));
+    };
+    if !install::is_running_installed(current, installed_exe) {
+        return Err((
+            UpdateFailure::NotInstalled,
+            format!("{} is not the installed executable", current.display()),
+        ));
+    }
+    if !elevated {
+        return Err((
+            UpdateFailure::Replace,
+            "self-update helper requires elevation".to_owned(),
+        ));
+    }
+    Ok(dir)
+}
+
 /// Runs the elevated self-update helper for `version`. Returns `0` on success or an
 /// [`UpdateFailure`] exit code.
 pub fn run_update_elevated(version: &str) -> i32 {
     install::leave_current_dir();
 
-    log_step("checking installed executable");
-    let Some(dir) = install::install_dir() else {
-        return fail(UpdateFailure::NotInstalled, "install directory not found");
+    log_step("checking installed executable and elevation");
+    let dir = match preflight_check(
+        install::install_dir(),
+        env::current_exe().ok().as_deref(),
+        install::installed_exe().as_deref(),
+        super::is_elevated(),
+    ) {
+        Ok(dir) => dir,
+        Err((failure, detail)) => return fail(failure, detail),
     };
-    let installed = install::installed_exe();
-    let Ok(current) = env::current_exe() else {
-        return fail(UpdateFailure::NotInstalled, "cannot resolve current exe");
-    };
-    if !install::is_running_installed(&current, installed.as_deref()) {
-        return fail(
-            UpdateFailure::NotInstalled,
-            format!("{} is not the installed executable", current.display()),
-        );
-    }
 
     log_step("fetching latest release");
     let release = match update::fetch_latest(install::CURRENT_VERSION) {
         Ok(release) => release,
-        Err(err) => return fail(map_fetch_error(&err), err),
+        Err(err) => return fail(map_update_error(&err), err),
     };
     if let Err(failure) = validate_release_version(&release, version, install::CURRENT_VERSION) {
         return fail(
@@ -372,11 +429,11 @@ pub fn run_update_elevated(version: &str) -> i32 {
     log_step("selecting asset and downloading executable");
     let asset = match update::exe_asset(&release, update::current_arch()) {
         Ok(asset) => asset,
-        Err(err) => return fail(map_download_error(&err), err),
+        Err(err) => return fail(map_update_error(&err), err),
     };
     let bytes = match update::download_exe(asset, install::CURRENT_VERSION) {
         Ok(bytes) => bytes,
-        Err(err) => return fail(map_download_error(&err), err),
+        Err(err) => return fail(map_update_error(&err), err),
     };
 
     log_step("swapping executable");
@@ -434,7 +491,7 @@ fn relaunch_in_tray(owner_id: isize) -> bool {
 pub fn install_update_from_ui(owner: HWND, language: Language, version: String) {
     let Some(work) = ElevatedWork::try_begin() else {
         if !owner.is_null() {
-            set_ui_outcome(false);
+            set_ui_outcome(UiOutcome::NotFailed);
             post_settings_refresh(owner as isize);
         }
         return;
@@ -443,7 +500,7 @@ pub fn install_update_from_ui(owner: HWND, language: Language, version: String) 
         install_update_flow(owner_id, language, &version);
     });
     if !started && !owner.is_null() {
-        set_ui_outcome(false);
+        set_ui_outcome(UiOutcome::NotFailed);
         post_settings_refresh(owner as isize);
     }
 }
@@ -456,11 +513,11 @@ fn install_update_flow(owner_id: isize, language: Language, version: &str) {
     match ifeo::run_elevated_helper_with_timeout(owner_id as HWND, &args, INFINITE) {
         Ok(()) => {}
         Err(code) if code == ERROR_CANCELLED => {
-            outcome.set_failed(false);
+            outcome.set(UiOutcome::NotFailed);
             return;
         }
         Err(code) => {
-            outcome.set_failed(true);
+            outcome.set(UiOutcome::Failed);
             install::report(
                 owner_id,
                 language,
@@ -472,7 +529,7 @@ fn install_update_flow(owner_id: isize, language: Language, version: &str) {
     }
 
     let Some(installed) = install::installed_exe() else {
-        outcome.set_failed(true);
+        outcome.set(UiOutcome::Failed);
         install::report(
             owner_id,
             language,
@@ -489,15 +546,15 @@ fn install_update_flow(owner_id: isize, language: Language, version: &str) {
     match launched {
         // The new copy waits for this one to release the single-instance lock.
         Ok(()) if owner_id != 0 => {
-            outcome.set_failed(false);
+            outcome.set(UiOutcome::Installed);
             crate::window::post_close(owner_id as HWND);
         }
         Ok(()) => {
-            outcome.set_failed(false);
+            outcome.set(UiOutcome::Installed);
         }
         Err(error) => {
             // The new executable is already installed; only the relaunch failed.
-            outcome.set_failed(false);
+            outcome.set(UiOutcome::Installed);
             let heading = language.get(Key::UpdateDone).replace("{version}", version);
             let content = launch_failure_message(language, &error);
             if owner_id == 0 {
@@ -603,6 +660,35 @@ mod tests {
         );
         assert_eq!(fs::read(numbered_old.path()).unwrap(), b"MZcurrent");
         assert!(!dir.join("update").exists());
+    }
+
+    #[test]
+    fn swap_cleans_unlocked_old_leftovers_and_keeps_locked_ones() {
+        let temp = TempDir::new("cleanup_old_leftovers");
+        let dir = temp.path();
+        fs::write(dir.join("rtm.exe"), b"MZcurrent").unwrap();
+        let unlocked_default = dir.join("rtm.old.exe");
+        let unlocked_numbered = dir.join("rtm.old.100.exe");
+        let locked_numbered = dir.join("rtm.old.200.exe");
+        let unrelated = dir.join("rtm.old.notes.exe");
+        fs::write(&unlocked_default, b"MZold0").unwrap();
+        fs::write(&unlocked_numbered, b"MZold1").unwrap();
+        fs::write(&locked_numbered, b"MZold2").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&locked_numbered)
+            .unwrap();
+
+        swap_exe(dir, b"MZnew").unwrap();
+
+        assert_eq!(fs::read(dir.join("rtm.exe")).unwrap(), b"MZnew");
+        // The unlocked rtm.old.exe was removed before the swap, freeing that slot for rtm.exe.
+        assert_eq!(fs::read(&unlocked_default).unwrap(), b"MZcurrent");
+        assert!(!unlocked_numbered.exists());
+        assert_eq!(fs::read(&locked_numbered).unwrap(), b"MZold2");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
     }
 
     #[test]
@@ -783,34 +869,68 @@ mod tests {
         );
 
         assert_eq!(
-            map_fetch_error(&UpdateError::NotAvailable),
+            map_update_error(&UpdateError::NotAvailable),
             UpdateFailure::Network
         );
         assert_eq!(
-            map_fetch_error(&UpdateError::Status(500)),
+            map_update_error(&UpdateError::Status(500)),
             UpdateFailure::Network
         );
         assert_eq!(
-            map_fetch_error(&UpdateError::BadResponse("bad json".into())),
+            map_update_error(&UpdateError::BadResponse("bad json".into())),
             UpdateFailure::Network
         );
         assert_eq!(
-            map_download_error(&UpdateError::NoAsset),
+            map_update_error(&UpdateError::NoAsset),
             UpdateFailure::NoAsset
         );
         assert_eq!(
-            map_download_error(&UpdateError::DigestMismatch),
+            map_update_error(&UpdateError::DigestMismatch),
             UpdateFailure::Digest
         );
         assert_eq!(
-            map_download_error(&UpdateError::BadResponse(
-                "downloaded asset is not a Windows executable".into()
-            )),
+            map_update_error(&UpdateError::NotExecutable),
             UpdateFailure::Digest
         );
         assert_eq!(
-            map_download_error(&UpdateError::Status(404)),
+            map_update_error(&UpdateError::Status(404)),
             UpdateFailure::Network
+        );
+    }
+
+    #[test]
+    fn preflight_requires_installed_copy_and_elevation() {
+        let dir = PathBuf::from(r"C:\Program Files\RustTaskManager");
+        let installed = dir.join("rtm.exe");
+        let other = PathBuf::from(r"C:\Users\me\Downloads\rtm.exe");
+
+        assert_eq!(
+            preflight_check(None, Some(&installed), Some(&installed), true)
+                .unwrap_err()
+                .0,
+            UpdateFailure::NotInstalled
+        );
+        assert_eq!(
+            preflight_check(Some(dir.clone()), None, Some(&installed), true)
+                .unwrap_err()
+                .0,
+            UpdateFailure::NotInstalled
+        );
+        assert_eq!(
+            preflight_check(Some(dir.clone()), Some(&other), Some(&installed), true)
+                .unwrap_err()
+                .0,
+            UpdateFailure::NotInstalled
+        );
+        assert_eq!(
+            preflight_check(Some(dir.clone()), Some(&installed), Some(&installed), false)
+                .unwrap_err()
+                .0,
+            UpdateFailure::Replace
+        );
+        assert_eq!(
+            preflight_check(Some(dir.clone()), Some(&installed), Some(&installed), true),
+            Ok(dir)
         );
     }
 
@@ -851,28 +971,35 @@ mod tests {
     fn outcome_guard_publishes_only_on_drop_and_on_panic() {
         let slot = OutcomeSlot::new();
         {
-            let mut guard = OutcomeGuard::new(|failed| slot.set(failed));
+            let mut guard = OutcomeGuard::new(|outcome| slot.set(outcome));
             // Nothing published while the work is still running.
             assert_eq!(slot.take(), None);
-            guard.set_failed(false);
+            guard.set(UiOutcome::NotFailed);
             assert_eq!(slot.take(), None);
         }
-        assert_eq!(slot.take(), Some(false));
+        assert_eq!(slot.take(), Some(UiOutcome::NotFailed));
         assert_eq!(slot.take(), None);
 
         {
-            let mut guard = OutcomeGuard::new(|failed| slot.set(failed));
-            guard.set_failed(true);
+            let mut guard = OutcomeGuard::new(|outcome| slot.set(outcome));
+            guard.set(UiOutcome::Installed);
             assert_eq!(slot.take(), None);
         }
-        assert_eq!(slot.take(), Some(true));
+        assert_eq!(slot.take(), Some(UiOutcome::Installed));
+
+        {
+            let mut guard = OutcomeGuard::new(|outcome| slot.set(outcome));
+            guard.set(UiOutcome::Failed);
+            assert_eq!(slot.take(), None);
+        }
+        assert_eq!(slot.take(), Some(UiOutcome::Failed));
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = OutcomeGuard::new(|failed| slot.set(failed));
+            let _guard = OutcomeGuard::new(|outcome| slot.set(outcome));
             panic!("simulated worker panic");
         }));
         assert!(panicked.is_err());
-        assert_eq!(slot.take(), Some(true));
+        assert_eq!(slot.take(), Some(UiOutcome::Failed));
     }
 
     #[test]

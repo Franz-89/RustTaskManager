@@ -309,7 +309,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Gérer les règles…"),
     (
         SettingUpdatesDesc,
-        "Recherche régulièrement une nouvelle version sur GitHub. Désactivé jusqu’à son activation. Une mise à jour n’est téléchargée que lorsque vous cliquez pour l’installer.",
+        "Recherche régulièrement une nouvelle version sur GitHub. Une mise à jour n’est téléchargée que lorsque vous cliquez pour l’installer.",
     ),
     (SettingUpdatesNowTitle, "Rechercher maintenant"),
     (

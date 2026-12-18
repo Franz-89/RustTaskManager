@@ -312,7 +312,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Gerenciar regras…"),
     (
         SettingUpdatesDesc,
-        "Verifica periodicamente se há uma nova versão no GitHub. Fica desativado até você ativar. Só baixa uma atualização quando você clica para instalá-la.",
+        "Verifica periodicamente se há uma nova versão no GitHub. Só baixa uma atualização quando você clica para instalá-la.",
     ),
     (SettingUpdatesNowTitle, "Verificar agora"),
     (

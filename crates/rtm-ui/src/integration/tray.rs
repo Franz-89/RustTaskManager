@@ -207,13 +207,14 @@ impl TrayIcon {
         }
     }
 
-    /// Displays a notification balloon attached to the tray icon.
-    pub fn show_balloon(&mut self, title: &str, text: &str) {
+    /// Displays a notification balloon attached to the tray icon. Returns `true` when the shell
+    /// accepted the notification.
+    pub fn show_balloon(&mut self, title: &str, text: &str) -> bool {
         if !self.added {
             self.add();
         }
         if !self.added {
-            return;
+            return false;
         }
         let mut nid = self.base_data();
         nid.uFlags = NIF_INFO;
@@ -221,7 +222,7 @@ impl TrayIcon {
         write_wide(&mut nid.szInfoTitle, title);
         write_wide(&mut nid.szInfo, text);
         // SAFETY: `nid` is initialized with valid cbSize, live HWND, and NUL-terminated UTF-16 buffers.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 }
     }
 
     /// Re-adds the icon after receiving `TaskbarCreated` (e.g. when Windows Explorer restarts).

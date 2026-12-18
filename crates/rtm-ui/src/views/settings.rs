@@ -993,6 +993,7 @@ pub struct SettingsView {
     hover: Option<Hit>,
     focus: Option<SettingId>,
     nav_focus: Option<Section>,
+    measured_version: Option<String>,
     /// Toggles that changed lately, with the moment they did.
     animations: Vec<(SettingId, Instant)>,
 }
@@ -1070,7 +1071,6 @@ impl SettingsView {
                     self.state
                         .update_version
                         .as_deref()
-                        .filter(|v| v.len() > "00.00.00".len())
                         .unwrap_or("00.00.00")
                         .to_owned(),
                 ),
@@ -1106,8 +1106,15 @@ impl SettingsView {
             ));
         }
         self.texts = metrics;
+        self.measured_version = self.state.update_version.clone();
         self.relayout();
         Ok(())
+    }
+
+    /// Whether `update_version` changed since the last [`Self::measure`], so the install button
+    /// width and layout need re-measuring.
+    pub fn needs_measure(&self) -> bool {
+        !self.texts.rows.is_empty() && self.measured_version != self.state.update_version
     }
 
     /// Called when the page opens: the next `set_state` is a fresh start, not a change.
@@ -2440,6 +2447,65 @@ mod tests {
         assert_eq!(
             view.command_for(SettingId::CheckUpdatesNow, None),
             Some(Command::OpenUpdatePage)
+        );
+    }
+
+    #[test]
+    fn install_button_measures_real_update_version_without_placeholder_bias() {
+        let mut gfx = Graphics::new(
+            windows::Win32::Foundation::HWND::default(),
+            (900, 700),
+            Dpi::new(96),
+        )
+        .expect("direct2d context");
+        let mut view = view(900.0, 3000.0);
+        let placeholder_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: None,
+            ..SettingsState::default()
+        };
+        let short_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: Some("1.0.0".to_owned()),
+            ..SettingsState::default()
+        };
+        let long_state = SettingsState {
+            update_available: true,
+            update_in_place: true,
+            update_version: Some("10.20.300".to_owned()),
+            ..SettingsState::default()
+        };
+
+        // Baseline measurement with no known version uses the fallback placeholder ("00.00.00").
+        view.set_state(placeholder_state);
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let placeholder_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+
+        // A shorter real version ("1.0.0") marks the view for re-measurement and measures narrower
+        // than the placeholder ("00.00.00").
+        view.set_state(short_state);
+        assert!(view.needs_measure());
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let short_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+        assert!(
+            short_width < placeholder_width,
+            "expected short version width ({short_width}) < placeholder width ({placeholder_width})"
+        );
+
+        // A longer real version ("10.20.300") marks the view for re-measurement and measures wider
+        // than the placeholder.
+        view.set_state(long_state);
+        assert!(view.needs_measure());
+        view.measure(&mut gfx, Language::English).unwrap();
+        assert!(!view.needs_measure());
+        let long_width = control_of(&view, SettingId::CheckUpdatesNow).width();
+        assert!(
+            long_width > placeholder_width,
+            "expected long version width ({long_width}) > placeholder width ({placeholder_width})"
         );
     }
 

@@ -80,6 +80,8 @@ pub enum UpdateError {
     NoAsset,
     /// The downloaded executable's SHA-256 does not match the release metadata.
     DigestMismatch,
+    /// The downloaded asset is not a Windows executable (missing `MZ` header).
+    NotExecutable,
     /// The latest published version no longer matches the version the user accepted.
     VersionChanged(String),
 }
@@ -95,6 +97,7 @@ impl fmt::Display for UpdateError {
             Self::DigestMismatch => {
                 f.write_str("downloaded file digest does not match release metadata")
             }
+            Self::NotExecutable => f.write_str("downloaded asset is not a Windows executable"),
             Self::VersionChanged(version) => write!(f, "latest release changed to {version}"),
         }
     }
@@ -184,7 +187,13 @@ pub fn exe_asset_name(version: &str, arch: &str) -> String {
 }
 
 fn is_valid_download_url(url: &str) -> bool {
-    url.starts_with(DOWNLOAD_PREFIX) && !url.chars().any(|c| c.is_control() || c == ' ')
+    let Some(remainder) = url.strip_prefix(DOWNLOAD_PREFIX) else {
+        return false;
+    };
+    !remainder.is_empty()
+        && !remainder.chars().any(|c| c.is_control() || c == ' ')
+        && !remainder.contains("..")
+        && !remainder.contains(['?', '#', '\\', '%'])
 }
 
 /// Selects the verified executable asset for `arch` from `release`.
@@ -208,9 +217,7 @@ pub fn verify_exe(bytes: &[u8], expected: &[u8; 32]) -> Result<(), UpdateError> 
         return Err(UpdateError::DigestMismatch);
     }
     if !bytes.starts_with(b"MZ") {
-        return Err(UpdateError::BadResponse(
-            "downloaded asset is not a Windows executable".into(),
-        ));
+        return Err(UpdateError::NotExecutable);
     }
     Ok(())
 }
@@ -261,14 +268,17 @@ fn parse_response(status: u16, body: &[u8]) -> Result<Release, UpdateError> {
     parse_release(text)
 }
 
-/// Turns an HTTP answer into the outcome for the running `current` version.
-pub fn evaluate(status: u16, body: &[u8], current: &str) -> Result<Outcome, UpdateError> {
-    let release = parse_response(status, body)?;
-    Ok(if is_newer(&release.version, current) {
+fn outcome_for(release: Release, current: &str) -> Outcome {
+    if is_newer(&release.version, current) {
         Outcome::Newer(release)
     } else {
         Outcome::UpToDate
-    })
+    }
+}
+
+/// Turns an HTTP answer into the outcome for the running `current` version.
+pub fn evaluate(status: u16, body: &[u8], current: &str) -> Result<Outcome, UpdateError> {
+    Ok(outcome_for(parse_response(status, body)?, current))
 }
 
 /// Fetches the latest published release document (blocking; call it on a worker thread).
@@ -287,12 +297,15 @@ pub fn fetch_latest(current: &str) -> Result<Release, UpdateError> {
 
 /// Performs the request (blocking; call it on a worker thread).
 pub fn check(current: &str) -> Result<Outcome, UpdateError> {
-    let release = fetch_latest(current)?;
-    Ok(if is_newer(&release.version, current) {
-        Outcome::Newer(release)
-    } else {
-        Outcome::UpToDate
-    })
+    Ok(outcome_for(fetch_latest(current)?, current))
+}
+
+fn check_download_status(status: u16) -> Result<(), UpdateError> {
+    match status {
+        200 => Ok(()),
+        404 => Err(UpdateError::NoAsset),
+        other => Err(UpdateError::Status(other)),
+    }
 }
 
 /// Downloads and verifies an executable asset in memory (blocking; call it on a worker thread).
@@ -306,9 +319,7 @@ pub fn download_exe(asset: &Asset, current: &str) -> Result<Vec<u8>, UpdateError
     let agent = format!("RustTaskManager/{current}");
     let (status, body) =
         http_get(host, path, &agent, &[], MAX_EXE_BYTES).map_err(UpdateError::Network)?;
-    if status != 200 {
-        return Err(UpdateError::Status(status));
-    }
+    check_download_status(status)?;
     verify_exe(&body, &expected)?;
     Ok(body)
 }
@@ -511,6 +522,31 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tricky_download_urls() {
+        let valid_digest =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let tricky_urls = [
+            "https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/../RustTaskManager-1.2.0-x64.exe",
+            "https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-x64.exe?raw=1",
+            "https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager-1.2.0-x64.exe#frag",
+            r"https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0\RustTaskManager-1.2.0-x64.exe",
+            "https://github.com/Franz-89/RustTaskManager/releases/download/v1.2.0/RustTaskManager%2D1.2.0-x64.exe",
+        ];
+        for url in tricky_urls {
+            assert!(!is_valid_download_url(url), "expected rejection for {url}");
+            let escaped = url.replace('\\', "\\\\");
+            let doc = format!(
+                r#"{{"tag_name":"v1.2.0","html_url":"https://github.com/Franz-89/RustTaskManager/releases/tag/v1.2.0","assets":[{{"name":"RustTaskManager-1.2.0-x64.exe","browser_download_url":"{escaped}","size":1024,"digest":"{valid_digest}"}}]}}"#
+            );
+            let release = parse_release(&doc).unwrap();
+            assert!(
+                matches!(exe_asset(&release, "x64"), Err(UpdateError::NoAsset)),
+                "expected NoAsset for tricky url={url}"
+            );
+        }
+    }
+
+    #[test]
     fn verifies_downloaded_bytes() {
         let valid = b"MZ..";
         let digest = sha256_bytes(valid);
@@ -527,7 +563,24 @@ mod tests {
         let not_mz_digest = sha256_bytes(not_mz);
         assert!(matches!(
             verify_exe(not_mz, &not_mz_digest),
-            Err(UpdateError::BadResponse(_))
+            Err(UpdateError::NotExecutable)
+        ));
+    }
+
+    #[test]
+    fn maps_download_http_status() {
+        assert!(check_download_status(200).is_ok());
+        assert!(matches!(
+            check_download_status(404),
+            Err(UpdateError::NoAsset)
+        ));
+        assert!(matches!(
+            check_download_status(403),
+            Err(UpdateError::Status(403))
+        ));
+        assert!(matches!(
+            check_download_status(500),
+            Err(UpdateError::Status(500))
         ));
     }
 
