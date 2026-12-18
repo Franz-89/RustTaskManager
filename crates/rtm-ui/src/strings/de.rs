@@ -297,7 +297,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Regeln verwalten…"),
     (
         SettingUpdatesDesc,
-        "Sucht regelmäßig auf GitHub nach einer neuen Version. Bleibt deaktiviert, bis du die Option aktivierst.",
+        "Sucht regelmäßig auf GitHub nach einer neuen Version. Bleibt deaktiviert, bis du die Option aktivierst. Ein Update wird nur heruntergeladen, wenn du zum Installieren klickst.",
     ),
     (SettingUpdatesNowTitle, "Jetzt suchen"),
     (
@@ -899,40 +899,43 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateFailed, "Suche nach Updates fehlgeschlagen: {error}"),
     (
         UpdateAvailableInstall,
-        "Version {version} is available: click here to update",
+        "Version {version} ist verfügbar: hier klicken, um zu aktualisieren",
     ),
-    (UpdateInstalling, "Updating…"),
-    (UpdateDone, "Updated to version {version}"),
+    (UpdateInstalling, "Wird aktualisiert…"),
+    (UpdateDone, "Auf Version {version} aktualisiert"),
     (
         UpdateInstallFailedTitle,
-        "The update could not be installed",
+        "Das Update konnte nicht installiert werden",
     ),
     (
         UpdateErrorNetwork,
-        "The download failed. Check the connection and try again.",
+        "Der Download ist fehlgeschlagen. Prüfe die Verbindung und versuche es erneut.",
     ),
     (
         UpdateErrorVerify,
-        "The downloaded file did not match the release and was discarded.",
+        "Die heruntergeladene Datei entsprach nicht dem Release und wurde verworfen.",
     ),
     (
         UpdateErrorVersion,
-        "A newer release appeared in the meantime. Check for updates again.",
+        "Inzwischen ist eine neuere Version erschienen. Suche erneut nach Updates.",
     ),
     (
         UpdateErrorReplace,
-        "The program file could not be replaced. The current version is still installed.",
+        "Die Programmdatei konnte nicht ersetzt werden. Die aktuelle Version ist weiterhin installiert.",
     ),
-    (UpdateErrorOther, "Unexpected error (code {error})."),
-    (UpdateBalloonTitle, "RustTaskManager {version} is available"),
-    (UpdateBalloonBody, "Click here to update."),
-    (UpdateInstallButton, "Install version {version}"),
-    (SettingUpdateNotesTitle, "What's new"),
+    (UpdateErrorOther, "Unerwarteter Fehler (Code {error})."),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} ist verfügbar",
+    ),
+    (UpdateBalloonBody, "Hier klicken, um zu aktualisieren."),
+    (UpdateInstallButton, "Version {version} installieren"),
+    (SettingUpdateNotesTitle, "Neuigkeiten"),
     (
         SettingUpdateNotesDesc,
-        "Open the release page with the list of changes.",
+        "Versionsseite mit der Liste der Änderungen öffnen.",
     ),
-    (UpdateNotesButton, "Open"),
+    (UpdateNotesButton, "Öffnen"),
     (
         SvcNotRestarted,
         "Der Dienst wurde neu gestartet, aber diese abhängigen Dienste konnten nicht erneut gestartet werden:",

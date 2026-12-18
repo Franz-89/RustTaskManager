@@ -4,6 +4,10 @@ The section of each version becomes the notes of its release on GitHub.
 
 ## [Unreleased]
 
+### Added
+- One-click update for installed copies: when a newer release is available, a notification-area balloon announces it once per version. Clicking the balloon, the status bar notice, or `Install version <version>` in Settings downloads the standalone executable from GitHub, verifies its SHA-256 fingerprint, replaces `rtm.exe` after a UAC prompt, and restarts the app. Updates are downloaded only when you click to update; portable copies continue to open the release page in the browser.
+- `What's new` row in Settings › Privacy and network to open the release page with the list of changes.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

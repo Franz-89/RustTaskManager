@@ -154,7 +154,7 @@ strings! {
     SettingRulesTitle => ("Persistent rules", "Regole persistenti"),
     SettingRulesDesc => ("Priority and affinity settings reapplied to a program whenever it starts.", "Priorità e affinità che l'app riapplica a un programma ogni volta che si avvia."),
     SettingRulesButton => ("Manage rules…", "Gestisci regole…"),
-    SettingUpdatesDesc => ("Periodically checks GitHub for a new version. Disabled until you turn it on.", "Contatta ogni tanto GitHub per cercare una nuova versione. Resta disattivato finché non lo attivi."),
+    SettingUpdatesDesc => ("Periodically checks GitHub for a new version. Disabled until you turn it on. It downloads an update only when you click to install it.", "Contatta ogni tanto GitHub per cercare una nuova versione. Resta disattivato finché non lo attivi. Scarica un aggiornamento solo quando fai clic per installarlo."),
     SettingUpdatesNowTitle => ("Check now", "Controlla ora"),
     SettingUpdatesNowDesc => ("Check for a new version now.", "Cerca subito una nuova versione."),
     SettingVtTitle => ("VirusTotal", "VirusTotal"),

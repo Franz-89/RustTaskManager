@@ -291,7 +291,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "Управление правилами…"),
     (
         SettingUpdatesDesc,
-        "Периодически проверяет наличие новой версии на GitHub. Отключено до включения пользователем.",
+        "Периодически проверяет наличие новой версии на GitHub. Отключено до включения пользователем. Скачивает обновление только при нажатии на установку.",
     ),
     (SettingUpdatesNowTitle, "Проверить сейчас"),
     (
@@ -842,40 +842,40 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateFailed, "Не удалось проверить обновления: {error}"),
     (
         UpdateAvailableInstall,
-        "Version {version} is available: click here to update",
+        "Доступна версия {version}: нажмите здесь, чтобы обновить",
     ),
-    (UpdateInstalling, "Updating…"),
-    (UpdateDone, "Updated to version {version}"),
-    (
-        UpdateInstallFailedTitle,
-        "The update could not be installed",
-    ),
+    (UpdateInstalling, "Обновление…"),
+    (UpdateDone, "Обновлено до версии {version}"),
+    (UpdateInstallFailedTitle, "Не удалось установить обновление"),
     (
         UpdateErrorNetwork,
-        "The download failed. Check the connection and try again.",
+        "Не удалось скачать обновление. Проверьте подключение и повторите попытку.",
     ),
     (
         UpdateErrorVerify,
-        "The downloaded file did not match the release and was discarded.",
+        "Скачанный файл не соответствует выпуску и был отклонён.",
     ),
     (
         UpdateErrorVersion,
-        "A newer release appeared in the meantime. Check for updates again.",
+        "Тем временем вышел более новый выпуск. Проверьте обновления ещё раз.",
     ),
     (
         UpdateErrorReplace,
-        "The program file could not be replaced. The current version is still installed.",
+        "Не удалось заменить файл программы. Текущая версия осталась установленной.",
     ),
-    (UpdateErrorOther, "Unexpected error (code {error})."),
-    (UpdateBalloonTitle, "RustTaskManager {version} is available"),
-    (UpdateBalloonBody, "Click here to update."),
-    (UpdateInstallButton, "Install version {version}"),
-    (SettingUpdateNotesTitle, "What's new"),
+    (UpdateErrorOther, "Непредвиденная ошибка (код {error})."),
+    (
+        UpdateBalloonTitle,
+        "Доступна версия RustTaskManager {version}",
+    ),
+    (UpdateBalloonBody, "Нажмите здесь, чтобы обновить."),
+    (UpdateInstallButton, "Установить версию {version}"),
+    (SettingUpdateNotesTitle, "Что нового"),
     (
         SettingUpdateNotesDesc,
-        "Open the release page with the list of changes.",
+        "Открыть страницу выпуска со списком изменений.",
     ),
-    (UpdateNotesButton, "Open"),
+    (UpdateNotesButton, "Открыть"),
     (
         SvcNotRestarted,
         "Служба перезапущена, но не удалось снова запустить следующие зависимые службы:",

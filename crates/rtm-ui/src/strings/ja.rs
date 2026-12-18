@@ -297,7 +297,7 @@ pub(super) static TABLE: super::Table = super::table(&[
     (SettingRulesButton, "ルールを管理…"),
     (
         SettingUpdatesDesc,
-        "GitHub で新しいバージョンを定期的に確認します。オンにするまで無効です。",
+        "GitHub で新しいバージョンを定期的に確認します。オンにするまで無効です。インストールをクリックしたときのみ更新プログラムをダウンロードします。",
     ),
     (SettingUpdatesNowTitle, "今すぐ確認"),
     (
@@ -863,40 +863,43 @@ pub(super) static TABLE: super::Table = super::table(&[
     (UpdateFailed, "更新の確認に失敗しました: {error}"),
     (
         UpdateAvailableInstall,
-        "Version {version} is available: click here to update",
+        "バージョン {version} を利用できます: ここをクリックして更新",
     ),
-    (UpdateInstalling, "Updating…"),
-    (UpdateDone, "Updated to version {version}"),
+    (UpdateInstalling, "更新中…"),
+    (UpdateDone, "バージョン {version} に更新しました"),
     (
         UpdateInstallFailedTitle,
-        "The update could not be installed",
+        "更新をインストールできませんでした",
     ),
     (
         UpdateErrorNetwork,
-        "The download failed. Check the connection and try again.",
+        "ダウンロードに失敗しました。接続を確認してもう一度お試しください。",
     ),
     (
         UpdateErrorVerify,
-        "The downloaded file did not match the release and was discarded.",
+        "ダウンロードしたファイルはリリースと一致しなかったため破棄されました。",
     ),
     (
         UpdateErrorVersion,
-        "A newer release appeared in the meantime. Check for updates again.",
+        "その間に新しいリリースが公開されました。更新をもう一度確認してください。",
     ),
     (
         UpdateErrorReplace,
-        "The program file could not be replaced. The current version is still installed.",
+        "プログラム ファイルを置き換えられませんでした。現在のバージョンが引き続きインストールされています。",
     ),
-    (UpdateErrorOther, "Unexpected error (code {error})."),
-    (UpdateBalloonTitle, "RustTaskManager {version} is available"),
-    (UpdateBalloonBody, "Click here to update."),
-    (UpdateInstallButton, "Install version {version}"),
-    (SettingUpdateNotesTitle, "What's new"),
+    (UpdateErrorOther, "予期しないエラー (コード {error})。"),
+    (
+        UpdateBalloonTitle,
+        "RustTaskManager {version} を利用できます",
+    ),
+    (UpdateBalloonBody, "ここをクリックして更新してください。"),
+    (UpdateInstallButton, "バージョン {version} をインストール"),
+    (SettingUpdateNotesTitle, "新機能"),
     (
         SettingUpdateNotesDesc,
-        "Open the release page with the list of changes.",
+        "変更点の一覧があるリリース ページを開きます。",
     ),
-    (UpdateNotesButton, "Open"),
+    (UpdateNotesButton, "開く"),
     (
         SvcNotRestarted,
         "サービスは再起動しましたが、次の依存サービスを再開できませんでした:",
