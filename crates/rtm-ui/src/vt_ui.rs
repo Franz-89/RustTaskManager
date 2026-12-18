@@ -1,12 +1,14 @@
 //! The "VirusTotal…" dialog: where the user pastes their own API key (masked), saves or
-//! removes it, and reads what is sent. A small modal window of the same kind as the
+//! removes it, reads what is sent, and finds how to get a free key. A small modal window of the same kind as the
 //! "Run new task" dialog.
 
 use crate::{
+    app::open_url,
     metrics::Dpi,
     strings::{Key, Language, wide},
     theme::Theme,
 };
+use rtm_core::security::virustotal::SIGNUP_URL;
 use std::{
     cell::RefCell,
     mem::size_of,
@@ -36,6 +38,7 @@ const DIALOG_CLASS: PCWSTR = w!("RustTaskManagerVirusTotalDialog");
 const ID_EDIT: usize = 201;
 const ID_SAVE: usize = 202;
 const ID_REMOVE: usize = 203;
+const ID_GET_KEY: usize = 204;
 const MAX_KEY: usize = 256;
 
 static REGISTER_CLASS: Once = Once::new();
@@ -82,7 +85,7 @@ pub(crate) fn show(owner: HWND, language: Language, theme: Theme, has_key: bool)
     // SAFETY: `owner` is a live top-level HWND on this UI thread.
     let dpi = Dpi::new(unsafe { GetDpiForWindow(owner) });
     let client_w = dpi.pixels(440.0);
-    let client_h = dpi.pixels(214.0);
+    let client_h = dpi.pixels(290.0);
     let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let ex_style = WS_EX_DLGMODALFRAME;
     let mut frame = RECT {
@@ -157,6 +160,35 @@ pub(crate) fn show(owner: HWND, language: Language, theme: Theme, has_key: bool)
         0,
         font,
     );
+    let how_to = wide(language.get(Key::VtHowTo));
+    child(
+        dialog,
+        instance,
+        w!("STATIC"),
+        how_to.as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        0,
+        (pad, pad + dpi.pixels(66.0), inner_w, dpi.pixels(48.0)),
+        0,
+        font,
+    );
+    let get_key_text = wide(language.get(Key::VtGetKey));
+    child(
+        dialog,
+        instance,
+        w!("BUTTON"),
+        get_key_text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+        (
+            pad,
+            pad + dpi.pixels(118.0),
+            dpi.pixels(180.0),
+            dpi.pixels(26.0),
+        ),
+        ID_GET_KEY,
+        font,
+    );
     let status = wide(language.get(if has_key {
         Key::VtKeySaved
     } else {
@@ -169,13 +201,13 @@ pub(crate) fn show(owner: HWND, language: Language, theme: Theme, has_key: bool)
         status.as_ptr(),
         WS_CHILD | WS_VISIBLE,
         0,
-        (pad, pad + dpi.pixels(68.0), inner_w, dpi.pixels(18.0)),
+        (pad, pad + dpi.pixels(156.0), inner_w, dpi.pixels(18.0)),
         0,
         font,
     );
     let label = wide(language.get(Key::VtKeyLabel));
     let label_w = dpi.pixels(64.0);
-    let edit_y = pad + dpi.pixels(94.0);
+    let edit_y = pad + dpi.pixels(182.0);
     child(
         dialog,
         instance,
@@ -391,6 +423,11 @@ extern "system" fn dialog_proc(
                             });
                         }
                     }
+                    return 0;
+                }
+                ID_GET_KEY => {
+                    // The dialog stays open so the user can paste the key when they come back.
+                    open_url(SIGNUP_URL.to_owned());
                     return 0;
                 }
                 ID_REMOVE => {

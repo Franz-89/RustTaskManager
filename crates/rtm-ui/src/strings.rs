@@ -382,6 +382,8 @@ strings! {
     VtTitle => ("VirusTotal", "VirusTotal"),
     VtClose => ("Close", "Chiudi"),
     VtIntro => ("Optional and off by default. When you check a program, only its SHA-256 hash is sent to virustotal.com, never the file itself. You need your own free API key.", "Facoltativo e disattivato per impostazione predefinita. Quando controlli un programma, viene inviato a virustotal.com solo il suo hash SHA-256, mai il file stesso. È necessaria una chiave API gratuita personale."),
+    VtHowTo => ("No key yet? Create a free VirusTotal account, then open the menu with your name (top right) and choose API key. Copy the key and paste it below.", "Non hai ancora una chiave? Crea un account VirusTotal gratuito, poi apri il menu con il tuo nome in alto a destra e scegli API key. Copia la chiave e incollala qui sotto."),
+    VtGetKey => ("Get a free key…", "Ottieni una chiave gratuita…"),
     VtKeyLabel => ("API key", "Chiave API"),
     VtKeySaved => ("A key is saved.", "È stata salvata una chiave."),
     VtKeyNone => ("No key is saved.", "Nessuna chiave salvata."),
