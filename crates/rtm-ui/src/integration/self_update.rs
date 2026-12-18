@@ -116,7 +116,11 @@ fn pick_old_path(dir: &Path) -> PathBuf {
     dir.join(format!("rtm.exe.old-{base_secs}-{}", std::process::id()))
 }
 
-fn swap_exe_inner(dir: &Path, new_exe: &[u8]) -> io::Result<Option<PathBuf>> {
+fn swap_with(
+    dir: &Path,
+    new_exe: &[u8],
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<Option<PathBuf>> {
     let staging_dir = dir.join("update");
     fs::create_dir_all(&staging_dir)?;
 
@@ -131,7 +135,7 @@ fn swap_exe_inner(dir: &Path, new_exe: &[u8]) -> io::Result<Option<PathBuf>> {
     let mut old_moved = None;
     if current.exists() {
         let old_target = pick_old_path(dir);
-        if let Err(err) = fs::rename(&current, &old_target) {
+        if let Err(err) = rename(&current, &old_target) {
             let _ = fs::remove_file(&staged);
             let _ = fs::remove_dir(&staging_dir);
             return Err(err);
@@ -139,15 +143,23 @@ fn swap_exe_inner(dir: &Path, new_exe: &[u8]) -> io::Result<Option<PathBuf>> {
         old_moved = Some(old_target);
     }
 
-    if let Err(err) = fs::rename(&staged, &current) {
+    if let Err(err) = rename(&staged, &current) {
         // Restore the previous executable if putting the new one in place failed.
-        let restored = old_moved
-            .as_ref()
-            .is_none_or(|old_path| fs::rename(old_path, &current).is_ok());
-        if restored {
-            let _ = fs::remove_file(&staged);
-            let _ = fs::remove_dir(&staging_dir);
+        if let Some(old_path) = &old_moved
+            && let Err(restore_err) = rename(old_path, &current)
+        {
+            eprintln!(
+                "self-update: failed to restore {} from {} after replace error ({err}): {restore_err}",
+                current.display(),
+                old_path.display()
+            );
+            return Err(io::Error::new(
+                err.kind(),
+                format!("replace failed ({err}); restore failed ({restore_err})"),
+            ));
         }
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_dir(&staging_dir);
         return Err(err);
     }
 
@@ -161,11 +173,11 @@ fn swap_exe_inner(dir: &Path, new_exe: &[u8]) -> io::Result<Option<PathBuf>> {
     not(test),
     expect(
         dead_code,
-        reason = "public module API tested directly; run_update_elevated uses swap_exe_inner to get the .old path"
+        reason = "public module API tested directly; run_update_elevated uses swap_with to get the .old path"
     )
 )]
 pub fn swap_exe(dir: &Path, new_exe: &[u8]) -> io::Result<()> {
-    swap_exe_inner(dir, new_exe).map(|_| ())
+    swap_with(dir, new_exe, |from, to| fs::rename(from, to)).map(|_| ())
 }
 
 /// Runs the elevated self-update helper for `version`. Returns `0` on success or an
@@ -215,7 +227,7 @@ pub fn run_update_elevated(version: &str) -> i32 {
     };
 
     log_step("swapping executable");
-    let old_path = match swap_exe_inner(&dir, &bytes) {
+    let old_path = match swap_with(&dir, &bytes, |from, to| fs::rename(from, to)) {
         Ok(old_path) => old_path,
         Err(err) => return fail(UpdateFailure::Replace, err),
     };
@@ -320,6 +332,71 @@ mod tests {
 
         assert!(swap_exe(dir, b"MZnew").is_err());
         assert_eq!(fs::read(dir.join("rtm.exe")).unwrap(), b"MZoriginal");
+    }
+
+    #[test]
+    fn swap_rolls_back_when_final_rename_fails() {
+        let temp = TempDir::new("final_rename_fail");
+        let dir = temp.path();
+        let current = dir.join("rtm.exe");
+        let staged = dir.join("update").join("rtm.exe.new");
+        fs::write(&current, b"MZoriginal").unwrap();
+
+        let err = swap_with(dir, b"MZnew", |from, to| {
+            if from == staged && to == current {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated final rename failure",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&current).unwrap(), b"MZoriginal");
+        assert!(!dir.join("rtm.exe.old").exists());
+        assert!(!dir.join("update").exists());
+    }
+
+    #[test]
+    fn swap_reports_failed_restore() {
+        let temp = TempDir::new("restore_fail");
+        let dir = temp.path();
+        let current = dir.join("rtm.exe");
+        let staged = dir.join("update").join("rtm.exe.new");
+        fs::write(&current, b"MZoriginal").unwrap();
+
+        let err = swap_with(dir, b"MZnew", |from, to| {
+            if from == staged && to == current {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated replace failure",
+                ));
+            }
+            if to == current {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated restore failure",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains("restore"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("simulated replace failure"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("simulated restore failure"),
+            "unexpected error: {msg}"
+        );
+        assert!(!current.exists());
+        assert!(staged.exists());
+        assert!(dir.join("rtm.exe.old").exists());
     }
 
     #[test]
