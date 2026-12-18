@@ -4,6 +4,11 @@ The section of each version becomes the notes of its release on GitHub.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- The interface is now also in Spanish, French, German, Brazilian Portuguese, Russian, Simplified Chinese, Japanese and Korean, besides English and Italian. It follows the Windows display language; other languages, Traditional Chinese included, show English.
+
 ### Changed
 - `Check now` answers on its own row in Settings: checking, up to date, or the error. When a newer release exists the row says so and the button becomes `Download…`, which opens the release page. `Check now` in the ⋯ menu opens Settings at that row.
 - Errors when saving or removing the VirusTotal key appear on the VirusTotal row in Settings, or in a dialog when Settings is not open. Checking a file on VirusTotal without a key opens the key dialog.
