@@ -1723,7 +1723,6 @@ impl App {
             minimize_to_tray: self.minimize_to_tray,
             cpu_per_core: self.processes.state.cpu_per_core,
             theme: theme::preference(),
-            effective_dark: self.theme.dark,
             replace_tm,
             start_with_windows,
             record_in_background: self.record_in_background,

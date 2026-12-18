@@ -242,7 +242,6 @@ pub(super) static TABLE: super::Table = super::table(&[
     (Back, "Atrás"),
     (UiaSettings, "Configuración"),
     (SettingsSectionGeneral, "General"),
-    (SettingsSectionAppearance, "Apariencia"),
     (SettingsSectionWindows, "Integración con Windows"),
     (SettingsSectionMonitoring, "Supervisión"),
     (SettingsSectionPrivacy, "Privacidad y red"),
@@ -327,11 +326,6 @@ pub(super) static TABLE: super::Table = super::table(&[
     (
         SettingAboutDesc,
         "Versión, licencias y dirección del repositorio.",
-    ),
-    (SettingThemeActiveTitle, "Tema actual"),
-    (
-        SettingThemeActiveDesc,
-        "Si has elegido Sistema, sigue el tema de Windows.",
     ),
     (SettingVtStatusTitle, "Clave API de VirusTotal"),
     (SettingVtStatusDesc, "Indica si has guardado tu clave."),

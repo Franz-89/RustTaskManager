@@ -66,7 +66,6 @@ const TOGGLE_MS: f32 = 120.0;
 pub enum Section {
     #[default]
     General,
-    Appearance,
     Windows,
     Monitoring,
     Privacy,
@@ -74,9 +73,8 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::General,
-        Self::Appearance,
         Self::Windows,
         Self::Monitoring,
         Self::Privacy,
@@ -86,7 +84,6 @@ impl Section {
     fn title(self) -> Key {
         match self {
             Self::General => Key::SettingsSectionGeneral,
-            Self::Appearance => Key::SettingsSectionAppearance,
             Self::Windows => Key::SettingsSectionWindows,
             Self::Monitoring => Key::SettingsSectionMonitoring,
             Self::Privacy => Key::SettingsSectionPrivacy,
@@ -104,7 +101,6 @@ pub enum SettingId {
     MinimizeToTray,
     CpuPerCore,
     Theme,
-    ThemeActive,
     /// The install status card: "Installed in …" or "Not installed", with Install, Update or
     /// Uninstall.
     Install,
@@ -182,16 +178,10 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         Key::SettingCpuPerCoreDesc,
     ),
     (
-        Section::Appearance,
+        Section::General,
         SettingId::Theme,
         Key::SettingThemeTitle,
         Key::SettingThemeDesc,
-    ),
-    (
-        Section::Appearance,
-        SettingId::ThemeActive,
-        Key::SettingThemeActiveTitle,
-        Key::SettingThemeActiveDesc,
     ),
     (
         Section::Windows,
@@ -237,12 +227,6 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
     ),
     (
         Section::Privacy,
-        SettingId::UpdateNotes,
-        Key::SettingUpdateNotesTitle,
-        Key::SettingUpdateNotesDesc,
-    ),
-    (
-        Section::Privacy,
         SettingId::VirusTotalStatus,
         Key::SettingVtStatusTitle,
         Key::SettingVtStatusDesc,
@@ -252,6 +236,12 @@ const ROWS: &[(Section, SettingId, Key, Key)] = &[
         SettingId::VirusTotal,
         Key::SettingVtTitle,
         Key::SettingVtDesc,
+    ),
+    (
+        Section::About,
+        SettingId::UpdateNotes,
+        Key::SettingUpdateNotesTitle,
+        Key::SettingUpdateNotesDesc,
     ),
     (
         Section::About,
@@ -384,8 +374,6 @@ pub struct SettingsState {
     pub minimize_to_tray: bool,
     pub cpu_per_core: bool,
     pub theme: ThemePreference,
-    /// The dark flag of the theme in use (`Theme::current()`), including overrides and high contrast.
-    pub effective_dark: bool,
     pub replace_tm: IntegrationState,
     pub start_with_windows: IntegrationState,
     pub record_in_background: bool,
@@ -540,8 +528,7 @@ fn control_for(id: SettingId, state: &SettingsState) -> Control {
         }),
         SettingId::AboutApp => Control::Button(Key::About),
         SettingId::AboutRepo => Control::Button(Key::SettingRepoButton),
-        SettingId::ThemeActive
-        | SettingId::VirusTotalStatus
+        SettingId::VirusTotalStatus
         | SettingId::AboutLicense
         | SettingId::OfferReplaceTm
         | SettingId::OfferAutostart
@@ -566,16 +553,6 @@ fn button_label(key: Key, state: &SettingsState, language: Language) -> String {
 /// description).
 fn status_text(id: SettingId, state: &SettingsState, language: Language) -> String {
     match id {
-        SettingId::ThemeActive => {
-            let dark = state.effective_dark;
-            language
-                .get(if dark {
-                    Key::SettingThemeDark
-                } else {
-                    Key::SettingThemeLight
-                })
-                .to_owned()
-        }
         SettingId::VirusTotalStatus => language
             .get(if state.vt_key_saved {
                 Key::SettingVtKeySaved
@@ -643,8 +620,7 @@ fn activation(id: SettingId, segment: Option<usize>, state: &SettingsState) -> O
         SettingId::VirusTotal => Command::VirusTotalSettings,
         SettingId::AboutApp => Command::About,
         SettingId::AboutRepo => Command::OpenRepository,
-        SettingId::ThemeActive
-        | SettingId::VirusTotalStatus
+        SettingId::VirusTotalStatus
         | SettingId::AboutLicense
         | SettingId::OfferReplaceTm
         | SettingId::OfferAutostart
@@ -2036,8 +2012,8 @@ mod tests {
         view.focus_step(false);
         assert_eq!(view.nav_focus, Some(Section::General));
         view.key(Navigation::Down, Modifiers::default());
-        assert_eq!(view.nav_focus, Some(Section::Appearance));
-        assert_eq!(view.selected, Section::Appearance);
+        assert_eq!(view.nav_focus, Some(Section::Windows));
+        assert_eq!(view.selected, Section::Windows);
         assert!(view.page.scroll > 0.0);
         view.key(Navigation::Up, Modifiers::default());
         assert_eq!(view.nav_focus, Some(Section::General));
@@ -2245,12 +2221,6 @@ mod tests {
         assert_eq!(text(SettingId::VirusTotalStatus, &state), "Nessuna chiave");
         state.vt_key_saved = true;
         assert_eq!(text(SettingId::VirusTotalStatus, &state), "Chiave salvata");
-        state.effective_dark = true;
-        assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
-        state.theme = ThemePreference::Light;
-        assert_eq!(text(SettingId::ThemeActive, &state), "Scuro");
-        state.effective_dark = false;
-        assert_eq!(text(SettingId::ThemeActive, &state), "Chiaro");
         assert_eq!(text(SettingId::AboutLicense, &state), "MIT OR Apache-2.0");
         let mut view = view(900.0, 3000.0);
         let rect = control_of(&view, SettingId::AboutRepo);
@@ -2511,19 +2481,7 @@ mod tests {
 
     #[test]
     fn release_notes_row_needs_an_update() {
-        let privacy_rows: Vec<_> = ROWS
-            .iter()
-            .filter(|row| row.0 == Section::Privacy)
-            .map(|row| row.1)
-            .collect();
-        let check_pos = privacy_rows
-            .iter()
-            .position(|&id| id == SettingId::CheckUpdatesNow)
-            .expect("CheckUpdatesNow in Privacy");
-        assert_eq!(
-            privacy_rows.get(check_pos + 1),
-            Some(&SettingId::UpdateNotes)
-        );
+        assert_eq!(section_of(SettingId::UpdateNotes), Some(Section::About));
 
         let mut state = SettingsState::default();
         assert_eq!(

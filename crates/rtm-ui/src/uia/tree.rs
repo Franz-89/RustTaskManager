@@ -2778,7 +2778,7 @@ mod tests {
     fn settings_navigation_lists_every_section() {
         let tree = settings_tree();
         let items = tree.children(NodeId::SettingsNav);
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 5);
         assert_eq!(tree.control_type(items[0]), UIA_ListItemControlTypeId);
         assert!(tree.is_selected(items[0]));
         assert!(!tree.is_selected(items[1]));

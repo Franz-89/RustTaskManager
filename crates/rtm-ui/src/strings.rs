@@ -125,7 +125,6 @@ strings! {
     Back => ("Back", "Indietro"), UiaSettings => ("Settings", "Impostazioni"),
     // settings page content
     SettingsSectionGeneral => ("General", "Generale"),
-    SettingsSectionAppearance => ("Appearance", "Aspetto"),
     SettingsSectionWindows => ("Windows integration", "Integrazione con Windows"),
     SettingsSectionMonitoring => ("Monitoring", "Monitoraggio"),
     SettingsSectionPrivacy => ("Privacy and network", "Privacy e rete"),
@@ -163,8 +162,6 @@ strings! {
     SettingVtEdit => ("Edit key…", "Modifica chiave…"),
     SettingAboutTitle => ("About RustTaskManager", "Informazioni su RustTaskManager"),
     SettingAboutDesc => ("Version, licenses, and repository address.", "Versione, licenze e indirizzo del repository."),
-    SettingThemeActiveTitle => ("Current theme", "Tema in uso"),
-    SettingThemeActiveDesc => ("With System selected, this follows your Windows theme.", "Con Sistema è il tema scelto in Windows."),
     SettingVtStatusTitle => ("VirusTotal API key", "Chiave API di VirusTotal"),
     SettingVtStatusDesc => ("Shows whether you have saved your key.", "Indica se hai già salvato la tua chiave."),
     SettingVtKeySaved => ("Key saved", "Chiave salvata"),
